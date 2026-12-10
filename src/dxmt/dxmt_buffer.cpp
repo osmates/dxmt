@@ -263,9 +263,46 @@ Buffer::allocateExternal(int fd, uint64_t backing_length, Flags<BufferAllocation
     close(owned_fd);
     return {};
   }
-  allocation->external_backing_ = std::make_unique<ExternalBufferBacking>(owned_fd, mapping, backing_length);
+  allocation->external_backing_ = std::make_shared<ExternalBufferBacking>(owned_fd, mapping, backing_length);
   allocation->external_cookie_ = cookie;
   /* One logical buffer per shared allocation: no page suballocation. */
+  allocation->suballocation_size_ = length_;
+  allocation->suballocation_count_ = 1;
+  allocation->fenceTrackers.resize(1);
+  return allocation;
+#endif
+}
+
+Rc<BufferAllocation>
+Buffer::allocateExternal(
+    std::shared_ptr<ExternalBufferBacking> backing, uint64_t offset, Flags<BufferAllocationFlag> flags
+) {
+#ifndef __APPLE__
+  (void)backing;
+  (void)offset;
+  (void)flags;
+  return {};
+#else
+  const uint64_t page = (uint64_t)getpagesize();
+  const uint64_t length = align(length_, page);
+  if (!backing || !length || (offset & (page - 1)) || offset > backing->length ||
+      length > backing->length - offset || flags.test(BufferAllocationFlag::CpuInvisible))
+    return {};
+
+  WMTResourceOptions options = WMTResourceHazardTrackingModeUntracked;
+  if (flags.test(BufferAllocationFlag::GpuManaged))
+    options |= WMTResourceStorageModeManaged;
+
+  WMTBufferInfo info;
+  info.memory.set(reinterpret_cast<char *>(backing->mapping) + offset);
+  info.length = length;
+  info.options = options;
+
+  flags.clr(BufferAllocationFlag::CpuPlaced, BufferAllocationFlag::SuballocateFromOnePage);
+  Rc<BufferAllocation> allocation = new BufferAllocation(device_, info, flags);
+  if (allocation->buffer().handle == NULL_OBJECT_HANDLE)
+    return {};
+  allocation->external_backing_ = std::move(backing);
   allocation->suballocation_size_ = length_;
   allocation->suballocation_count_ = 1;
   allocation->fenceTrackers.resize(1);

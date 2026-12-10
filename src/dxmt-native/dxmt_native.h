@@ -11,6 +11,8 @@
  *    src/d3d11/d3d11_texture_shared_native.cpp).
  *  - dxmt_native_abi_version: the DXN_ABI_VERSION this image was built
  *    with (dxn_embedder.h).
+ *  - dxmt_open_existing_heap_from_fd: directx-native's D3D12 heap import,
+ *    exported only when D3D12 is built in (enable_d3d12).
  */
 
 #ifndef DXMT_NATIVE_H
@@ -56,6 +58,15 @@ int32_t dxmt_d3d11_buffer_bind_external_fd(void *d3d11_buffer, int fd, uint64_t 
 /* 0 and the cookie if mapped_ptr (from ID3D11DeviceContext::Map) is a shared
  * allocation of that buffer, -1 if it is ordinary device memory. */
 int dxmt_d3d11_buffer_external_cookie(void *d3d11_buffer, const void *mapped_ptr, uint32_t *out_cookie);
+
+/* == D3D12 heaps over embedder shared memory =============================== */
+
+/* Only in an image built with D3D12: directx-native's heap import
+ * (dxn_embedder.h).  Buffers placed on the heap are no-copy views of the
+ * fd's pages; textures can't be placed on it.  heap_type is UPLOAD, READBACK
+ * or CUSTOM.  The fd is dup'ed; the caller keeps its own. */
+int32_t dxmt_open_existing_heap_from_fd(void *device, int fd, uint64_t offset, uint64_t size, uint32_t heap_type,
+                                        uint32_t heap_flags, const void *iid, void **heap);
 
 #ifdef __cplusplus
 }

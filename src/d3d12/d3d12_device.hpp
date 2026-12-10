@@ -87,6 +87,8 @@ public:
 class MTLD3D12Heap : public ID3D12Heap {
 public:
   WMT::Reference<WMT::Heap> heap;
+  // Set instead of heap where the heap imports an embedder's shared memory, which holds buffers only.
+  std::shared_ptr<ExternalBufferBacking> external;
 };
 
 class MTLD3D12Fence : public ID3D12Fence1 {

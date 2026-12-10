@@ -74,9 +74,10 @@ struct BufferViewDescriptor {
 
 class Buffer;
 
-/* Guest-shared backing of an external BufferAllocation: a dup of the
- * embedder's fd and this process's mapping of it.  Released after the
- * MTLBuffer over it, so the pages outlive every GPU reference. */
+/* Guest-shared backing of external BufferAllocations: a dup of the
+ * embedder's fd and this process's mapping of it.  Shared by the allocations
+ * over it and a D3D12 heap that imports it, so the pages outlive every
+ * MTLBuffer over them. */
 struct ExternalBufferBacking {
   int fd = -1;
   void *mapping = nullptr;
@@ -178,7 +179,7 @@ private:
   BufferAllocation(BufferAllocation &&) = delete;
 
   /* Before obj_: destroyed after it, so the mapping outlives the MTLBuffer. */
-  std::unique_ptr<ExternalBufferBacking> external_backing_;
+  std::shared_ptr<ExternalBufferBacking> external_backing_;
   uint32_t external_cookie_ = kNoExternalCookie;
   WMT::Reference<WMT::Buffer> obj_;
   WMTBufferInfo info_;
@@ -214,6 +215,12 @@ public:
    * backing_length must cover the buffer and be page aligned.  Empty on
    * failure, and for CpuInvisible flags, which have no CPU storage to share. */
   Rc<BufferAllocation> allocateExternal(int fd, uint64_t backing_length, Flags<BufferAllocationFlag> flags, uint32_t cookie);
+
+  /* A no-copy allocation at a page-aligned offset of a mapped backing, for a
+   * D3D12 buffer placed on a heap that imports it.  Empty on failure. */
+  Rc<BufferAllocation> allocateExternal(
+      std::shared_ptr<ExternalBufferBacking> backing, uint64_t offset, Flags<BufferAllocationFlag> flags
+  );
 
   Rc<BufferAllocation> rename(Rc<BufferAllocation> &&newAllocation);
 

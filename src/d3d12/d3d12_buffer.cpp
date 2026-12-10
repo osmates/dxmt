@@ -63,7 +63,15 @@ public:
     buffer = new Buffer(desc_.Width, device_->GetMTLDevice());
 
     Flags<BufferAllocationFlag> flags;
-    if (pHeap)
+    if (pHeap && pHeap->external) {
+      auto allocation = buffer->allocateExternal(pHeap->external, Offset, flags);
+      if (!allocation) {
+        ERR("D3D12Buffer: Failed to place a buffer on an imported heap");
+        buffer = nullptr;
+        return E_INVALIDARG;
+      }
+      buffer->rename(std::move(allocation));
+    } else if (pHeap)
       buffer->rename(buffer->allocate(flags, pHeap->heap, Offset));
     else
       buffer->rename(buffer->allocate(flags));

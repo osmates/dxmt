@@ -19,6 +19,12 @@
 #include "d3d12_device.hpp"
 #include "d3d12_pageable.hpp"
 #include "com/com_pointer.hpp"
+#ifdef DXMT_NATIVE
+#include <directx-native/dxn_embedder.h>
+#include <sys/mman.h>
+#include <type_traits>
+#include <unistd.h>
+#endif
 
 namespace dxmt {
 
@@ -96,6 +102,13 @@ public:
     return S_OK;
   }
 
+  HRESULT
+  InitializeExternal(const D3D12_HEAP_DESC *pDesc, std::shared_ptr<ExternalBufferBacking> backing) {
+    desc_ = *pDesc;
+    external = std::move(backing);
+    return S_OK;
+  }
+
   virtual D3D12_HEAP_DESC *STDMETHODCALLTYPE
   GetDesc(D3D12_HEAP_DESC *__ret) {
     *__ret = desc_;
@@ -114,5 +127,73 @@ CreateHeap(MTLD3D12Device *pDevice, const D3D12_HEAP_DESC *pDesc, REFIID riid, v
     return S_FALSE;
   return heap->QueryInterface(riid, ppHeap);
 }
+
+#ifdef DXMT_NATIVE
+
+// directx-native's heap import: [offset, offset + size) of the embedder's
+// shared memory fd as an ID3D12Heap whose placed buffers alias those pages.
+extern "C" __attribute__((visibility("default"))) int32_t
+dxmt_open_existing_heap_from_fd(
+    void *device, int fd, uint64_t offset, uint64_t size, uint32_t heap_type, uint32_t heap_flags, const void *iid,
+    void **heap
+) {
+  static_assert(std::is_same_v<decltype(&dxmt_open_existing_heap_from_fd), PFN_dxn_open_existing_heap_from_fd>);
+
+  if (!heap || !iid)
+    return E_POINTER;
+  *heap = nullptr;
+
+  const uint64_t page = (uint64_t)getpagesize();
+  if (!device || fd < 0 || !size || size > (1ull << 32) || (offset & (page - 1)))
+    return E_INVALIDARG;
+
+  Com<ID3D12Device> d3d12_device;
+  if (FAILED(static_cast<IUnknown *>(device)->QueryInterface(IID_PPV_ARGS(&d3d12_device))))
+    return E_INVALIDARG;
+  auto mtl_device = static_cast<MTLD3D12Device *>(static_cast<ID3D12Device5 *>(d3d12_device.ptr()));
+
+  D3D12_HEAP_DESC desc = {};
+  desc.SizeInBytes = size;
+  desc.Alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+  desc.Flags = (D3D12_HEAP_FLAGS)heap_flags;
+  desc.Properties.Type = (D3D12_HEAP_TYPE)heap_type;
+  desc.Properties.CreationNodeMask = 1;
+  desc.Properties.VisibleNodeMask = 1;
+  switch (desc.Properties.Type) {
+  case D3D12_HEAP_TYPE_UPLOAD:
+  case D3D12_HEAP_TYPE_READBACK:
+    break;
+  case D3D12_HEAP_TYPE_CUSTOM:
+    // The app's page properties don't travel; the pages are the guest's, cached and in system memory.
+    desc.Properties.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_WRITE_BACK;
+    desc.Properties.MemoryPoolPreference = D3D12_MEMORY_POOL_L0;
+    break;
+  default:
+    return E_INVALIDARG;
+  }
+  if (desc.Flags & (D3D12_HEAP_FLAG_SHARED | D3D12_HEAP_FLAG_SHARED_CROSS_ADAPTER | D3D12_HEAP_FLAG_ALLOW_DISPLAY))
+    return E_INVALIDARG;
+  if (FAILED(ValidateHeapProperties(&desc.Properties, desc.Flags, false)))
+    return E_INVALIDARG;
+
+  const uint64_t length = align(size, page);
+  int owned_fd = dup(fd);
+  if (owned_fd < 0)
+    return E_FAIL;
+  void *mapping = mmap(nullptr, length, PROT_READ | PROT_WRITE, MAP_SHARED, owned_fd, (off_t)offset);
+  if (mapping == MAP_FAILED) {
+    close(owned_fd);
+    return E_FAIL;
+  }
+  auto backing = std::make_shared<ExternalBufferBacking>(owned_fd, mapping, length);
+
+  auto imported = Com(new MTLD3D12HeapImpl(mtl_device));
+  HRESULT hr = imported->InitializeExternal(&desc, std::move(backing));
+  if (FAILED(hr))
+    return hr;
+  return imported->QueryInterface(*static_cast<const IID *>(iid), heap);
+}
+
+#endif
 
 }; // namespace dxmt

@@ -6,3 +6,6 @@ _D3D12CreateVersionedRootSignatureDeserializer
 _D3D12SerializeRootSignature
 _D3D12SerializeVersionedRootSignature
 _D3D12GetInterface
+
+# Embedder API with D3D12, src/d3d12/d3d12_heap.cpp
+_dxmt_open_existing_heap_from_fd
