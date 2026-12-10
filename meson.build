@@ -23,6 +23,7 @@ dxmt_include_dirs = [
 
 dxmt_native_include_dirs = [
   './include/native/windows',
+  './include/native/mingw-w64',
   './include/native/directx',
 ]
 

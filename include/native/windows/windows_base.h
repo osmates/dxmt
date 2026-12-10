@@ -216,6 +216,12 @@ typedef struct RGNDATA {
 #define STDMETHODCALLTYPE DXMT_NATIVE_MS_ABI
 #define __stdcall DXMT_NATIVE_MS_ABI
 
+// A COM method returns a struct through a pointer after `this` in the Microsoft
+// ABI and in C callers' vtables; WIDL headers spell it so under this macro.
+#ifndef WIDL_EXPLICIT_AGGREGATE_RETURNS
+#define WIDL_EXPLICIT_AGGREGATE_RETURNS
+#endif
+
 #define CONST const
 #define CONST_VTBL const
 
@@ -395,12 +401,12 @@ typedef struct RGNDATA {
 # define DEFINE_ENUM_FLAG_OPERATORS(type) \
 extern "C++" \
 { \
-    inline type operator &(type x, type y) { return (type)((int)x & (int)y); } \
+    inline constexpr type operator &(type x, type y) { return (type)((int)x & (int)y); } \
     inline type operator &=(type &x, type y) { return (type &)((int &)x &= (int)y); } \
-    inline type operator ~(type x) { return (type)~(int)x; } \
-    inline type operator |(type x, type y) { return (type)((int)x | (int)y); } \
+    inline constexpr type operator ~(type x) { return (type)~(int)x; } \
+    inline constexpr type operator |(type x, type y) { return (type)((int)x | (int)y); } \
     inline type operator |=(type &x, type y) { return (type &)((int &)x |= (int)y); } \
-    inline type operator ^(type x, type y) { return (type)((int)x ^ (int)y); } \
+    inline constexpr type operator ^(type x, type y) { return (type)((int)x ^ (int)y); } \
     inline type operator ^=(type &x, type y) { return (type &)((int &)x ^= (int)y); } \
 }
 #else
