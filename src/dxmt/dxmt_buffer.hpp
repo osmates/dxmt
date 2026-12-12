@@ -42,6 +42,9 @@ enum class BufferAllocationFlag : uint32_t {
   SuballocateFromOnePage = 5,
   CpuPlaced = 6,
   AllocatedOnHeap = 7,
+  /* The Metal buffer goes to the next allocation of its length and options
+   * once this one is freed, contents and all. */
+  Recycled = 8,
 };
 
 struct BufferViewKey {

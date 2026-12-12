@@ -80,6 +80,9 @@ StagingResource::allocate(uint64_t coherent_seq_id) {
 #ifdef __i386__
     flags.set(BufferAllocationFlag::CpuPlaced);
 #endif
+    /* Without initial data a staging resource's contents are undefined, and
+     * a recycled buffer stays in the process that freed it. */
+    flags.set(BufferAllocationFlag::Recycled);
     buffer_pool.push_back(buffer_->allocate(flags));
     ret = buffer_pool.size() - 1;
   }

@@ -33,6 +33,44 @@ namespace dxmt {
 
 std::atomic_uint64_t global_buffer_seq = {0};
 
+namespace {
+
+/* An app that makes a staging texture and frees it at each frame, as
+ * Windows' Notepad does at each paint, otherwise gets a fresh Metal buffer
+ * each time, whose pages fault in on the GPU's copy into it and again on the
+ * CPU's first read of it. */
+struct RecycledBuffer {
+  WMT::Reference<WMT::Buffer> obj;
+  WMTBufferInfo info;
+};
+constexpr size_t kRecycledBuffers = 4;
+dxmt::mutex recycled_mutex;
+std::vector<RecycledBuffer> recycled_buffers;
+
+bool
+TakeRecycledBuffer(WMTBufferInfo &info, WMT::Reference<WMT::Buffer> &obj) {
+  std::lock_guard<dxmt::mutex> lock(recycled_mutex);
+  for (auto it = recycled_buffers.rbegin(); it != recycled_buffers.rend(); ++it) {
+    if (it->info.length != info.length || it->info.options != info.options)
+      continue;
+    obj = std::move(it->obj);
+    info = it->info;
+    recycled_buffers.erase(std::next(it).base());
+    return true;
+  }
+  return false;
+}
+
+void
+KeepRecycledBuffer(WMT::Reference<WMT::Buffer> &&obj, const WMTBufferInfo &info) {
+  std::lock_guard<dxmt::mutex> lock(recycled_mutex);
+  if (recycled_buffers.size() == kRecycledBuffers)
+    recycled_buffers.erase(recycled_buffers.begin());
+  recycled_buffers.push_back({std::move(obj), info});
+}
+
+} // namespace
+
 ExternalBufferBacking::~ExternalBufferBacking() {
 #ifdef __APPLE__
   if (mapping && mapping != MAP_FAILED)
@@ -58,7 +96,8 @@ BufferAllocation::BufferAllocation(WMT::Device device, const WMTBufferInfo &info
     placed_buffer = wsi::aligned_malloc(info_.length, DXMT_PAGE_SIZE);
     info_.memory.set(placed_buffer);
   }
-  obj_ = device.newBuffer(info_);
+  if (!flags_.test(BufferAllocationFlag::Recycled) || placed_buffer || !TakeRecycledBuffer(info_, obj_))
+    obj_ = device.newBuffer(info_);
   gpuAddress_ = info_.gpu_address;
   mappedMemory_ = info_.memory.get_accessible_or_null();
 };
@@ -88,6 +127,8 @@ BufferAllocation::free() {
   if (placed_buffer) {
     wsi::aligned_free(placed_buffer);
     placed_buffer = nullptr;
+  } else if (flags_.test(BufferAllocationFlag::Recycled) && obj_.handle != NULL_OBJECT_HANDLE) {
+    KeepRecycledBuffer(std::move(obj_), info_);
   }
   delete this;
 }

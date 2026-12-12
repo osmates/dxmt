@@ -9,7 +9,7 @@ checksums to compare.  Exit code is the number of failures.
 
 Covers: device creation + feature levels, CheckFormatSupport,
 buffer/texture round-trips (DEFAULT/DYNAMIC/IMMUTABLE/STAGING, mips, partial
-copies), draw (basic / deferred-context / cbuffer / textured / instanced),
+copies), staging textures made and freed in turn on reused Metal buffers, draw (basic / deferred-context / cbuffer / textured / instanced),
 depth test, additive blending, 4x MSAA resolve, compute (structured buffer +
 raw-view atomics), EVENT + OCCLUSION queries, ID3D11Fence with dxmt_event_*,
 sRGB render targets, and BC1 through every upload path (IMMUTABLE initial

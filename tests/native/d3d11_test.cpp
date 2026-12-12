@@ -563,6 +563,84 @@ test_staging_update(Ctx &c) {
   }
 }
 
+/* A staging texture made, filled by a GPU copy, read and freed, again and
+ * again, as an app does at each frame, reads each copy whole whether its Metal
+ * buffer is new or a freed one's.  A freed texture's buffer goes to the next
+ * of its size, which without initial data reads what the last one held (the
+ * contents are undefined); with initial data it reads that data. */
+static void
+test_staging_recycle(Ctx &c) {
+  const char *T = "staging_recycle";
+  const UINT W = 256, H = 64;
+  D3D11_TEXTURE2D_DESC dd = {W, H, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, {1, 0}, D3D11_USAGE_DEFAULT,
+                             D3D11_BIND_RENDER_TARGET, 0, 0};
+  Com<ID3D11Texture2D> rt;
+  CHECK_HR(T, c.device->CreateTexture2D(&dd, nullptr, &rt));
+  Com<ID3D11RenderTargetView> rtv;
+  CHECK_HR(T, c.device->CreateRenderTargetView(rt, nullptr, &rtv));
+  D3D11_TEXTURE2D_DESC sd = dd;
+  sd.Usage = D3D11_USAGE_STAGING;
+  sd.BindFlags = 0;
+  sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ | D3D11_CPU_ACCESS_WRITE;
+  bool all_read = true;
+  for (int i = 0; i < 12; i++) {
+    const float color[4] = {i / 16.0f, 0.5f, 0.25f, 1.0f};
+    c.ctx->ClearRenderTargetView(rtv, color);
+    Com<ID3D11Texture2D> st;
+    CHECK_HR(T, c.device->CreateTexture2D(&sd, nullptr, &st));
+    c.ctx->CopyResource(st, rt);
+    D3D11_MAPPED_SUBRESOURCE m;
+    CHECK_HR(T, c.ctx->Map(st, 0, D3D11_MAP_READ_WRITE, 0, &m));
+    const int want = (int)(i / 16.0f * 255.0f + 0.5f);
+    for (UINT y = 0; y < H && all_read; y++) {
+      const uint8_t *row = (const uint8_t *)m.pData + y * m.RowPitch;
+      for (UINT x = 0; x < W; x++) {
+        if (abs(row[x * 4] - want) > 1 || abs(row[x * 4 + 1] - 128) > 1) {
+          all_read = false;
+          emit("[INFO] %s: round %d pixel %u,%u reads %u,%u", T, i, x, y, row[x * 4], row[x * 4 + 1]);
+          break;
+        }
+      }
+    }
+    memset(m.pData, 0xEE, m.RowPitch * H);
+    c.ctx->Unmap(st, 0);
+    c.ctx->Flush();
+  }
+  CHECK(T, all_read);
+
+  {
+    Com<ID3D11Texture2D> st;
+    CHECK_HR(T, c.device->CreateTexture2D(&sd, nullptr, &st));
+    D3D11_MAPPED_SUBRESOURCE m;
+    CHECK_HR(T, c.ctx->Map(st, 0, D3D11_MAP_WRITE, 0, &m));
+    memset(m.pData, 0x5A, m.RowPitch * H);
+    c.ctx->Unmap(st, 0);
+  }
+  {
+    Com<ID3D11Texture2D> st;
+    CHECK_HR(T, c.device->CreateTexture2D(&sd, nullptr, &st));
+    D3D11_MAPPED_SUBRESOURCE m;
+    CHECK_HR(T, c.ctx->Map(st, 0, D3D11_MAP_READ, 0, &m));
+    const uint8_t *p = (const uint8_t *)m.pData;
+    CHECK(T, p[0] == 0x5A && p[m.RowPitch * (H - 1) + W * 4 - 1] == 0x5A, emit("[INFO] %s: reads %02x", T, p[0]));
+    c.ctx->Unmap(st, 0);
+  }
+
+  std::vector<uint8_t> data(W * H * 4);
+  for (size_t i = 0; i < data.size(); i++)
+    data[i] = (uint8_t)(i * 13 + 5);
+  D3D11_SUBRESOURCE_DATA init = {data.data(), W * 4, 0};
+  Com<ID3D11Texture2D> st;
+  CHECK_HR(T, c.device->CreateTexture2D(&sd, &init, &st));
+  D3D11_MAPPED_SUBRESOURCE m;
+  CHECK_HR(T, c.ctx->Map(st, 0, D3D11_MAP_READ, 0, &m));
+  bool initial = true;
+  for (UINT y = 0; y < H; y++)
+    initial = initial && memcmp((const uint8_t *)m.pData + y * m.RowPitch, data.data() + y * W * 4, W * 4) == 0;
+  CHECK(T, initial);
+  c.ctx->Unmap(st, 0);
+}
+
 static void
 test_draw_basic(Ctx &c) {
   const char *T = "draw_basic";
@@ -1572,6 +1650,7 @@ main(int argc, char **argv) {
   test_dynamic_external(c);
   test_texture_roundtrip(c);
   test_staging_update(c);
+  test_staging_recycle(c);
   test_draw_basic(c);
   test_compat_shapes(c);
   test_draw_deferred(c);
