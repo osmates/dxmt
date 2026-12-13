@@ -140,6 +140,11 @@ public:
     return obj_;
   }
 
+  // The buffer a linear texture lives in, null for any other.
+  WMT::Buffer buffer() const {
+    return buffer_;
+  }
+
   Flags<TextureAllocationFlag>
   flags() const {
     return flags_;

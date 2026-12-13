@@ -1,10 +1,18 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <d3d11.h>
 #include <d3d12.h>
+
+#include <directx-native/dxn_shared.h>
 
 #include <chrono>
 #include <cstdio>
+#include <cstring>
+#include <sys/mman.h>
 #include <thread>
+
+// GENERIC_ALL, which the native windows.h leaves out.
+static const DWORD kGenericAll = 0x10000000;
 
 static int g_fails = 0;
 static int g_passes = 0;
@@ -110,6 +118,197 @@ static void test_list_default_state(ID3D12Device *device) {
   queue->Release();
 }
 
+// Clears `target` to `color` on a direct queue and waits for the GPU.
+static bool clear_and_wait(ID3D12Device *device, ID3D12Resource *target,
+                           const float color[4]) {
+  ID3D12CommandQueue *queue = nullptr;
+  ID3D12CommandAllocator *allocator = nullptr;
+  ID3D12GraphicsCommandList *list = nullptr;
+  ID3D12Fence *fence = nullptr;
+  ID3D12DescriptorHeap *heap = nullptr;
+  D3D12_COMMAND_QUEUE_DESC qd = {D3D12_COMMAND_LIST_TYPE_DIRECT};
+  D3D12_DESCRIPTOR_HEAP_DESC hd = {D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1};
+  bool done = false;
+  if (SUCCEEDED(device->CreateCommandQueue(&qd, __uuidof(ID3D12CommandQueue),
+                                           (void **)&queue)) &&
+      SUCCEEDED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
+                                               __uuidof(ID3D12CommandAllocator),
+                                               (void **)&allocator)) &&
+      SUCCEEDED(device->CreateCommandList(
+          0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator, nullptr,
+          __uuidof(ID3D12GraphicsCommandList), (void **)&list)) &&
+      SUCCEEDED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE,
+                                    __uuidof(ID3D12Fence), (void **)&fence)) &&
+      SUCCEEDED(device->CreateDescriptorHeap(
+          &hd, __uuidof(ID3D12DescriptorHeap), (void **)&heap))) {
+    D3D12_CPU_DESCRIPTOR_HANDLE rtv =
+        heap->GetCPUDescriptorHandleForHeapStart();
+    device->CreateRenderTargetView(target, nullptr, rtv);
+    D3D12_RESOURCE_BARRIER barrier = {};
+    barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    barrier.Transition.pResource = target;
+    barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
+    barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
+    list->ResourceBarrier(1, &barrier);
+    list->ClearRenderTargetView(rtv, color, 0, nullptr);
+    barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+    barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
+    list->ResourceBarrier(1, &barrier);
+    if (SUCCEEDED(list->Close())) {
+      ID3D12CommandList *lists[] = {list};
+      queue->ExecuteCommandLists(1, lists);
+      queue->Signal(fence, 1);
+      for (int i = 0; i < 500 && fence->GetCompletedValue() < 1; i++)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      done = fence->GetCompletedValue() >= 1;
+    }
+  }
+  if (heap)
+    heap->Release();
+  if (fence)
+    fence->Release();
+  if (list)
+    list->Release();
+  if (allocator)
+    allocator->Release();
+  if (queue)
+    queue->Release();
+  return done;
+}
+
+// The first texel of a shared texture, read from its descriptor's memory.
+static uint32_t first_texel(const dxn_shared_texture *shared) {
+  const size_t length = shared->planes[0].offset + shared->size;
+  void *mapped = mmap(nullptr, length, PROT_READ, MAP_SHARED, shared->fd, 0);
+  if (mapped == MAP_FAILED)
+    return 0;
+  uint32_t texel = 0;
+  memcpy(&texel, (const uint8_t *)mapped + shared->planes[0].offset,
+         sizeof(texel));
+  munmap(mapped, length);
+  return texel;
+}
+
+// Clears what `handle` shares to `color` through a Direct3D 11 device, as a
+// guest's compositor opens a Direct3D 12 swapchain buffer, and waits for it.
+static bool clear_through_d3d11(HANDLE handle, const float color[4]) {
+  ID3D11Device *device = nullptr;
+  ID3D11DeviceContext *context = nullptr;
+  ID3D11Texture2D *texture = nullptr;
+  ID3D11RenderTargetView *rtv = nullptr;
+  ID3D11Query *query = nullptr;
+  D3D11_QUERY_DESC qd = {D3D11_QUERY_EVENT, 0};
+  bool done = false;
+  if (SUCCEEDED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0,
+                                  nullptr, 0, D3D11_SDK_VERSION, &device,
+                                  nullptr, &context)) &&
+      SUCCEEDED(device->OpenSharedResource(handle, __uuidof(ID3D11Texture2D),
+                                           (void **)&texture)) &&
+      SUCCEEDED(device->CreateRenderTargetView(texture, nullptr, &rtv)) &&
+      SUCCEEDED(device->CreateQuery(&qd, &query))) {
+    context->ClearRenderTargetView(rtv, color);
+    context->End(query);
+    context->Flush();
+    BOOL finished = FALSE;
+    HRESULT hr = S_FALSE;
+    for (int i = 0; i < 500 && hr == S_FALSE; i++) {
+      hr = context->GetData(query, &finished, sizeof(finished), 0);
+      if (hr == S_FALSE)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    done = hr == S_OK && finished;
+  }
+  if (query)
+    query->Release();
+  if (rtv)
+    rtv->Release();
+  if (texture)
+    texture->Release();
+  if (context)
+    context->Release();
+  if (device)
+    device->Release();
+  return done;
+}
+
+// A Windows guest's swapchain buffer: committed on a shared heap with the
+// linear-export flag, exported to the embedder, and opened again from the
+// descriptor and by Direct3D 11, all on the same memory.
+static void test_shared_texture(ID3D12Device *device) {
+  const char *T = "shared_texture";
+  D3D12_HEAP_PROPERTIES props = {D3D12_HEAP_TYPE_DEFAULT};
+  D3D12_RESOURCE_DESC desc = {};
+  desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+  desc.Width = 64;
+  desc.Height = 32;
+  desc.DepthOrArraySize = 1;
+  desc.MipLevels = 1;
+  desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+  desc.SampleDesc.Count = 1;
+  desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+  const D3D12_HEAP_FLAGS flags =
+      (D3D12_HEAP_FLAGS)(D3D12_HEAP_FLAG_ALLOW_DISPLAY |
+                         D3D12_HEAP_FLAG_SHARED | DXN_MISC_LINEAR_EXPORT);
+  ID3D12Resource *texture = nullptr, *plain = nullptr, *opened = nullptr;
+  CHECK(T, SUCCEEDED(device->CreateCommittedResource(
+               &props, flags, &desc, D3D12_RESOURCE_STATE_COMMON, nullptr,
+               __uuidof(ID3D12Resource), (void **)&texture)));
+  CHECK(T, SUCCEEDED(device->CreateCommittedResource(
+               &props, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON,
+               nullptr, __uuidof(ID3D12Resource), (void **)&plain)));
+  if (!texture || !plain)
+    return;
+
+  D3D12_HEAP_FLAGS reported = D3D12_HEAP_FLAG_NONE;
+  CHECK(T, SUCCEEDED(texture->GetHeapProperties(nullptr, &reported)));
+  CHECK(T, (reported & D3D12_HEAP_FLAG_SHARED) &&
+               !(reported & DXN_MISC_LINEAR_EXPORT));
+
+  HANDLE handle = nullptr, none = nullptr;
+  CHECK(T, SUCCEEDED(device->CreateSharedHandle(texture, nullptr, kGenericAll,
+                                                nullptr, &handle)));
+  CHECK(T, device->CreateSharedHandle(plain, nullptr, kGenericAll, nullptr,
+                                      &none) == E_INVALIDARG);
+  const auto *shared = (const dxn_shared_texture *)handle;
+  CHECK(T, shared && dxn_shared_check(shared, DXN_SHARED_TEXTURE_MAGIC,
+                                      sizeof(*shared)));
+  if (!shared)
+    return;
+  printf("[INFO] %s: fd %d pitch %llu size %llu bind 0x%x misc 0x%x\n", T,
+         shared->fd, (unsigned long long)shared->planes[0].pitch,
+         (unsigned long long)shared->size, shared->meta.bind_flags,
+         shared->meta.misc_flags);
+  CHECK(T, shared->fd >= 0 && shared->plane_count == 1);
+  CHECK(T, shared->meta.width == 64 && shared->meta.height == 32 &&
+               shared->meta.dxgi_format == DXGI_FORMAT_B8G8R8A8_UNORM);
+  CHECK(T, shared->planes[0].pitch >= 64 * 4 &&
+               shared->size >= shared->planes[0].pitch * 32);
+  // D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET
+  CHECK(T, (shared->meta.bind_flags & 0x28) == 0x28);
+
+  const float red[4] = {1, 0, 0, 1}, green[4] = {0, 1, 0, 1};
+  CHECK(T, clear_and_wait(device, texture, red));
+  CHECK(T, first_texel(shared) == 0xffff0000u);
+
+  CHECK(T, SUCCEEDED(device->OpenSharedHandle(handle, __uuidof(ID3D12Resource),
+                                              (void **)&opened)));
+  if (opened) {
+    D3D12_RESOURCE_DESC od = opened->GetDesc();
+    CHECK(T, od.Width == 64 && od.Height == 32 &&
+                 od.Format == DXGI_FORMAT_B8G8R8A8_UNORM &&
+                 (od.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET));
+    CHECK(T, clear_and_wait(device, opened, green));
+    CHECK(T, first_texel(shared) == 0xff00ff00u);
+    opened->Release();
+  }
+  const float blue[4] = {0, 0, 1, 1};
+  CHECK(T, clear_through_d3d11(handle, blue));
+  CHECK(T, first_texel(shared) == 0xff0000ffu);
+  plain->Release();
+  texture->Release();
+}
+
 int main() {
   ID3D12Device *device = nullptr;
   HRESULT hr = D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_11_0,
@@ -124,6 +323,7 @@ int main() {
   test_wave_lane_counts(device);
   test_shader_model_gates(device);
   test_list_default_state(device);
+  test_shared_texture(device);
 
   device->Release();
   printf("[SUMMARY] passed=%d failed=%d\n", g_passes, g_fails);

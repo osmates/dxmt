@@ -6,9 +6,10 @@
  *    SCM_RIGHTS.  create / close / dup_fd are the embedder API
  *    (dxn_embedder.h); wait is for native apps that block on one.
  *  - dxn_shared_texture (dxn_shared.h): the descriptor that
- *    IDXGIResource::GetSharedHandle returns a pointer to and
- *    ID3D11Device::OpenSharedResource accepts (see
- *    src/d3d11/d3d11_texture_shared_native.cpp).
+ *    IDXGIResource::GetSharedHandle and ID3D12Device::CreateSharedHandle
+ *    return a pointer to and ID3D11Device::OpenSharedResource and
+ *    ID3D12Device::OpenSharedHandle accept (see
+ *    src/dxmt/dxmt_shared_texture.cpp).
  *  - dxmt_native_abi_version: the DXN_ABI_VERSION this image was built
  *    with (dxn_embedder.h).
  *  - dxmt_open_existing_heap_from_fd: directx-native's D3D12 heap import,

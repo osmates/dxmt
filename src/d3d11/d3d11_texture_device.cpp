@@ -27,11 +27,31 @@
 #include "d3d11_resource.hpp"
 #include "util_win32_compat.h"
 #ifndef _WIN32
-#include "d3d11_texture_shared_native.hpp"
+#include "dxmt_shared_texture.hpp"
 #include <unistd.h>
 #endif
 
 namespace dxmt {
+
+#ifndef _WIN32
+static dxn_texture_meta
+SharedTextureMeta(const D3D11_TEXTURE2D_DESC1 &desc) {
+  dxn_texture_meta meta = {};
+  meta.width = desc.Width;
+  meta.height = desc.Height;
+  meta.mip_levels = desc.MipLevels;
+  meta.array_size = desc.ArraySize;
+  meta.dxgi_format = desc.Format;
+  meta.sample_count = desc.SampleDesc.Count;
+  meta.sample_quality = desc.SampleDesc.Quality;
+  meta.usage = desc.Usage;
+  meta.bind_flags = desc.BindFlags;
+  meta.cpu_access_flags = desc.CPUAccessFlags;
+  meta.misc_flags = desc.MiscFlags;
+  meta.texture_layout = desc.TextureLayout;
+  return meta;
+}
+#endif
 
 #pragma region DeviceTexture
 
@@ -45,7 +65,7 @@ private:
 #ifndef _WIN32
   /* Native shm sharing: legacy-handle POD returned by GetSharedHandle;
    * owns its fd.  magic == 0 when this texture is not shared. */
-  shm_texture_pod shm_pod_ = {};
+  dxn_shared_texture shm_pod_ = {};
 #endif
 
   using SRVBase =
@@ -166,7 +186,7 @@ public:
 
 #ifndef _WIN32
   DeviceTexture(
-      const tag_texture::DESC1 *pDesc, Rc<Texture> &&u_texture, const shm_texture_pod &pod, MTLD3D11Device *pDevice
+      const tag_texture::DESC1 *pDesc, Rc<Texture> &&u_texture, const dxn_shared_texture &pod, MTLD3D11Device *pDevice
   ) :
       TResourceBase<tag_texture, IMTLMinLODClampable>(*pDesc, pDevice),
       shm_pod_(pod) {
@@ -432,7 +452,7 @@ HRESULT CreateDeviceTextureInternal(MTLD3D11Device *pDevice,
 #ifndef _WIN32
   if (finalDesc.MiscFlags & shared_flag) {
     /* Native: no D3DKMT/NT handles; share as a linear texture over
-     * anonymous shm (see d3d11_texture_shared_native.hpp). */
+     * anonymous shm (see dxmt_shared_texture.hpp). */
     if (finalDesc.MiscFlags & D3D11_RESOURCE_MISC_SHARED_NTHANDLE) {
       ERR("DeviceTexture: NT-handle sharing not supported natively");
       return E_FAIL;
@@ -443,9 +463,9 @@ HRESULT CreateDeviceTextureInternal(MTLD3D11Device *pDevice,
     } else {
       Rc<Texture> shm_texture;
       Rc<TextureAllocation> shm_allocation;
-      shm_texture_pod pod;
+      dxn_shared_texture pod;
       HRESULT hr = AllocateShmLinearTexture2D(
-          pDevice, finalDesc, info, -1, 0, 0, 0, shm_texture, shm_allocation, pod
+          pDevice->GetMTLDevice(), SharedTextureMeta(finalDesc), info, -1, 0, 0, 0, shm_texture, shm_allocation, pod
       );
       if (FAILED(hr))
         return hr;
@@ -614,7 +634,7 @@ ImportSharedTexture(MTLD3D11Device *pDevice, HANDLE hResource, REFIID riid, void
   if (ppTexture == nullptr)
     return S_FALSE;
 
-  const auto *pod = reinterpret_cast<const shm_texture_pod *>(hResource);
+  const auto *pod = reinterpret_cast<const dxn_shared_texture *>(hResource);
   if (!dxn_shared_check(pod, DXN_SHARED_TEXTURE_MAGIC, sizeof(*pod)) || pod->fd < 0 || pod->plane_count != 1) {
     WARN("ImportSharedTexture: bad shm descriptor");
     return E_INVALIDARG;
@@ -643,9 +663,10 @@ ImportSharedTexture(MTLD3D11Device *pDevice, HANDLE hResource, REFIID riid, void
 
   Rc<Texture> texture;
   Rc<TextureAllocation> allocation;
-  shm_texture_pod own_pod;
+  dxn_shared_texture own_pod;
   HRESULT hr = AllocateShmLinearTexture2D(
-      pDevice, finalDesc, info, pod->fd, pod->planes[0].pitch, pod->size, pod->planes[0].offset, texture, allocation, own_pod
+      pDevice->GetMTLDevice(), SharedTextureMeta(finalDesc), info, pod->fd, pod->planes[0].pitch, pod->size,
+      pod->planes[0].offset, texture, allocation, own_pod
   );
   if (FAILED(hr))
     return hr;

@@ -51,26 +51,32 @@ watchdog-killed, reboot the device (`pymobiledevice3 diagnostics restart`).
 
 ## Direct3D 12
 
-`d3d12_test.cpp` needs a library built with `-Denable_d3d12=true`.  It checks
-the capabilities that Windows' D3D12 runtime validates when an embedder hands
-DXMT's to a Windows guest's driver, which fails the device on any of them:
+`d3d12_test.cpp` needs a library built with `-Denable_d3d12=true`, and
+directx-native's headers, which Meson's setup fetches.  It checks what a
+Windows guest's driver needs from DXMT's Direct3D 12 when an embedder hands it
+to one:
 
-- the wave lane counts of `D3D12_FEATURE_D3D12_OPTIONS1`, refused below 4
-  lanes or out of order whether or not wave operations are offered;
-- features claimed below the shader model they arrived with: barycentrics and
+- the wave lane counts of `D3D12_FEATURE_D3D12_OPTIONS1`, which Windows'
+  runtime refuses below 4 lanes or out of order whether or not wave operations
+  are offered;
+- no feature claimed below the shader model it arrived with: barycentrics and
   view instancing at 6.1, 16-bit shader ops at 6.2, mesh shaders and sampler
-  feedback at 6.5.
-
-It also records and runs a list with the empty stream output targets and the
-predication off that the translation layers under D3D9On12 and D3D11On12 bind
-after every reset, which aborted the process before.
+  feedback at 6.5, which the runtime refuses too;
+- a list recorded and run with the empty stream output targets and the
+  predication off that the translation layers under D3D9On12 and D3D11On12
+  bind after every reset;
+- a texture committed on a shared heap with directx-native's linear-export
+  flag, as a guest's swapchain buffer is: its `CreateSharedHandle`
+  descriptor, its memory read through the descriptor's fd after a clear, and
+  the same memory cleared through `OpenSharedHandle` and through a Direct3D
+  11 device's `OpenSharedResource`, as the guest's compositor opens it.
 
 Same output format, no `[CRC]` lines.
 
 ```
 clang++ -std=c++20 -O1 \
   -I../../include/native/mingw-w64 -I../../include/native/windows \
-  -I../../include/native/directx \
+  -I../../include/native/directx -I../../subprojects/directx-native/include \
   d3d12_test.cpp -o d3d12_test \
   -L../../build-native/src/dxmt-native -ldxmt-native \
   -Wl,-rpath,$PWD/../../build-native/src/dxmt-native

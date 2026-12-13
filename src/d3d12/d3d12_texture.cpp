@@ -20,6 +20,11 @@
 #include "d3d12_pageable.hpp"
 #include "dxmt_format.hpp"
 #include "com/com_pointer.hpp"
+#ifdef DXMT_NATIVE
+#include "d3d11.h"
+#include "dxmt_shared_texture.hpp"
+#include <unistd.h>
+#endif
 
 namespace dxmt {
 
@@ -170,10 +175,84 @@ EncodeComponentMapping(UINT Shader4ComponentMapping, WMTPixelFormat Format) {
   return WMTPixelFormat(ENCODE_FORMAT_SWIZZLE(Format, Map[MappingR], Map[MappingG], Map[MappingB], Map[MappingA]));
 }
 
+#ifdef DXMT_NATIVE
+// A shared texture's descriptor describes it in Direct3D 11 terms, so a Direct3D 11 device opens it too.
+static dxn_texture_meta
+SharedTextureMeta(const D3D12_RESOURCE_DESC &desc) {
+  dxn_texture_meta meta = {};
+  meta.width = desc.Width;
+  meta.height = desc.Height;
+  meta.mip_levels = desc.MipLevels;
+  meta.array_size = desc.DepthOrArraySize;
+  meta.dxgi_format = desc.Format;
+  meta.sample_count = desc.SampleDesc.Count;
+  meta.sample_quality = desc.SampleDesc.Quality;
+  meta.usage = D3D11_USAGE_DEFAULT;
+  if (!(desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE))
+    meta.bind_flags |= D3D11_BIND_SHADER_RESOURCE;
+  if (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)
+    meta.bind_flags |= D3D11_BIND_RENDER_TARGET;
+  if (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
+    meta.bind_flags |= D3D11_BIND_DEPTH_STENCIL;
+  if (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+    meta.bind_flags |= D3D11_BIND_UNORDERED_ACCESS;
+  meta.misc_flags = D3D11_RESOURCE_MISC_SHARED;
+  return meta;
+}
+#endif
+
 class MTLD3D12Texture : public MTLD3D12Pageable<MTLD3D12Resource> {
   D3D12_RESOURCE_DESC desc_;
   D3D12_HEAP_PROPERTIES heap_props_;
   D3D12_HEAP_FLAGS heap_flags_;
+#ifdef DXMT_NATIVE
+  // A texture committed on a shared heap, or opened from another's descriptor, lives in shared memory this owns.
+  dxn_shared_texture shared_ = {};
+#endif
+
+  HRESULT
+  Describe(WMTTextureInfo &texture_info) {
+    HRESULT hr = PopulateWMTTextureInfo(device_->GetMTLDevice(), texture_info, desc_);
+    if (FAILED(hr))
+      return hr;
+
+    if (!desc_.MipLevels)
+      desc_.MipLevels = texture_info.mipmap_level_count;
+
+    if (!desc_.Alignment) {
+      desc_.Alignment = desc_.SampleDesc.Count > 1 ? D3D12_DEFAULT_MSAA_RESOURCE_PLACEMENT_ALIGNMENT
+                                                   : D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+    }
+    return S_OK;
+  }
+
+  // A linear texture over a buffer is resident through its buffer.
+  WMT::Allocation
+  ResidentAllocation() {
+    auto allocation = texture->current();
+    if (WMT::Buffer buffer = allocation->buffer())
+      return buffer;
+    return allocation->texture();
+  }
+
+#ifdef DXMT_NATIVE
+  HRESULT
+  AllocateShared(const WMTTextureInfo &texture_info, const dxn_shared_texture *pOpened) {
+    Rc<Texture> shared_texture;
+    Rc<TextureAllocation> allocation;
+    HRESULT hr = AllocateShmLinearTexture2D(
+        device_->GetMTLDevice(), SharedTextureMeta(desc_), texture_info, pOpened ? pOpened->fd : -1,
+        pOpened ? pOpened->planes[0].pitch : 0, pOpened ? pOpened->size : 0, pOpened ? pOpened->planes[0].offset : 0,
+        shared_texture, allocation, shared_
+    );
+    if (FAILED(hr))
+      return hr;
+    texture = std::move(shared_texture);
+    texture->rename(std::move(allocation));
+    device_->RegisterResidency(ResidentAllocation());
+    return S_OK;
+  }
+#endif
 
 public:
   MTLD3D12Texture(MTLD3D12Device *pDevice) : MTLD3D12Pageable<MTLD3D12Resource>(pDevice) {}
@@ -187,6 +266,10 @@ public:
     desc_ = *pDesc;
     heap_props_ = *pHeapProps;
     heap_flags_ = HeapFlags;
+#ifdef DXMT_NATIVE
+    // Every shared texture here is linear, as the flag asks; it is not part of the resource's description.
+    heap_flags_ = (D3D12_HEAP_FLAGS)(heap_flags_ & ~DXN_MISC_LINEAR_EXPORT);
+#endif
 
     switch (InitialState) {
     case D3D12_RESOURCE_STATE_RENDER_TARGET: {
@@ -199,17 +282,14 @@ public:
     }
 
     WMTTextureInfo texture_info;
-    HRESULT hr = PopulateWMTTextureInfo(device_->GetMTLDevice(), texture_info, desc_);
+    HRESULT hr = Describe(texture_info);
     if (FAILED(hr))
       return hr;
 
-    if (!desc_.MipLevels)
-      desc_.MipLevels = texture_info.mipmap_level_count;
-
-    if (!desc_.Alignment) {
-      desc_.Alignment = desc_.SampleDesc.Count > 1 ? D3D12_DEFAULT_MSAA_RESOURCE_PLACEMENT_ALIGNMENT
-                                                   : D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
-    }
+#ifdef DXMT_NATIVE
+    if ((heap_flags_ & D3D12_HEAP_FLAG_SHARED) && !pHeap)
+      return AllocateShared(texture_info, nullptr);
+#endif
 
     if (pHeap) {
       auto size_and_align = device_->GetMTLDevice().heapTextureSizeAndAlign(texture_info);
@@ -223,15 +303,39 @@ public:
       texture->rename(texture->allocate(flags, pHeap->heap, HeapOffset));
     } else {
       texture->rename(texture->allocate(flags));
-      device_->RegisterResidency(texture->current()->texture());
+      device_->RegisterResidency(ResidentAllocation());
     }
 
     return S_OK;
   };
 
+#ifdef DXMT_NATIVE
+  HRESULT
+  Open(const D3D12_RESOURCE_DESC &desc, const dxn_shared_texture *pShared) {
+    desc_ = desc;
+    heap_props_ = {D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1, 1};
+    heap_flags_ = D3D12_HEAP_FLAG_SHARED;
+
+    WMTTextureInfo texture_info;
+    HRESULT hr = Describe(texture_info);
+    if (FAILED(hr))
+      return hr;
+    return AllocateShared(texture_info, pShared);
+  }
+
+  const dxn_shared_texture *
+  SharedTexture() final {
+    return shared_.magic == DXN_SHARED_TEXTURE_MAGIC ? &shared_ : nullptr;
+  }
+#endif
+
   ~MTLD3D12Texture() {
     if (texture && texture->current() && !texture->current()->flags().test(TextureAllocationFlag::AllocatedOnHeap))
-      device_->UnregisterResidency(texture->current()->texture());
+      device_->UnregisterResidency(ResidentAllocation());
+#ifdef DXMT_NATIVE
+    if (shared_.magic == DXN_SHARED_TEXTURE_MAGIC && shared_.fd >= 0)
+      close(shared_.fd);
+#endif
   }
 
   HRESULT
@@ -858,6 +962,43 @@ CreateCommittedTexture(
     return S_FALSE;
   return texture->QueryInterface(riid, ppResource);
 }
+
+#ifdef DXMT_NATIVE
+HRESULT
+OpenSharedTexture(MTLD3D12Device *pDevice, const dxn_shared_texture *pShared, REFIID riid, void **ppResource) {
+  if (!dxn_shared_check(pShared, DXN_SHARED_TEXTURE_MAGIC, sizeof(*pShared)) || pShared->fd < 0 ||
+      pShared->plane_count != 1)
+    return E_INVALIDARG;
+
+  const dxn_texture_meta &meta = pShared->meta;
+  D3D12_RESOURCE_DESC desc = {};
+  desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+  desc.Width = meta.width;
+  desc.Height = meta.height;
+  desc.DepthOrArraySize = meta.array_size;
+  desc.MipLevels = meta.mip_levels;
+  desc.Format = (DXGI_FORMAT)meta.dxgi_format;
+  desc.SampleDesc.Count = meta.sample_count;
+  desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+  if (meta.bind_flags & D3D11_BIND_RENDER_TARGET)
+    desc.Flags |= D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+  if (meta.bind_flags & D3D11_BIND_UNORDERED_ACCESS)
+    desc.Flags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+  if (meta.bind_flags & D3D11_BIND_DEPTH_STENCIL) {
+    desc.Flags |= D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+    if (!(meta.bind_flags & D3D11_BIND_SHADER_RESOURCE))
+      desc.Flags |= D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE;
+  }
+
+  auto texture = Com(new MTLD3D12Texture(pDevice));
+  HRESULT hr = texture->Open(desc, pShared);
+  if (FAILED(hr))
+    return hr;
+  if (!ppResource)
+    return S_FALSE;
+  return texture->QueryInterface(riid, ppResource);
+}
+#endif
 
 HRESULT
 CreatePlacedTexture(

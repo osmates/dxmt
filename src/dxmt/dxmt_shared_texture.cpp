@@ -1,8 +1,10 @@
 #ifndef _WIN32
 
-#include "d3d11_texture_shared_native.hpp"
-#include "d3d11_resource.hpp"
+#include "dxmt_shared_texture.hpp"
+#include "d3d11.h"
 #include "dxmt_format.hpp"
+#include "log/log.hpp"
+#include "util_math.hpp"
 
 #include <cstdint>
 #include <errno.h>
@@ -19,25 +21,25 @@ namespace dxmt {
 
 HRESULT
 AllocateShmLinearTexture2D(
-    MTLD3D11Device *pDevice, const D3D11_TEXTURE2D_DESC1 &finalDesc, const WMTTextureInfo &info, int import_fd,
-    uint64_t import_stride, uint64_t import_size, uint64_t import_offset, Rc<Texture> &out_texture,
-    Rc<TextureAllocation> &out_allocation, shm_texture_pod &out_pod
+    WMT::Device device, const dxn_texture_meta &meta, const WMTTextureInfo &info, int import_fd, uint64_t import_stride,
+    uint64_t import_size, uint64_t import_offset, Rc<Texture> &out_texture, Rc<TextureAllocation> &out_allocation,
+    dxn_shared_texture &out_pod
 ) {
   /* Metal linear (buffer-backed) textures: 2D, single subresource, no
    * compressed/depth formats, no MSAA.  Real shared-texture traffic is
    * BGRA8-family render targets, which all fit. */
-  if (finalDesc.MipLevels != 1 || finalDesc.ArraySize != 1 || finalDesc.SampleDesc.Count > 1 ||
-      (finalDesc.MiscFlags & D3D11_RESOURCE_MISC_TEXTURECUBE)) {
-    ERR("shm texture: unsupported layout (mips=", finalDesc.MipLevels, " array=", finalDesc.ArraySize,
-        " samples=", finalDesc.SampleDesc.Count, ")");
+  if (meta.mip_levels != 1 || meta.array_size != 1 || meta.sample_count > 1 ||
+      (meta.misc_flags & D3D11_RESOURCE_MISC_TEXTURECUBE)) {
+    ERR("shm texture: unsupported layout (mips=", meta.mip_levels, " array=", meta.array_size,
+        " samples=", meta.sample_count, ")");
     return E_FAIL;
   }
 
   MTL_DXGI_FORMAT_DESC format_desc;
-  if (FAILED(MTLQueryDXGIFormat(pDevice->GetMTLDevice(), finalDesc.Format, format_desc)) ||
+  if (FAILED(MTLQueryDXGIFormat(device, meta.dxgi_format, format_desc)) ||
       format_desc.PixelFormat == WMTPixelFormatInvalid || format_desc.BytesPerTexel == 0 ||
       (format_desc.Flag & (MTL_DXGI_FORMAT_BC | MTL_DXGI_FORMAT_DEPTH_PLANER | MTL_DXGI_FORMAT_STENCIL_PLANER))) {
-    ERR("shm texture: format ", finalDesc.Format, " cannot back a linear texture");
+    ERR("shm texture: format ", meta.dxgi_format, " cannot back a linear texture");
     return E_FAIL;
   }
 
@@ -49,20 +51,17 @@ AllocateShmLinearTexture2D(
      * the Texture constructor truncates to. */
     stride = import_stride;
     logical_size = import_size;
-    if (!stride || !finalDesc.Height || stride > UINT32_MAX || logical_size > UINT32_MAX ||
-        stride < (uint64_t)finalDesc.Width * format_desc.BytesPerTexel ||
-        logical_size / stride < finalDesc.Height) {
+    if (!stride || !meta.height || stride > UINT32_MAX || logical_size > UINT32_MAX ||
+        stride < (uint64_t)meta.width * format_desc.BytesPerTexel || logical_size / stride < meta.height) {
       ERR("shm texture: import descriptor stride/size inconsistent");
       return E_INVALIDARG;
     }
   } else {
-    uint32_t bytes_per_row, bytes_per_image, bytes_per_slice;
-    if (FAILED(GetLinearTextureLayout(pDevice, finalDesc, 0, bytes_per_row, bytes_per_image, bytes_per_slice, true))) {
-      ERR("shm texture: no linear layout for format ", finalDesc.Format);
-      return E_FAIL;
-    }
-    stride = bytes_per_row;
-    logical_size = bytes_per_image;
+    stride = align<uint64_t>(
+        (uint64_t)format_desc.BytesPerTexel * meta.width,
+        device.minimumLinearTextureAlignmentForPixelFormat(format_desc.PixelFormat)
+    );
+    logical_size = stride * meta.height;
   }
 
   /* The surface may start part-way into the object (a texture placed in a
@@ -109,7 +108,7 @@ AllocateShmLinearTexture2D(
   buffer_info.options = WMTResourceHazardTrackingModeUntracked; /* StorageModeShared */
   buffer_info.memory.set(mapped);
   buffer_info.gpu_address = 0;
-  auto buffer = pDevice->GetMTLDevice().newBufferMapped(buffer_info);
+  auto buffer = device.newBufferMapped(buffer_info);
   if (!buffer) {
     ERR("shm texture: newBufferWithBytesNoCopy failed");
     munmap(mapped, mapped_size);
@@ -124,12 +123,12 @@ AllocateShmLinearTexture2D(
 
   Flags<TextureAllocationFlag> flags;
   flags.set(TextureAllocationFlag::Shared);
-  if (finalDesc.Usage == D3D11_USAGE_IMMUTABLE)
+  if (meta.usage == D3D11_USAGE_IMMUTABLE)
     flags.set(TextureAllocationFlag::GpuReadonly);
-  if (!(finalDesc.BindFlags & (D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_RENDER_TARGET | D3D11_BIND_DEPTH_STENCIL)))
+  if (!(meta.bind_flags & (D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_RENDER_TARGET | D3D11_BIND_DEPTH_STENCIL)))
     flags.set(TextureAllocationFlag::ShaderReadonly);
 
-  Rc<Texture> texture = new Texture((unsigned)logical_size, (unsigned)stride, linear_info, pDevice->GetMTLDevice());
+  Rc<Texture> texture = new Texture((unsigned)logical_size, (unsigned)stride, linear_info, device);
   Rc<TextureAllocation> allocation =
       texture->allocateFromBuffer(std::move(buffer), (uint8_t *)mapped + delta, (unsigned)delta, flags);
   if (!allocation->texture()) {
@@ -151,18 +150,7 @@ AllocateShmLinearTexture2D(
   out_pod = {};
   DXN_SHARED_INIT(&out_pod, DXN_SHARED_TEXTURE_MAGIC);
   out_pod.fd = pod_fd;
-  out_pod.meta.width = finalDesc.Width;
-  out_pod.meta.height = finalDesc.Height;
-  out_pod.meta.mip_levels = finalDesc.MipLevels;
-  out_pod.meta.array_size = finalDesc.ArraySize;
-  out_pod.meta.dxgi_format = finalDesc.Format;
-  out_pod.meta.sample_count = finalDesc.SampleDesc.Count;
-  out_pod.meta.sample_quality = finalDesc.SampleDesc.Quality;
-  out_pod.meta.usage = finalDesc.Usage;
-  out_pod.meta.bind_flags = finalDesc.BindFlags;
-  out_pod.meta.cpu_access_flags = finalDesc.CPUAccessFlags;
-  out_pod.meta.misc_flags = finalDesc.MiscFlags;
-  out_pod.meta.texture_layout = finalDesc.TextureLayout;
+  out_pod.meta = meta;
   out_pod.plane_count = 1;
   out_pod.planes[0].offset = offset;
   out_pod.planes[0].pitch = stride;

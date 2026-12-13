@@ -24,6 +24,7 @@ dxmt_src = [
   'dxmt_counter.cpp',
   'dxmt_fence.cpp',
   'dxmt_keyed_mutex.cpp',
+  'dxmt_shared_texture.cpp',
 ]
 
 dxmt_shaders = [

@@ -699,12 +699,40 @@ public:
   CreateSharedHandle(
       ID3D12DeviceChild *object, const SECURITY_ATTRIBUTES *attributes, DWORD access, const WCHAR *name, HANDLE *handle
   ) {
+#ifdef DXMT_NATIVE
+    if (!object || !handle)
+      return E_INVALIDARG;
+    *handle = nullptr;
+    // A native handle has no namespace to be opened by name from.
+    if (name)
+      return E_NOTIMPL;
+    Com<ID3D12Resource> resource;
+    if (FAILED(object->QueryInterface(IID_PPV_ARGS(&resource))))
+      return E_NOTIMPL;
+    // This image exports no shared_handle_close, so the handle stays the resource's, as dxn_shared.h allows.
+    auto shared = static_cast<MTLD3D12Resource *>(resource.ptr())->SharedTexture();
+    if (!shared)
+      return E_INVALIDARG;
+    *handle = reinterpret_cast<HANDLE>(const_cast<dxn_shared_texture *>(shared));
+    return S_OK;
+#else
     return E_NOTIMPL;
+#endif
   };
 
   HRESULT STDMETHODCALLTYPE
   OpenSharedHandle(HANDLE handle, REFIID riid, void **object) {
+#ifdef DXMT_NATIVE
+    InitReturnPtr(object);
+    auto header = reinterpret_cast<const dxn_shared_header *>(handle);
+    if (!header)
+      return E_INVALIDARG;
+    if (header->magic == DXN_SHARED_TEXTURE_MAGIC)
+      return OpenSharedTexture(this, reinterpret_cast<const dxn_shared_texture *>(handle), riid, object);
     return E_NOTIMPL;
+#else
+    return E_NOTIMPL;
+#endif
   };
 
   HRESULT STDMETHODCALLTYPE

@@ -28,6 +28,9 @@
 #include "dxmt_fence.hpp"
 #include "dxmt_format.hpp"
 #include "dxmt_presenter.hpp"
+#ifdef DXMT_NATIVE
+#include <directx-native/dxn_shared.h>
+#endif
 #include "dxmt_texture.hpp"
 #include "log/log.hpp"
 
@@ -82,6 +85,14 @@ public:
       UINT *TotalTileCount, D3D12_PACKED_MIP_INFO *PackedMipInfo, D3D12_TILE_SHAPE *StandardTileShape,
       UINT *SubresourceTilingCount, UINT FirstSubresourceTiling, D3D12_SUBRESOURCE_TILING *SubresourceTilings
   ) = 0;
+
+#ifdef DXMT_NATIVE
+  // What CreateSharedHandle gives for a resource committed on a shared heap, null for any other.
+  virtual const dxn_shared_texture *
+  SharedTexture() {
+    return nullptr;
+  }
+#endif
 };
 
 class MTLD3D12Heap : public ID3D12Heap {
@@ -231,6 +242,10 @@ CreatePlacedTexture(
     MTLD3D12Device *pDevice, MTLD3D12Heap *pHeap, UINT64 HeapOffset, const D3D12_RESOURCE_DESC *pDesc,
     D3D12_RESOURCE_STATES InitialState, const D3D12_CLEAR_VALUE *OptimizedClearValue, REFIID riid, void **ppResource
 );
+
+#ifdef DXMT_NATIVE
+HRESULT OpenSharedTexture(MTLD3D12Device *pDevice, const dxn_shared_texture *pShared, REFIID riid, void **ppResource);
+#endif
 
 HRESULT CreateCommittedBuffer(
     MTLD3D12Device *pDevice, const D3D12_HEAP_PROPERTIES *pHeapProps, D3D12_HEAP_FLAGS HeapFlags,
