@@ -239,8 +239,28 @@ MTLD3D12PipelineState::InitializeShader(
   using namespace microsoft;
   HRESULT hr;
   CDXBCParser Parser;
-  if (FAILED(hr = Parser.ReadDXBC(Bytecode.pShaderBytecode, Bytecode.BytecodeLength)))
+  if (FAILED(hr = Parser.ReadDXBC(Bytecode.pShaderBytecode, Bytecode.BytecodeLength))) {
+    if (Bytecode.pShaderBytecode && Bytecode.BytecodeLength >= sizeof(DXBCHeader)) {
+      auto header = static_cast<const DXBCHeader *>(Bytecode.pShaderBytecode);
+      auto index = reinterpret_cast<const UINT32 *>(header + 1);
+      std::string blobs;
+      for (UINT32 b = 0; b < header->BlobCount && sizeof(DXBCHeader) + (b + 1) * 4 <= Bytecode.BytecodeLength; b++) {
+        blobs += str::format(" ", index[b]);
+        if (index[b] + sizeof(DXBCBlobHeader) <= Bytecode.BytecodeLength) {
+          auto blob =
+              reinterpret_cast<const DXBCBlobHeader *>(static_cast<const BYTE *>(Bytecode.pShaderBytecode) + index[b]);
+          blobs +=
+              str::format(":", std::string(reinterpret_cast<const char *>(&blob->BlobFourCC), 4), ":", blob->BlobSize);
+        }
+      }
+      ERR("Shader container refused: ", Bytecode.BytecodeLength, " bytes, its header says ",
+          std::string(reinterpret_cast<const char *>(&header->DXBCHeaderFourCC), 4), " ", header->Version.Major, ".",
+          header->Version.Minor, ", ", header->ContainerSizeInBytes, " bytes, ", header->BlobCount, " blobs at", blobs);
+    } else {
+      ERR("Shader container refused: ", Bytecode.BytecodeLength, " bytes");
+    }
     return hr;
+  }
 
   SM50Error error;
   if (SM50Initialize(Bytecode.pShaderBytecode, Bytecode.BytecodeLength, ppShader, pRefl, &error)) {
