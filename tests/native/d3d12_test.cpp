@@ -2,7 +2,9 @@
 #include <windows.h>
 #include <d3d12.h>
 
+#include <chrono>
 #include <cstdio>
+#include <thread>
 
 static int g_fails = 0;
 static int g_passes = 0;
@@ -68,6 +70,46 @@ static void test_shader_model_gates(ID3D12Device *device) {
             sm.HighestShaderModel >= D3D_SHADER_MODEL_6_5);
 }
 
+// Windows' translation layers under D3D9On12 and D3D11On12 bind these again
+// after every list reset, apps that never stream out or predicate included.
+static void test_list_default_state(ID3D12Device *device) {
+  const char *T = "list_default_state";
+  ID3D12CommandQueue *queue = nullptr;
+  ID3D12CommandAllocator *allocator = nullptr;
+  ID3D12GraphicsCommandList *list = nullptr;
+  ID3D12Fence *fence = nullptr;
+  D3D12_COMMAND_QUEUE_DESC qd = {D3D12_COMMAND_LIST_TYPE_DIRECT};
+  CHECK(T, SUCCEEDED(device->CreateCommandQueue(
+               &qd, __uuidof(ID3D12CommandQueue), (void **)&queue)));
+  CHECK(T, SUCCEEDED(device->CreateCommandAllocator(
+               D3D12_COMMAND_LIST_TYPE_DIRECT, __uuidof(ID3D12CommandAllocator),
+               (void **)&allocator)));
+  CHECK(T, SUCCEEDED(device->CreateCommandList(
+               0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator, nullptr,
+               __uuidof(ID3D12GraphicsCommandList), (void **)&list)));
+  CHECK(T,
+        SUCCEEDED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE,
+                                      __uuidof(ID3D12Fence), (void **)&fence)));
+  if (!queue || !allocator || !list || !fence)
+    return;
+
+  D3D12_STREAM_OUTPUT_BUFFER_VIEW none[D3D12_SO_BUFFER_SLOT_COUNT] = {};
+  list->SOSetTargets(0, D3D12_SO_BUFFER_SLOT_COUNT, none);
+  list->SetPredication(nullptr, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
+  CHECK(T, SUCCEEDED(list->Close()));
+  ID3D12CommandList *lists[] = {list};
+  queue->ExecuteCommandLists(1, lists);
+  CHECK(T, SUCCEEDED(queue->Signal(fence, 1)));
+  for (int i = 0; i < 500 && fence->GetCompletedValue() < 1; i++)
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  CHECK(T, fence->GetCompletedValue() >= 1);
+
+  fence->Release();
+  list->Release();
+  allocator->Release();
+  queue->Release();
+}
+
 int main() {
   ID3D12Device *device = nullptr;
   HRESULT hr = D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_11_0,
@@ -81,6 +123,7 @@ int main() {
 
   test_wave_lane_counts(device);
   test_shader_model_gates(device);
+  test_list_default_state(device);
 
   device->Release();
   printf("[SUMMARY] passed=%d failed=%d\n", g_passes, g_fails);

@@ -61,6 +61,10 @@ DXMT's to a Windows guest's driver, which fails the device on any of them:
   view instancing at 6.1, 16-bit shader ops at 6.2, mesh shaders and sampler
   feedback at 6.5.
 
+It also records and runs a list with the empty stream output targets and the
+predication off that the translation layers under D3D9On12 and D3D11On12 bind
+after every reset, which aborted the process before.
+
 Same output format, no `[CRC]` lines.
 
 ```

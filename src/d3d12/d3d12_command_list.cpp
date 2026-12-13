@@ -1493,7 +1493,7 @@ public:
   };
 
   void STDMETHODCALLTYPE SOSetTargets(UINT StartSlot, UINT Count, const D3D12_STREAM_OUTPUT_BUFFER_VIEW *Views) {
-    IMPLEMENT_ME
+    // No pipeline streams out, as CreatePipelineState refuses one, so a bound target is never written.
   };
 
   void STDMETHODCALLTYPE
@@ -1810,6 +1810,9 @@ public:
   }
 
   void STDMETHODCALLTYPE SetPredication(ID3D12Resource *pBuffer, UINT64 AlignedBufferOffset, D3D12_PREDICATION_OP Op) {
+    // No buffer turns predication off, the state every list starts in.
+    if (!pBuffer)
+      return;
     IMPLEMENT_ME
   };
 
