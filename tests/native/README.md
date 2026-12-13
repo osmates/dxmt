@@ -53,10 +53,15 @@ watchdog-killed, reboot the device (`pymobiledevice3 diagnostics restart`).
 
 `d3d12_test.cpp` needs a library built with `-Denable_d3d12=true`.  It checks
 the capabilities that Windows' D3D12 runtime validates when an embedder hands
-DXMT's to a Windows guest's driver: the wave lane counts of
-`D3D12_FEATURE_D3D12_OPTIONS1`, which the runtime refuses below 4 lanes or
-out of order whether or not wave operations are offered.  Same output format,
-no `[CRC]` lines.
+DXMT's to a Windows guest's driver, which fails the device on any of them:
+
+- the wave lane counts of `D3D12_FEATURE_D3D12_OPTIONS1`, refused below 4
+  lanes or out of order whether or not wave operations are offered;
+- features claimed below the shader model they arrived with: barycentrics and
+  view instancing at 6.1, 16-bit shader ops at 6.2, mesh shaders and sampler
+  feedback at 6.5.
+
+Same output format, no `[CRC]` lines.
 
 ```
 clang++ -std=c++20 -O1 \
