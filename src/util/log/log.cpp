@@ -11,6 +11,10 @@
 #include <iostream>
 #include <utility>
 
+#if defined(DXMT_NATIVE) && defined(__APPLE__)
+#include <os/log.h>
+#endif
+
 #include "log.hpp"
 
 #include "../util_env.hpp"
@@ -56,6 +60,12 @@ void Logger::emitMsg(LogLevel level, const std::string &message) {
 
     const char *prefix = s_prefixes.at(static_cast<uint32_t>(level));
 
+#if defined(DXMT_NATIVE) && defined(__APPLE__)
+    static std::array<os_log_type_t, 5> s_osLogTypes = {
+        {OS_LOG_TYPE_DEBUG, OS_LOG_TYPE_DEBUG, OS_LOG_TYPE_INFO,
+         OS_LOG_TYPE_DEFAULT, OS_LOG_TYPE_ERROR}};
+#endif
+
     if (!std::exchange(m_initialized, true)) {
 #ifdef _WIN32
       HMODULE ntdll = GetModuleHandleA("ntdll.dll");
@@ -88,6 +98,14 @@ void Logger::emitMsg(LogLevel level, const std::string &message) {
 
       if (m_fileStream)
         m_fileStream << adjusted;
+
+#if defined(DXMT_NATIVE) && defined(__APPLE__)
+      // A process that loads DXMT may have no stderr anyone reads, as a server
+      // spawned with /dev/null has.
+      os_log_with_type(OS_LOG_DEFAULT,
+                       s_osLogTypes.at(static_cast<uint32_t>(level)),
+                       "%{public}s%{public}s", prefix, line.c_str());
+#endif
     }
   }
 }
