@@ -159,12 +159,21 @@ public:
 
   HRESULT STDMETHODCALLTYPE
   CreateGraphicsPipelineState(const D3D12_GRAPHICS_PIPELINE_STATE_DESC *pDesc, REFIID riid, void **ppPipelineState) {
-    return dxmt::CreateGraphicsPipelineState(this, pDesc, riid, ppPipelineState);
+    HRESULT hr = dxmt::CreateGraphicsPipelineState(this, pDesc, riid, ppPipelineState);
+    if (FAILED(hr))
+      ERR("CreateGraphicsPipelineState: VS ", pDesc->VS.BytecodeLength, " bytes, PS ", pDesc->PS.BytecodeLength,
+          " bytes, ", pDesc->NumRenderTargets, " render targets, depth format ", pDesc->DSVFormat,
+          pDesc->pRootSignature ? ", a root signature" : ", no root signature", ": 0x", std::hex, uint32_t(hr));
+    return hr;
   };
 
   HRESULT STDMETHODCALLTYPE
   CreateComputePipelineState(const D3D12_COMPUTE_PIPELINE_STATE_DESC *pDesc, REFIID riid, void **ppPipelineState) {
-    return dxmt::CreateComputePipelineState(this, pDesc, riid, ppPipelineState);
+    HRESULT hr = dxmt::CreateComputePipelineState(this, pDesc, riid, ppPipelineState);
+    if (FAILED(hr))
+      ERR("CreateComputePipelineState: CS ", pDesc->CS.BytecodeLength, " bytes",
+          pDesc->pRootSignature ? ", a root signature" : ", no root signature", ": 0x", std::hex, uint32_t(hr));
+    return hr;
   };
 
   HRESULT STDMETHODCALLTYPE
