@@ -352,6 +352,10 @@ public:
 
 class ComputePipelineState : public Object {
 public:
+  uint64_t
+  threadExecutionWidth() {
+    return MTLComputePipelineState_threadExecutionWidth(handle);
+  }
 };
 
 class RenderPipelineState : public Object {

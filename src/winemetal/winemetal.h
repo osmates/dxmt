@@ -1971,6 +1971,8 @@ MTLBuffer_updateContents(obj_handle_t buffer, uint64_t offset, struct WMTConstMe
 WINEMETAL_API obj_handle_t
 MTLDevice_newBufferMapped(obj_handle_t device, struct WMTBufferInfo *info);
 
+WINEMETAL_API uint64_t MTLComputePipelineState_threadExecutionWidth(obj_handle_t pso);
+
 WINEMETAL_API obj_handle_t SharedEventListener_create();
 
 WINEMETAL_API void SharedEventListener_start(obj_handle_t shared_event_listener);

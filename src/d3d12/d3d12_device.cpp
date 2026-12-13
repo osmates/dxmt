@@ -49,6 +49,8 @@ class MTLD3D12DeviceImpl : public MTLD3D12Object<ComObject<MTLD3D12Device>> {
 
   D3D_FEATURE_LEVEL min_feature_level_;
 
+  UINT simd_width_ = 0;
+
 public:
   MTLD3D12DeviceImpl(IMTLDXGIAdapter *adapter, D3D_FEATURE_LEVEL min_feature_level) :
       adapter_(adapter),
@@ -72,6 +74,15 @@ public:
     default_depth_stencil_state = GetMTLDevice().newDepthStencilState(info);
 
     mesh_icb_supported = GetMTLDevice().supportsFamily(WMTGPUFamilyApple9);
+
+    // Metal reports the SIMD-group width only per compute pipeline.
+    auto simd_probe =
+        GetMTLDevice().newComputePipelineState(command_library.getLibrary().newFunction("clear_buffer_uint"), err);
+    if (!simd_probe) {
+      ERR("Failed to create a compute pipeline for the SIMD-group width: ", err.description().getUTF8String());
+      return E_FAIL;
+    }
+    simd_width_ = static_cast<UINT>(simd_probe.threadExecutionWidth());
 
     return S_OK;
   };
@@ -335,9 +346,10 @@ public:
         return E_INVALIDARG;
       auto *out = reinterpret_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS1 *>(pFeatureData);
       out->WaveOps = 0;
-      out->WaveLaneCountMin = 0;
-      out->WaveLaneCountMax = 0;
-      out->TotalLaneCount = 0;
+      out->WaveLaneCountMin = simd_width_;
+      out->WaveLaneCountMax = simd_width_;
+      // Metal has no public core count: vkd3d-proton's fallback when Vulkan gives none, 32 waves.
+      out->TotalLaneCount = 32 * simd_width_;
       // If CheckFeatureSupport succeeds this value will always be true.
       out->ExpandedComputeResourceStates = TRUE;
       out->Int64ShaderOps = TRUE;

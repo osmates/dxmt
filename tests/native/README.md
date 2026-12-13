@@ -1,4 +1,4 @@
-# Native offscreen D3D11 smoke suite
+# Native offscreen smoke suites
 
 Headless tests for `libdxmt-native.dylib`: no swapchain, no window, every test
 renders/computes into ordinary resources and reads back through a STAGING
@@ -48,3 +48,22 @@ provisioning profile, install and launch with pymobiledevice3
 -- Metal validation aborts print the reason there, syslog redacts it); pull
 both via house_arrest.  If `dvt launch` hangs after a previous instance was
 watchdog-killed, reboot the device (`pymobiledevice3 diagnostics restart`).
+
+## Direct3D 12
+
+`d3d12_test.cpp` needs a library built with `-Denable_d3d12=true`.  It checks
+the capabilities that Windows' D3D12 runtime validates when an embedder hands
+DXMT's to a Windows guest's driver: the wave lane counts of
+`D3D12_FEATURE_D3D12_OPTIONS1`, which the runtime refuses below 4 lanes or
+out of order whether or not wave operations are offered.  Same output format,
+no `[CRC]` lines.
+
+```
+clang++ -std=c++20 -O1 \
+  -I../../include/native/mingw-w64 -I../../include/native/windows \
+  -I../../include/native/directx \
+  d3d12_test.cpp -o d3d12_test \
+  -L../../build-native/src/dxmt-native -ldxmt-native \
+  -Wl,-rpath,$PWD/../../build-native/src/dxmt-native
+./d3d12_test
+```

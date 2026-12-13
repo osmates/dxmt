@@ -484,6 +484,13 @@ _MTLDevice_newComputePipelineState(void *obj) {
 }
 
 static NTSTATUS
+_MTLComputePipelineState_threadExecutionWidth(void *obj) {
+  struct unixcall_generic_obj_uint64_ret *params = obj;
+  params->ret = [(id<MTLComputePipelineState>)params->handle threadExecutionWidth];
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS
 _MTLCommandBuffer_blitCommandEncoder(void *obj) {
   struct unixcall_generic_obj_obj_ret *params = obj;
   params->ret = (obj_handle_t)[(id<MTLCommandBuffer>)params->handle blitCommandEncoder];
@@ -3595,6 +3602,7 @@ const void *__wine_unix_call_funcs[] = {
     &_MTLDevice_newLibraryWithSource,
     &_MTLTexture_getBytes,
     &_MTLDevice_newBufferMapped,
+    &_MTLComputePipelineState_threadExecutionWidth,
 };
 
 #ifndef DXMT_NATIVE
@@ -3746,5 +3754,6 @@ const void *__wine_unix_call_wow64_funcs[] = {
     &_MTLDevice_newLibraryWithSource,
     &_MTLTexture_getBytes,
     &_MTLDevice_newBufferMapped,
+    &_MTLComputePipelineState_threadExecutionWidth,
 };
 #endif

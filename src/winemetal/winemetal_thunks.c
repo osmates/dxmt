@@ -1341,3 +1341,12 @@ MTLDevice_newBufferMapped(obj_handle_t device, struct WMTBufferInfo *info) {
   UNIX_CALL(146, &params);
   return params.ret;
 }
+
+WINEMETAL_API uint64_t
+MTLComputePipelineState_threadExecutionWidth(obj_handle_t pso) {
+  struct unixcall_generic_obj_uint64_ret params;
+  params.handle = pso;
+  params.ret = 0;
+  UNIX_CALL(147, &params);
+  return params.ret;
+}
