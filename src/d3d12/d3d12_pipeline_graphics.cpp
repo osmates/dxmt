@@ -165,9 +165,17 @@ ExtractMTLInputLayoutElements(
   uint16_t append_offset[32] = {0};
   uint32_t register_mask = 0;
 
+  // No element reads the signature, and a container with the DXIL program alone, as Windows' runtime hands a driver,
+  // has none.
+  if (!NumElements) {
+    *pNumElementsOut = 0;
+    return S_OK;
+  }
+
   CSignatureParser parser;
   HRESULT hr = DXBCGetInputSignature(pShaderBytecodeWithInputSignature, &parser);
   if (FAILED(hr)) {
+    ERR("CreateInputLayout: ", NumElements, " elements but the vertex shader's container has no input signature");
     return hr;
   }
   const D3D11_SIGNATURE_PARAMETER *pParameters;

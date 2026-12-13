@@ -10,6 +10,9 @@
 #include <cstring>
 #include <sys/mman.h>
 #include <thread>
+#include <vector>
+
+#include "shaders_dxil.h"
 
 // GENERIC_ALL, which the native windows.h leaves out.
 static const DWORD kGenericAll = 0x10000000;
@@ -309,6 +312,65 @@ static void test_shared_texture(ID3D12Device *device) {
   texture->Release();
 }
 
+// The DXIL part of a container alone, in a container of its own, as a guest's
+// driver gets it from Windows' runtime.
+static std::vector<unsigned char>
+dxil_program_alone(const unsigned char *container) {
+  uint32_t count, offset;
+  memcpy(&count, container + 28, 4);
+  for (uint32_t i = 0; i < count; i++) {
+    memcpy(&offset, container + 32 + 4 * i, 4);
+    if (memcmp(container + offset, "DXIL", 4))
+      continue;
+    uint32_t size;
+    memcpy(&size, container + offset + 4, 4);
+    std::vector<unsigned char> out(44 + size, 0);
+    uint32_t header[] = {0x43425844u,          0, 0, 0, 0, 1,
+                         uint32_t(out.size()), 1, 36};
+    memcpy(out.data(), header, sizeof(header));
+    memcpy(out.data() + 36, container + offset, 8 + size);
+    return out;
+  }
+  return {};
+}
+
+static void test_dxil_program_alone(ID3D12Device *device) {
+  const char *T = "dxil_program_alone";
+  D3D12_ROOT_SIGNATURE_DESC rsd = {};
+  ID3DBlob *blob = nullptr;
+  ID3D12RootSignature *rs = nullptr;
+  CHECK(T, SUCCEEDED(D3D12SerializeRootSignature(
+               &rsd, D3D_ROOT_SIGNATURE_VERSION_1, &blob, nullptr)));
+  CHECK(T, SUCCEEDED(device->CreateRootSignature(
+               0, blob->GetBufferPointer(), blob->GetBufferSize(),
+               __uuidof(ID3D12RootSignature), (void **)&rs)));
+  blob->Release();
+  std::vector<unsigned char> alone = dxil_program_alone(dxil_vs_vertex_id);
+  CHECK(T, !alone.empty());
+
+  D3D12_GRAPHICS_PIPELINE_STATE_DESC desc = {};
+  desc.pRootSignature = rs;
+  desc.VS = {dxil_vs_vertex_id, dxil_vs_vertex_id_len};
+  desc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+  desc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+  desc.RasterizerState.DepthClipEnable = TRUE;
+  desc.SampleMask = UINT_MAX;
+  desc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+  desc.SampleDesc.Count = 1;
+  ID3D12PipelineState *pso = nullptr;
+  CHECK(T, SUCCEEDED(device->CreateGraphicsPipelineState(
+               &desc, __uuidof(ID3D12PipelineState), (void **)&pso)));
+  if (pso)
+    pso->Release();
+  pso = nullptr;
+  desc.VS = {alone.data(), alone.size()};
+  CHECK(T, SUCCEEDED(device->CreateGraphicsPipelineState(
+               &desc, __uuidof(ID3D12PipelineState), (void **)&pso)));
+  if (pso)
+    pso->Release();
+  rs->Release();
+}
+
 int main() {
   ID3D12Device *device = nullptr;
   HRESULT hr = D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_11_0,
@@ -324,6 +386,7 @@ int main() {
   test_shader_model_gates(device);
   test_list_default_state(device);
   test_shared_texture(device);
+  test_dxil_program_alone(device);
 
   device->Release();
   printf("[SUMMARY] passed=%d failed=%d\n", g_passes, g_fails);

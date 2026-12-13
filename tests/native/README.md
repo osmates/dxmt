@@ -69,7 +69,14 @@ to one:
   flag, as a guest's swapchain buffer is: its `CreateSharedHandle`
   descriptor, its memory read through the descriptor's fd after a clear, and
   the same memory cleared through `OpenSharedHandle` and through a Direct3D
-  11 device's `OpenSharedResource`, as the guest's compositor opens it.
+  11 device's `OpenSharedResource`, as the guest's compositor opens it;
+- a pipeline whose vertex shader comes as a container holding the DXIL
+  program alone, as Windows' runtime hands a guest's driver its own shaders
+  and Vulkan's Dozen driver's, with no input layout to need a signature.
+
+Its DXIL shader is compiled offline with dxc (SM 6.0) and embedded
+(`shaders_dxil.h`, regenerate with `xxd -n dxil_<name> -i <name>.cso`, the
+command line is in `shaders_dxil.hlsl`).
 
 Same output format, no `[CRC]` lines.
 
