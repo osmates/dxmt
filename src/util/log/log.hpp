@@ -62,6 +62,13 @@ private:
   bool m_initialized = false;
   PFN_wineLogOutput m_wineLogOutput = nullptr;
 
+#if defined(DXMT_NATIVE) && defined(__APPLE__)
+  // A guest can make DXMT log without end, so the system log takes a
+  // process's first lines alone.
+  static constexpr uint32_t s_systemLogLines = 200;
+  uint32_t m_systemLogged = 0;
+#endif
+
   void emitMsg(LogLevel level, const std::string &message);
 
   std::string getFileName(const std::string &base);

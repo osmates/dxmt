@@ -102,9 +102,16 @@ void Logger::emitMsg(LogLevel level, const std::string &message) {
 #if defined(DXMT_NATIVE) && defined(__APPLE__)
       // A process that loads DXMT may have no stderr anyone reads, as a server
       // spawned with /dev/null has.
-      os_log_with_type(OS_LOG_DEFAULT,
-                       s_osLogTypes.at(static_cast<uint32_t>(level)),
-                       "%{public}s%{public}s", prefix, line.c_str());
+      if (m_systemLogged < s_systemLogLines) {
+        os_log_with_type(OS_LOG_DEFAULT,
+                         s_osLogTypes.at(static_cast<uint32_t>(level)),
+                         "%{public}s%{public}s", prefix, line.c_str());
+        if (++m_systemLogged == s_systemLogLines)
+          os_log_with_type(OS_LOG_DEFAULT, OS_LOG_TYPE_DEFAULT,
+                           "info:  %u lines logged, later ones go to stderr "
+                           "or DXMT_LOG_PATH alone",
+                           s_systemLogLines);
+      }
 #endif
     }
   }
