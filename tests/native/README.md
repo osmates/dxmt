@@ -341,10 +341,16 @@ hands it to one:
 - 200 and 1000 occlusion queries in one list, each with a draw of its own
   sample count or none, resolved in the list and as it closes, and one whose
   heap is released before the list closes;
-- a list that records more than 256 MB, with a bundle executed 1024 times or
-  one `ResolveQueryData` of 2^23 queries, fails to close, the process grows
-  by no more than that, the allocator takes the next list after a reset, and
-  the list itself resets and draws again;
+- a list that records more than 256 MB, with a bundle executed 1024 times,
+  one `ResolveQueryData` of 2^23 queries or 600000 draws with 512 bytes of
+  arguments each, fails to close, the process grows by no more than that, the
+  allocator takes the next list after a reset, and the list itself resets and
+  draws again;
+- lists with 12 MB of draw arguments, direct and with a geometry shader, and
+  16384 draws or 32768 dispatches in one `ExecuteIndirect`, each adding one to
+  a texel or a word of its own: every one lands once, and a `Reset` gives the
+  memory back. Over 131072 commands in one call are left out, and 2^20 + 1
+  words go through one `WriteBufferImmediate`;
 - a list whose `Close` failed over a query with a begin or an end alone, the
   heap released after it, resets and counts the samples of its next query;
 - 8 allocators released without a `Reset`, each with a list that drew into a
@@ -447,6 +453,16 @@ hands it to one:
   a draw takes its indices from under a smaller buffer;
 - an indexed draw without an index buffer is left out, direct or indirect, and
   an indirect one whose signature brings its own is made;
+- an indirect command's vertex buffer goes to the slot it names in a pipeline
+  of slots 2 and 5, one for slot 7 changes nothing, and its indices are read
+  in the format of its own view. Each with a vertex shader alone, a geometry
+  shader and tessellation;
+- a tessellation draw of 1 or 2 vertices of a 3-point patch, or of triangles,
+  draws nothing, direct, indexed or indirect. The test counts the mesh draws
+  that reach Metal's encoder and stops big and indirect ones there, since one
+  of 2^30 threadgroups hangs the GPU;
+- a colour and a depth clear with no rects clear the whole view, with a
+  pointer or without, and one rect clears itself alone;
 - buffers of 1 TB and more and a texture of 8 TB give `E_OUTOFMEMORY`;
 - a pipeline without a root signature uses its shader's own, and one whose
   shader has none either isn't made; a root signature over 64 DWORDs is refused;
@@ -469,7 +485,7 @@ clang++ -std=c++20 -O1 \
   -I../../include/native/mingw-w64 -I../../include/native/windows \
   -I../../include/native/directx -I../../subprojects/directx-native/include \
   d3d12_test.cpp -o d3d12_test \
-  -L../../build-native/src/dxmt-native -ldxmt-native \
+  -L../../build-native/src/dxmt-native -ldxmt-native -lobjc \
   -Wl,-rpath,$PWD/../../build-native/src/dxmt-native
 ./d3d12_test
 ```
