@@ -72,7 +72,7 @@ MetadataReader
 MetadataReader::slice(unsigned start, unsigned length) {
   if (!md_)
     return MetadataReader(md_.takeError());
-  if (!isa<MDTuple>(*md_))
+  if (!isa_and_nonnull<MDTuple>(*md_))
     return failed("slice requires tuple metadata");
   const MDTuple *tuple = cast<MDTuple>(*md_);
   if (start + length > tuple->getNumOperands())

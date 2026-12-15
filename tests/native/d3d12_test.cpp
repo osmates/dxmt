@@ -2920,6 +2920,130 @@ static void test_signature_usage_masks(ID3D12Device *device) {
   CHECK(T, pixel == 0xff669933);
 }
 
+struct Crafted {
+  const char *name;
+  D3D12_SHADER_BYTECODE code;
+  const char *reason;
+};
+#define CRAFTED(name) #name, {dxil_##name, dxil_##name##_len}
+
+// Makes a pipeline of each program and the usage mask programs' other stages, without a draw. The converter must
+// refuse it for its reason.
+static void refuses(ID3D12Device *device, const char *T, const std::vector<Crafted> &programs) {
+  D3D12_ROOT_PARAMETER param = {};
+  param.ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+  D3D12_ROOT_SIGNATURE_DESC rsd = {1, &param, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT};
+  ID3DBlob *blob = nullptr;
+  ID3D12RootSignature *rs = nullptr;
+  if (SUCCEEDED(D3D12SerializeRootSignature(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &blob, nullptr))) {
+    device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), __uuidof(ID3D12RootSignature),
+                                (void **)&rs);
+    blob->Release();
+  }
+  CHECK(T, rs != nullptr);
+  const auto inputs = [](D3D12_SHADER_BYTECODE vs) {
+    return with_texcoord_inputs((const unsigned char *)vs.pShaderBytecode, vs.BytecodeLength);
+  };
+  auto make = [&](const char *stage, D3D12_SHADER_BYTECODE code) {
+    ID3D12PipelineState *pso = nullptr;
+    if (!strncmp(stage, "cs", 2)) {
+      D3D12_COMPUTE_PIPELINE_STATE_DESC desc = {};
+      desc.pRootSignature = rs;
+      desc.CS = code;
+      device->CreateComputePipelineState(&desc, __uuidof(ID3D12PipelineState), (void **)&pso);
+    } else {
+      const bool tessellated = !strncmp(stage, "hs", 2);
+      auto vs = inputs(!strncmp(stage, "vs", 2) ? code : D3D12_SHADER_BYTECODE{dxil_vs_crafted_usage_mask,
+                                                                                 dxil_vs_crafted_usage_mask_len});
+      const D3D12_INPUT_ELEMENT_DESC layout[] = {{"TEXCOORD", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 0},
+                                                 {"TEXCOORD", 1, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 16}};
+      D3D12_GRAPHICS_PIPELINE_STATE_DESC desc = {};
+      desc.pRootSignature = rs;
+      desc.InputLayout = {layout, 2};
+      desc.VS = {vs.data(), vs.size()};
+      desc.PS = {dxil_ps_crafted_usage_mask, dxil_ps_crafted_usage_mask_len};
+      if (!strncmp(stage, "ps", 2))
+        desc.PS = code;
+      if (!strncmp(stage, "gs", 2))
+        desc.GS = code;
+      if (tessellated) {
+        desc.HS = code;
+        desc.DS = {dxil_ds_crafted_usage_mask, dxil_ds_crafted_usage_mask_len};
+      }
+      desc.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+      desc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+      desc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+      desc.SampleMask = UINT_MAX;
+      desc.PrimitiveTopologyType =
+          tessellated ? D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH : D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+      desc.NumRenderTargets = 1;
+      desc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+      desc.SampleDesc.Count = 1;
+      device->CreateGraphicsPipelineState(&desc, __uuidof(ID3D12PipelineState), (void **)&pso);
+    }
+    if (!pso)
+      return false;
+    pso->Release();
+    return true;
+  };
+  for (Crafted control : {Crafted{CRAFTED(vs_crafted_usage_mask)}, Crafted{CRAFTED(hs_crafted_usage_mask)},
+                          Crafted{CRAFTED(gs_crafted_usage_mask)}, Crafted{CRAFTED(ps_crafted_usage_mask)},
+                          Crafted{CRAFTED(cs_crafted_control)}})
+    CHECK(T, make(control.name, control.code));
+  for (auto &p : programs) {
+    printf("[INFO] %s: %s\n", T, p.name);
+    fflush(stdout);
+    bool made = true;
+    std::string log = logged_while([&] { made = make(p.name, p.code); });
+    const bool for_its_reason = log.find(p.reason) != std::string::npos;
+    if (made || !for_its_reason)
+      printf("[INFO] %s: %s %s\n", T, p.name, made ? "made a pipeline" : "refused for another reason");
+    CHECK(T, !made && for_its_reason);
+  }
+  if (rs)
+    rs->Release();
+}
+
+// Programs craft_metadata.py makes, whose metadata no compiler writes. What the converter reads from it sizes its
+// arrays and loops, so each is refused before anything is made of it.
+static void test_crafted_tess_factors(ID3D12Device *device) {
+  refuses(device, "crafted_tess_factors",
+          {{CRAFTED(hs_crafted_tess_indices), "fewer semantic indices than rows"},
+           {CRAFTED(hs_crafted_tess_rows), "rows out of a signature's range"}});
+}
+
+static void test_crafted_signature_places(ID3D12Device *device) {
+  refuses(device, "crafted_signature_places",
+          {{CRAFTED(hs_crafted_patch_rows), "rows out of a signature's range"},
+           {CRAFTED(vs_crafted_no_rows), "rows out of a signature's range"},
+           {CRAFTED(vs_crafted_start_row), "rows out of a signature's range"},
+           {CRAFTED(ps_crafted_start_col), "columns out of a register's range"}});
+}
+
+static void test_crafted_semantic_indices(ID3D12Device *device) {
+  refuses(device, "crafted_semantic_indices", {{CRAFTED(ps_crafted_half_indices), "expected array metadata"}});
+}
+
+static void test_crafted_null_element(ID3D12Device *device) {
+  refuses(device, "crafted_null_element", {{CRAFTED(ps_crafted_null_element), "slice requires tuple metadata"}});
+}
+
+static void test_crafted_stage_state(ID3D12Device *device) {
+  refuses(device, "crafted_stage_state",
+          {{CRAFTED(gs_crafted_instances), "geometry shader vertex or instance count"},
+           {CRAFTED(cs_crafted_group_size), "thread group size"},
+           {CRAFTED(hs_crafted_points), "hull shader control point count"},
+           {CRAFTED(hs_crafted_domain), "hull shader tessellator state"}});
+}
+
+static void test_crafted_stage_functions(ID3D12Device *device) {
+  refuses(device, "crafted_stage_functions",
+          {{CRAFTED(hs_crafted_no_state), "hull shader without its state"},
+           {CRAFTED(vs_crafted_hull_state), "hull shader state in another stage"},
+           {CRAFTED(ps_crafted_no_body), "entry point without a body"},
+           {CRAFTED(hs_crafted_no_constants), "hull shader without a patch constant function"}});
+}
+
 static void test_shader_model_61_inputs(ID3D12Device *device) {
   const char *T = "shader_model_61_inputs";
   UINT pixel = 0;
@@ -5368,6 +5492,12 @@ static const IsolatedTest kIsolatedTests[] = {
     {"feature_support", test_feature_support},
     {"pipeline_fields", test_pipeline_fields},
     {"copy_bounds", test_copy_bounds},
+    {"crafted_tess_factors", test_crafted_tess_factors},
+    {"crafted_signature_places", test_crafted_signature_places},
+    {"crafted_semantic_indices", test_crafted_semantic_indices},
+    {"crafted_null_element", test_crafted_null_element},
+    {"crafted_stage_state", test_crafted_stage_state},
+    {"crafted_stage_functions", test_crafted_stage_functions},
 };
 
 // Runs `test` in a copy of this program, `--only <name>`, and takes its counts

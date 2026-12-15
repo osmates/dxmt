@@ -211,6 +211,15 @@ hands it to one:
   Mesa's DXIL compiler gives its inputs', while they read and write all four:
   a quad from a vertex buffer, with and without the geometry shader, and a patch
   through the hull and domain shaders draw the colour their vertices give;
+- the programs `craft_metadata.py` makes, with `dxil_assemble`, of the ones
+  above and one edit each to the metadata that sizes the converter's arrays
+  and loops: a signature element with 2^24, 2^20 or no rows, past the 32nd
+  register, before the first column, with fewer semantic indices than rows,
+  with half ones, or null; 2^31 control points, 33 instances, 2^32 threads, a
+  fourth domain; a hull shader without its state or its patch constant
+  function, its state in a vertex shader, and an entry point without a body.
+  Each is refused for its reason. Without the checks five of them crash the
+  library, the 2^24 rows by reading the heap past their semantic indices;
 - CPU descriptor handles as a guest hands them back, on every heap type and
   on CPU-only and shader-visible heaps: a random value and 0, a handle into a
   released heap and into the heap made after it (whose start must differ), a
@@ -331,8 +340,9 @@ hands it to one:
 
 The handle, heap, root signature, allocator, box, `WriteBufferImmediate`,
 clear, queue, fence, view, resolve, bundle, unsupported call, feature,
-pipeline field and copy cases run each in a process of their own (`d3d12_test --only <name>`), so one that
-crashes the library counts as a failure and the rest still run.
+pipeline field, copy, and crafted metadata cases run each in a process of
+their own (`d3d12_test --only <name>`), so one that crashes the library
+counts as a failure and the rest still run.
 
 Its DXIL shaders are compiled offline with dxc and embedded (`shaders_dxil.h`,
 regenerate with `xxd -n dxil_<name> -i <name>.cso`, the command line is at the
