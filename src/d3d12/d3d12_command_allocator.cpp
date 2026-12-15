@@ -51,6 +51,8 @@ CreateCommandAllocator(MTLD3D12Device *pDevice, D3D12_COMMAND_LIST_TYPE Type, RE
 
 HRESULT
 MTLD3D12CommandAllocatorImpl::Initialize() {
+  if (type_ == D3D12_COMMAND_LIST_TYPE_BUNDLE)
+    return S_OK; // a bundle keeps its own calls
 
   if (!cpu_heap_)
     cpu_heap_ = malloc(kCPUHeapSize);

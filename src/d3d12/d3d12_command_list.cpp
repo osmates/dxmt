@@ -1428,7 +1428,10 @@ public:
     // optimization hints later)
   };
 
-  void STDMETHODCALLTYPE ExecuteBundle(ID3D12GraphicsCommandList *CommandList) { IMPLEMENT_ME };
+  void STDMETHODCALLTYPE ExecuteBundle(ID3D12GraphicsCommandList *CommandList) {
+    if (!CommandList || !static_cast<MTLD3D12GraphicsCommandList *>(CommandList)->ExecuteOn(*this))
+      RefuseUnsupported(UnsupportedCall::Bundle, "ExecuteBundle of a list that is not a closed bundle");
+  };
 
   void STDMETHODCALLTYPE SetDescriptorHeaps(UINT HeapCount, ID3D12DescriptorHeap *const *Heaps) {
     // At most one CBV/SRV/UAV heap and one sampler heap.
@@ -2251,6 +2254,8 @@ MTLD3D12CommandAllocatorImpl::CreateCommandList(
 ) {
   if (Type != type_)
     return E_INVALIDARG;
+  if (Type == D3D12_COMMAND_LIST_TYPE_BUNDLE)
+    return CreateBundle(device_, pInitialPipelineState, riid, ppCommandList);
 
   auto cmd_list = Com(new MTLD3D12GraphicsCommandListImpl(device_));
   HRESULT hr = cmd_list->Initialize(this, pInitialPipelineState);

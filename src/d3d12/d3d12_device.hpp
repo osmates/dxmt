@@ -52,6 +52,12 @@ public:
 
   // Closed without error, and its allocator not reset since it was recorded.
   virtual bool IsExecutable() = 0;
+
+  // Makes a closed bundle's calls on `List`; false for anything else.
+  virtual bool
+  ExecuteOn(ID3D12GraphicsCommandList2 &List) {
+    return false;
+  }
 };
 
 class MTLD3D12CommandAllocator : public ID3D12CommandAllocator {
@@ -272,6 +278,9 @@ CreateRootSignature(
     MTLD3D12Device *pDevice, UINT NodeMask, const void *pBytecode, SIZE_T BytecodeLength, REFIID riid,
     void **ppRootSignature
 );
+
+HRESULT
+CreateBundle(MTLD3D12Device *pDevice, ID3D12PipelineState *pInitialState, REFIID riid, void **ppCommandList);
 
 HRESULT
 CreateCommandSignature(

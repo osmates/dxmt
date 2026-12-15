@@ -110,9 +110,9 @@ class MTLD3D12CommandAllocatorImpl : public MTLD3D12Pageable<MTLD3D12CommandAllo
   std::vector<Com<ID3D12DescriptorHeap>> retained_heaps_;
   uint64_t generation_ = 0;
 
-  EncoderData *encoder_last;
-  EncoderData *encoder_current;
-  size_t encoder_count_;
+  EncoderData *encoder_last = nullptr;
+  EncoderData *encoder_current = nullptr;
+  size_t encoder_count_ = 0;
 
   // A list keeps a pointer to its head, so recording another list must not move it.
   std::deque<EncoderData> encoder_lists_;
