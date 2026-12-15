@@ -72,7 +72,9 @@ listed in `kIsolatedTests`; `./d3d11_test --only <name>` runs one.  They cover:
   every stage
 - containers, signatures and programs whose counts, offsets and lengths don't
   fit what they are in
-- programs whose blocks don't pair up, or whose functions call themselves
+- programs whose blocks don't pair up, or whose functions call themselves.
+  Those that work are drawn only with `DXMT_TEST_DRAW_BLOCKS=1`: converted
+  wrong, one can hang the GPU for the whole Mac
 - children that outlive every other reference to their device, and a device
   freed with its own objects bound
 - a device released while the GPU and the pipeline threads still use it
