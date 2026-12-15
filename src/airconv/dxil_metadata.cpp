@@ -2,13 +2,14 @@
 
 #include "dxil_metadata_reader.hpp"
 
+#include "llvm/Bitcode/BitcodeReader.h"
+#include "llvm/IR/DebugInfo.h"
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/Metadata.h"
 #include "llvm/IR/Module.h"
-#include "llvm/IRReader/IRReader.h"
+#include "llvm/IR/Verifier.h"
 #include "llvm/Support/Error.h"
 #include "llvm/Support/MemoryBufferRef.h"
-#include "llvm/Support/SourceMgr.h"
 #include "llvm/Support/raw_ostream.h"
 
 #include <iterator>
@@ -23,19 +24,30 @@ read_u32le(const unsigned char *p) {
          (static_cast<uint32_t>(p[3]) << 24);
 }
 
+// Far above any real shader. What the reader allocates grows with what it reads.
+constexpr uint32_t kMaxBitcodeSize = 16 << 20;
+
 Expected<StringRef>
 extract_dxil_bitcode(StringRef chunk) {
   const unsigned char *q = reinterpret_cast<const unsigned char *>(chunk.data());
   if (chunk.size() < 24)
     return metadata_error("truncated DXIL program header");
+  uint64_t program_size = read_u32le(q + 4) * 4ull;
+  if (program_size < 24 || program_size > chunk.size())
+    return metadata_error("DXIL program size out of bounds");
   if (read_u32le(q + 8) != 0x4C495844)
     return metadata_error("bad DXIL program header magic");
   uint32_t bitcode_offset = read_u32le(q + 16);
   uint32_t bitcode_size = read_u32le(q + 20);
-  uint32_t start = 8 + bitcode_offset;
-  if (start + bitcode_size > chunk.size())
+  const uint64_t room = program_size - 8;
+  if (bitcode_offset > room || bitcode_size > room - bitcode_offset)
     return metadata_error("DXIL bitcode range out of bounds");
-  return chunk.substr(start, bitcode_size);
+  if (bitcode_size > kMaxBitcodeSize)
+    return metadata_error("DXIL bitcode too large");
+  auto bitcode = chunk.substr(8 + (size_t)bitcode_offset, bitcode_size);
+  if (bitcode.size() < 4 || !isRawBitcode(bitcode.bytes_begin(), bitcode.bytes_end()))
+    return metadata_error("DXIL program is not bitcode");
+  return bitcode;
 }
 
 Expected<SignatureElement>
@@ -384,14 +396,20 @@ parse(const Module &mod) {
 static Expected<ParsedModule>
 parse_bitcode(MemoryBufferRef bitcode) {
   auto context = std::make_unique<LLVMContext>();
-  SMDiagnostic err;
-  std::unique_ptr<Module> mod = parseIR(bitcode, err, *context);
-  if (!mod) {
-    std::string msg;
-    raw_string_ostream os(msg);
-    err.print("dxilmeta", os);
-    return metadata_error(os.str());
-  }
+  // LLVM's own handler ends the process at an error.
+  context->setDiagnosticHandlerCallBack([](const DiagnosticInfo &, void *) {});
+  auto read = parseBitcodeFile(bitcode, *context);
+  if (!read)
+    return read.takeError();
+  std::unique_ptr<Module> mod = std::move(*read);
+
+  std::string msg;
+  raw_string_ostream os(msg);
+  bool broken_debug_info = false;
+  if (verifyModule(*mod, &os, &broken_debug_info))
+    return metadata_error("DXIL module is not valid: " + os.str().substr(0, 512));
+  if (broken_debug_info)
+    StripDebugInfo(*mod);
 
   ParsedModule result;
   auto info = parse(*mod);
