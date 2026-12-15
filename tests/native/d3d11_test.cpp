@@ -2717,6 +2717,180 @@ test_child_keeps_device() {
   }
 }
 
+/* What a context has bound doesn't keep the device. */
+static void
+test_bound_frees_device() {
+  auto bind_and_draw = [](Ctx &own, ID3D11DeviceContext *ctx) {
+    Com<ID3D11Device> &d = own.device;
+    Com<ID3D11VertexShader> vs;
+    Com<ID3D11PixelShader> ps;
+    Com<ID3D11ComputeShader> cs;
+    Com<ID3D11GeometryShader> so;
+    Com<ID3D11InputLayout> layout;
+    Com<ID3D11ClassLinkage> linkage;
+    Com<ID3D11Predicate> predicate;
+    Com<ID3D11Query> occlusion, timestamp, event;
+    Com<ID3D11Buffer> vb, cb, sob;
+    Com<ID3D11Texture2D> tex, rt;
+    Com<ID3D11ShaderResourceView> srv;
+    Com<ID3D11RenderTargetView> rtv;
+    Com<ID3D11SamplerState> sampler;
+    d->CreateVertexShader(dxbc_vs_pass, sizeof(dxbc_vs_pass), nullptr, &vs);
+    d->CreatePixelShader(dxbc_ps_tex, sizeof(dxbc_ps_tex), nullptr, &ps);
+    d->CreateComputeShader(dxbc_cs_main, sizeof(dxbc_cs_main), nullptr, &cs);
+    d->CreateInputLayout(kLayout, 3, dxbc_vs_pass, sizeof(dxbc_vs_pass), &layout);
+    D3D11_SO_DECLARATION_ENTRY decl = {0, "SV_POSITION", 0, 0, 4, 0};
+    UINT so_stride = 16, stride = sizeof(Vertex), zero = 0;
+    d->CreateGeometryShaderWithStreamOutput(
+        dxbc_vs_pass, sizeof(dxbc_vs_pass), &decl, 1, &so_stride, 1, D3D11_SO_NO_RASTERIZED_STREAM, nullptr, &so
+    );
+    D3D11_QUERY_DESC qd = {D3D11_QUERY_OCCLUSION_PREDICATE, 0};
+    d->CreatePredicate(&qd, &predicate);
+    qd.Query = D3D11_QUERY_OCCLUSION;
+    d->CreateQuery(&qd, &occlusion);
+    qd.Query = D3D11_QUERY_TIMESTAMP;
+    d->CreateQuery(&qd, &timestamp);
+    qd.Query = D3D11_QUERY_EVENT;
+    d->CreateQuery(&qd, &event);
+    vb.p = make_child_buffer(own, D3D11_USAGE_DEFAULT, D3D11_BIND_VERTEX_BUFFER, 0);
+    cb.p = make_child_buffer(own, D3D11_USAGE_DYNAMIC, D3D11_BIND_CONSTANT_BUFFER, D3D11_CPU_ACCESS_WRITE);
+    sob.p = make_child_buffer(own, D3D11_USAGE_DEFAULT, D3D11_BIND_STREAM_OUTPUT, 0);
+    tex.p = make_child_tex2d(own, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0);
+    rt.p = make_child_tex2d(own, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET, 0);
+    if (!tex || !rt)
+      return false;
+    d->CreateShaderResourceView(tex, nullptr, &srv);
+    d->CreateRenderTargetView(rt, nullptr, &rtv);
+    D3D11_SAMPLER_DESC sd = {};
+    sd.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
+    sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+    sd.ComparisonFunc = D3D11_COMPARISON_NEVER;
+    d->CreateSamplerState(&sd, &sampler);
+
+    D3D11_VIEWPORT vp = {0, 0, 16, 16, 0, 1};
+    ctx->IASetInputLayout(layout);
+    ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    ctx->IASetVertexBuffers(0, 1, &vb.p, &stride, &zero);
+    ctx->VSSetShader(vs, nullptr, 0);
+    ctx->VSSetConstantBuffers(0, 1, &cb.p);
+    ctx->PSSetShader(ps, nullptr, 0);
+    ctx->PSSetShaderResources(0, 1, &srv.p);
+    ctx->PSSetSamplers(0, 1, &sampler.p);
+    ctx->CSSetShader(cs, nullptr, 0);
+    ctx->RSSetViewports(1, &vp);
+    ctx->OMSetRenderTargets(1, &rtv.p, nullptr);
+    ctx->Begin(occlusion);
+    ctx->Draw(3, 0);
+    ctx->End(occlusion);
+    ctx->End(timestamp);
+    ctx->End(event);
+    ctx->GSSetShader(so, nullptr, 0);
+    ctx->SOSetTargets(1, &sob.p, &zero);
+    ctx->SetPredication(predicate, TRUE);
+    return vs && ps && cs && so && layout && predicate && occlusion && timestamp && event && vb && cb && sob && srv &&
+           rtv && sampler;
+  };
+
+  for (bool flush : {true, false}) {
+    const char *T = flush ? "bound_frees_device.flushed" : "bound_frees_device.pending";
+    Sentinel sentinel;
+    Ctx own;
+    if (!create_watched_device(own, sentinel))
+      return;
+    CHECK(T, bind_and_draw(own, own.ctx));
+    if (flush)
+      own.ctx->Flush();
+    drop_device(own);
+    CHECK(T, !sentinel.device_alive());
+  }
+  for (bool execute : {true, false}) {
+    const char *T = execute ? "bound_frees_device.list_executed" : "bound_frees_device.list_dropped";
+    Sentinel sentinel;
+    Ctx own;
+    if (!create_watched_device(own, sentinel))
+      return;
+    Com<ID3D11DeviceContext> deferred;
+    CHECK(T, SUCCEEDED(own.device->CreateDeferredContext(0, &deferred)), return);
+    CHECK(T, bind_and_draw(own, deferred));
+    Com<ID3D11CommandList> list;
+    CHECK(T, SUCCEEDED(deferred->FinishCommandList(FALSE, &list)) && list, return);
+    /* Bound again on a context that outlives the list. */
+    CHECK(T, bind_and_draw(own, deferred));
+    if (execute)
+      own.ctx->ExecuteCommandList(list, FALSE);
+    drop_device(own);
+    CHECK(T, sentinel.device_alive());
+    deferred.p->Release();
+    deferred.p = nullptr;
+    CHECK(T, sentinel.device_alive());
+    list.p->Release();
+    list.p = nullptr;
+    CHECK(T, !sentinel.device_alive());
+  }
+}
+
+/* A device let go while its queue still compiles and encodes: the commands
+ * must be gone before what they use. */
+static void
+test_release_with_pending_work() {
+  const char *T = "release_with_pending_work";
+  for (int round = 0; round < 20; round++) {
+    Sentinel sentinel;
+    Ctx own;
+    if (!create_watched_device(own, sentinel))
+      return;
+    bool listed = round & 1;
+    Com<ID3D11DeviceContext> deferred;
+    Com<ID3D11CommandList> list;
+    ID3D11DeviceContext *ctx = own.ctx;
+    if (listed) {
+      own.device->CreateDeferredContext(0, &deferred);
+      ctx = deferred;
+    }
+    {
+      Com<ID3D11VertexShader> vs;
+      Com<ID3D11PixelShader> ps;
+      Com<ID3D11InputLayout> layout;
+      Com<ID3D11Texture2D> rt;
+      Com<ID3D11RenderTargetView> rtv;
+      Com<ID3D11Buffer> vb;
+      CHECK_HR(T, own.device->CreateVertexShader(dxbc_vs_pass, sizeof(dxbc_vs_pass), nullptr, &vs));
+      CHECK_HR(T, own.device->CreatePixelShader(dxbc_ps_color, sizeof(dxbc_ps_color), nullptr, &ps));
+      CHECK_HR(T, own.device->CreateInputLayout(kLayout, 3, dxbc_vs_pass, sizeof(dxbc_vs_pass), &layout));
+      rt.p = make_child_tex2d(own, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET, 0);
+      vb.p = make_child_buffer(own, D3D11_USAGE_DEFAULT, D3D11_BIND_VERTEX_BUFFER, 0);
+      CHECK(T, rt && vb, return);
+      CHECK_HR(T, own.device->CreateRenderTargetView(rt, nullptr, &rtv));
+      D3D11_VIEWPORT vp = {0, 0, 16, 16, 0, 1};
+      UINT stride = sizeof(Vertex), zero = 0;
+      ctx->IASetInputLayout(layout);
+      ctx->IASetVertexBuffers(0, 1, &vb.p, &stride, &zero);
+      ctx->VSSetShader(vs, nullptr, 0);
+      ctx->PSSetShader(ps, nullptr, 0);
+      ctx->RSSetViewports(1, &vp);
+      ctx->OMSetRenderTargets(1, &rtv.p, nullptr);
+      for (UINT topology : {D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST, D3D11_PRIMITIVE_TOPOLOGY_LINELIST,
+                            D3D11_PRIMITIVE_TOPOLOGY_POINTLIST}) {
+        ctx->IASetPrimitiveTopology((D3D11_PRIMITIVE_TOPOLOGY)topology);
+        ctx->Draw(3, 0);
+      }
+      ctx->ClearState();
+    }
+    if (listed) {
+      CHECK_HR(T, deferred->FinishCommandList(FALSE, &list));
+      own.ctx->ExecuteCommandList(list, FALSE);
+      list.p->Release();
+      list.p = nullptr;
+      deferred.p->Release();
+      deferred.p = nullptr;
+    }
+    if (round & 2)
+      own.ctx->Flush();
+    drop_device(own);
+    CHECK(T, !sentinel.device_alive());
+  }
+}
+
 enum OperandType : uint32_t { kSamplerOperand = 6, kResourceOperand = 7, kConstantBufferOperand = 8, kUAVOperand = 30 };
 
 /* A program whose declarations and registers a test changes. */
@@ -3108,6 +3282,8 @@ static const IsolatedTest kIsolatedTests[] = {
     {"container_tables", test_container_tables},
     {"program_blocks", test_program_blocks},
     {"child_keeps_device", test_child_keeps_device},
+    {"bound_frees_device", test_bound_frees_device},
+    {"release_with_pending_work", test_release_with_pending_work},
 };
 
 static int

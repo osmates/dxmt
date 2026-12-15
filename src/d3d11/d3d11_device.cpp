@@ -1200,6 +1200,8 @@ public:
   }
 
   ~MTLD3D11DXGIDevice() {
+    // The queue's threads still use the pipelines, command lists and queries of what isn't finished.
+    d3d11_device_.context_->WaitUntilGPUIdle();
     if (local_kmt_) {
       D3DKMT_DESTROYDEVICE destroy = {};
       destroy.hDevice = local_kmt_;
