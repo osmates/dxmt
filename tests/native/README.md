@@ -420,6 +420,12 @@ hands it to one:
   the full chain, and one more of each is refused. Every level of square, long,
   3D and 1D textures takes `WriteToSubresource`, one past the last doesn't, nor
   do multisampled and depth-stencil textures;
+- `WriteBufferImmediate` reaches every address some buffer on a heap holds, and
+  no other, with buffers placed over each other and released in any order, and
+  a draw takes its indices from under a smaller buffer;
+- an indexed draw without an index buffer is left out, direct or indirect, and
+  an indirect one whose signature brings its own is made;
+- buffers of 1 TB and more and a texture of 8 TB give `E_OUTOFMEMORY`;
 - a pipeline without a root signature uses its shader's own, and one whose
   shader has none either isn't made; a root signature over 64 DWORDs is refused;
 - a descriptor never written in a CPU-only heap, copied to a shader-visible

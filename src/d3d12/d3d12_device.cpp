@@ -16,6 +16,7 @@
  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
  */
 
+#include "d3d12_address_map.hpp"
 #include "d3d12_device.hpp"
 #include "d3d12_device_child.hpp"
 #include "Metal.hpp"
@@ -26,7 +27,6 @@
 #include "DXBCParser/BlobContainer.h"
 #include "DXBCParser/DXBCUtils.h"
 #include "log/log.hpp"
-#include <map>
 #include "d3d10_1.h"
 #include "d3d11_4.h"
 
@@ -48,7 +48,7 @@ class MTLD3D12DeviceImpl : public MTLD3D12Object<ComObject<MTLD3D12Device>> {
 
   dxmt::mutex residency_lock_;
   WMT::Reference<WMT::ResidencySet> residency_set_;
-  std::map<uint64_t, BufferAllocation *> interval_map_;
+  BufferAddressMap buffer_addresses_;
 
   DescriptorHeapTable descriptor_heaps_;
 
@@ -1620,7 +1620,7 @@ public:
   HRESULT
   RegisterResidencyAndVA(BufferAllocation *allocation) {
     std::unique_lock<dxmt::mutex> lock(residency_lock_);
-    interval_map_.emplace(allocation->gpuAddress(), allocation);
+    buffer_addresses_.insert(allocation);
     if (allocation->flags().test(BufferAllocationFlag::AllocatedOnHeap))
       return S_OK;
     auto buffer = allocation->buffer();
@@ -1632,7 +1632,7 @@ public:
   HRESULT
   UnregisterResidencyAndVA(BufferAllocation *allocation) {
     std::unique_lock<dxmt::mutex> lock(residency_lock_);
-    interval_map_.erase(allocation->gpuAddress());
+    buffer_addresses_.remove(allocation);
     if (allocation->flags().test(BufferAllocationFlag::AllocatedOnHeap))
       return S_OK;
     auto buffer = allocation->buffer();
@@ -1645,15 +1645,14 @@ public:
   LookupBufferByVA(D3D12_GPU_VIRTUAL_ADDRESS VA, uint64_t Size, uint64_t *pOffset) {
     std::unique_lock<dxmt::mutex> lock(residency_lock_);
     *pOffset = 0;
-    auto iter = interval_map_.upper_bound(VA);
-    if (iter == interval_map_.begin())
+    auto allocation = buffer_addresses_.find(VA);
+    if (!allocation)
       return {};
-    --iter;
-    uint64_t length = iter->second->length();
-    if (VA - iter->first >= length || length - (VA - iter->first) < Size)
+    uint64_t offset = VA - allocation->gpuAddress();
+    if (allocation->length() - offset < Size)
       return {};
-    *pOffset = VA - iter->first;
-    return WMT::Reference<WMT::Buffer>(iter->second->buffer());
+    *pOffset = offset;
+    return WMT::Reference<WMT::Buffer>(allocation->buffer());
   }
 
   InternalCommandLibrary &

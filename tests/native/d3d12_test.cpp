@@ -17,6 +17,7 @@
 #include <functional>
 #include <libproc.h>
 #include <new>
+#include <random>
 #include <string>
 #include <signal.h>
 #include <spawn.h>
@@ -6896,6 +6897,301 @@ static void test_command_signature_limits(ID3D12Device *device) {
   rs->Release();
 }
 
+// Buffers placed over each other on one heap: an address is found while any of them holds it, and only then.
+static void test_overlapping_buffers(ID3D12Device *device) {
+  const char *T = "overlapping_buffers";
+  constexpr UINT64 kSlot = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT, kSlots = 32, kSize = kSlot * kSlots;
+  D3D12_HEAP_DESC hd = {kSize, {D3D12_HEAP_TYPE_READBACK}, 0, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS};
+  ID3D12Heap *heap = nullptr;
+  device->CreateHeap(&hd, __uuidof(ID3D12Heap), (void **)&heap);
+  auto *shape = make_buffer(device, D3D12_HEAP_TYPE_READBACK, 256);
+  CHECK(T, heap && shape);
+  if (!heap || !shape)
+    return;
+  auto place = [&](UINT64 offset, UINT64 size) {
+    D3D12_RESOURCE_DESC bd = shape->GetDesc();
+    bd.Width = size;
+    ID3D12Resource *buffer = nullptr;
+    device->CreatePlacedResource(heap, offset, &bd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, __uuidof(ID3D12Resource),
+                                 (void **)&buffer);
+    return buffer;
+  };
+  auto *whole = place(0, kSize);
+  CHECK(T, whole);
+  if (!whole)
+    return;
+  const D3D12_GPU_VIRTUAL_ADDRESS base = whole->GetGPUVirtualAddress();
+  whole->Release();
+
+  struct Placed {
+    UINT64 offset, size;
+    ID3D12Resource *buffer;
+  };
+  std::vector<Placed> live;
+  auto holds = [&](UINT64 at) {
+    return std::any_of(live.begin(), live.end(),
+                       [&](const Placed &p) { return at >= p.offset && at + 4 <= p.offset + p.size; });
+  };
+  // The writes at `offsets` that are missing, and those that landed outside every buffer.
+  auto write = [&](const std::vector<UINT64> &offsets, UINT &missing, UINT &stray) {
+    OneList one(device);
+    ID3D12GraphicsCommandList2 *list = nullptr;
+    if (one.ok())
+      one.list->QueryInterface(__uuidof(ID3D12GraphicsCommandList2), (void **)&list);
+    auto *before = place(0, kSize);
+    UINT *words = nullptr;
+    if (!list || !before || FAILED(before->Map(0, nullptr, (void **)&words)) || !words)
+      return false;
+    memset(words, 0, kSize);
+    before->Release();
+    std::vector<D3D12_WRITEBUFFERIMMEDIATE_PARAMETER> params;
+    for (UINT i = 0; i < offsets.size(); i++)
+      params.push_back({base + offsets[i], 0x10000 + i});
+    list->WriteBufferImmediate(params.size(), params.data(), nullptr);
+    list->Release();
+    bool ran = one.run();
+    auto *after = place(0, kSize);
+    if (!ran || !after || FAILED(after->Map(0, nullptr, (void **)&words)) || !words)
+      return false;
+    for (UINT i = 0; i < offsets.size(); i++) {
+      bool landed = words[offsets[i] / 4] == 0x10000 + i;
+      missing += holds(offsets[i]) && !landed;
+      stray += !holds(offsets[i]) && landed;
+    }
+    after->Release();
+    return true;
+  };
+
+  struct {
+    const char *name;
+    std::vector<std::pair<UINT64, UINT64>> placed;
+    int released;
+    UINT64 at;
+  } cases[] = {
+      {"past the end of one inside it", {{0, kSize}, {kSlot, 256}}, -1, 4 * kSlot},
+      {"past the end of one inside it, placed first", {{kSlot, 256}, {0, kSize}}, -1, 4 * kSlot},
+      {"past the end of two inside it", {{0, kSize}, {kSlot, 4 * kSlot}, {2 * kSlot, 256}}, -1, 8 * kSlot},
+      {"past the end of one on the same start", {{0, 256}, {0, kSize}}, -1, 4 * kSlot},
+      {"the same start, the first released", {{0, 256}, {0, kSize}}, 0, 4 * kSlot},
+      {"the same start, the second released", {{0, 256}, {0, kSize}}, 1, 128},
+      {"the same range, one released", {{kSlot, 256}, {kSlot, 256}}, 0, kSlot + 252},
+      {"one that reached over it released", {{0, kSize}, {kSlot, 2 * kSlot}}, 0, 2 * kSlot},
+      {"only in one that is released", {{0, kSize}, {kSlot, 256}}, 0, 4 * kSlot},
+  };
+  for (auto &c : cases) {
+    for (auto [offset, size] : c.placed)
+      live.push_back({offset, size, place(offset, size)});
+    if (c.released >= 0) {
+      live[c.released].buffer->Release();
+      live.erase(live.begin() + c.released);
+    }
+    UINT missing = 0, stray = 0;
+    bool ran = write({c.at}, missing, stray);
+    printf("[INFO] %s: %s: %u missing, %u stray\n", T, c.name, missing, stray);
+    CHECK(T, ran && !missing && !stray);
+    for (auto &p : live)
+      p.buffer->Release();
+    live.clear();
+  }
+
+  std::minstd_rand random(12);
+  auto below = [&](UINT64 n) { return random() % n; };
+  UINT missing = 0, stray = 0, rounds = 0, held = 0, asked = 0, moved = 0;
+  for (int round = 0; round < 60; round++) {
+    for (int change = 0; change < 8; change++) {
+      if (live.size() > 20 || (!live.empty() && below(3) == 0)) {
+        auto gone = live.begin() + below(live.size());
+        gone->buffer->Release();
+        live.erase(gone);
+        continue;
+      }
+      UINT64 offset = below(kSlots) * kSlot, left = kSize - offset;
+      UINT64 size = below(2) ? 256 * (1 + below(16)) : std::min<UINT64>(left, kSlot / 2 * (1 + below(16)));
+      auto *buffer = place(offset, size);
+      if (!buffer)
+        continue;
+      moved += buffer->GetGPUVirtualAddress() != base + offset;
+      live.push_back({offset, size, buffer});
+    }
+    // Around the ends of the buffers, and anywhere.
+    std::vector<UINT64> offsets;
+    for (auto &p : live)
+      for (UINT64 at : {p.offset, p.offset + p.size - 4, p.offset + p.size, p.offset + p.size / 2 / 4 * 4})
+        if (at < kSize)
+          offsets.push_back(at);
+    for (int i = 0; i < 32; i++)
+      offsets.push_back(below(kSize / 4) * 4);
+    std::sort(offsets.begin(), offsets.end());
+    offsets.erase(std::unique(offsets.begin(), offsets.end()), offsets.end());
+    rounds += write(offsets, missing, stray);
+    asked += offsets.size();
+    held += std::count_if(offsets.begin(), offsets.end(), holds);
+  }
+  printf("[INFO] %s: %u addresses, %u in a buffer: %u missing, %u stray\n", T, asked, held, missing, stray);
+  CHECK(T, rounds == 60 && !moved);
+  CHECK(T, held > 1000 && asked - held > 100);
+  CHECK(T, !missing);
+  CHECK(T, !stray);
+  for (auto &p : live)
+    p.buffer->Release();
+
+  // A draw takes its indices from the larger buffer, past the end of the one inside it.
+  Quad quad(device);
+  auto *indices = place(0, kSize), *inside = place(kSlot, 256);
+  UINT16 *index = nullptr;
+  CHECK(T, quad.ok() && indices && inside && SUCCEEDED(indices->Map(0, nullptr, (void **)&index)) && index);
+  if (quad.ok() && inside && index) {
+    memset(index, 0, kSize);
+    for (UINT16 i = 0; i < 4; i++)
+      index[2 * kSlot / 2 + i] = i;
+    std::vector<UINT> texels;
+    CHECK(T, texels_after(device, quad.target, 0, [&](ID3D12GraphicsCommandList *list) {
+            D3D12_INDEX_BUFFER_VIEW view = {base + 2 * kSlot, 8, DXGI_FORMAT_R16_UINT};
+            quad.bind(list);
+            list->IASetIndexBuffer(&view);
+            list->DrawIndexedInstanced(4, 1, 0, 0, 0);
+          }, texels));
+    CHECK(T, !texels.empty() && std::all_of(texels.begin(), texels.end(), [](UINT t) { return t == 0xff669933; }));
+  }
+  for (IUnknown *object : {(IUnknown *)indices, (IUnknown *)inside, (IUnknown *)shape, (IUnknown *)heap})
+    if (object)
+      object->Release();
+}
+
+// A resource Metal has no memory for isn't made, and the device goes on.
+static void test_no_memory(ID3D12Device *device) {
+  const char *T = "no_memory";
+  D3D12_HEAP_PROPERTIES heap = {D3D12_HEAP_TYPE_DEFAULT};
+  D3D12_RESOURCE_DESC bd = {};
+  bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+  bd.Height = bd.DepthOrArraySize = bd.MipLevels = 1;
+  bd.SampleDesc.Count = 1;
+  bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+  auto make = [&](const D3D12_RESOURCE_DESC &desc, ID3D12Resource **resource) {
+    return device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                           __uuidof(ID3D12Resource), (void **)resource);
+  };
+  for (auto type : {D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_TYPE_READBACK})
+    for (UINT64 width : {1ull << 40, 1ull << 62}) {
+      heap.Type = type;
+      bd.Width = width;
+      ID3D12Resource *buffer = (ID3D12Resource *)1;
+      HRESULT hr = device->CreateCommittedResource(
+          &heap, D3D12_HEAP_FLAG_NONE, &bd,
+          type == D3D12_HEAP_TYPE_READBACK ? D3D12_RESOURCE_STATE_COPY_DEST : D3D12_RESOURCE_STATE_COMMON, nullptr,
+          __uuidof(ID3D12Resource), (void **)&buffer);
+      printf("[INFO] %s: a buffer of %llu bytes: 0x%08x\n", T, (unsigned long long)width, (unsigned)hr);
+      CHECK(T, hr == E_OUTOFMEMORY && !buffer);
+      if (SUCCEEDED(hr) && buffer)
+        buffer->Release();
+    }
+  heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+  D3D12_RESOURCE_DESC td = {};
+  td.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+  td.Width = td.Height = 16384;
+  td.DepthOrArraySize = 2048;
+  td.MipLevels = 1;
+  td.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+  td.SampleDesc.Count = 1;
+  ID3D12Resource *texture = (ID3D12Resource *)1;
+  HRESULT hr = make(td, &texture);
+  printf("[INFO] %s: a texture of 8 TB: 0x%08x\n", T, (unsigned)hr);
+  CHECK(T, hr == E_OUTOFMEMORY && !texture);
+  if (SUCCEEDED(hr) && texture)
+    texture->Release();
+
+  auto *buffer = make_buffer(device, D3D12_HEAP_TYPE_DEFAULT, 256);
+  std::vector<UINT> words;
+  CHECK(T, buffer && words_after(device, buffer, [&](ID3D12GraphicsCommandList *list) {
+          ID3D12GraphicsCommandList2 *list2 = nullptr;
+          D3D12_WRITEBUFFERIMMEDIATE_PARAMETER word = {buffer->GetGPUVirtualAddress(), 0x11111111};
+          if (SUCCEEDED(list->QueryInterface(__uuidof(ID3D12GraphicsCommandList2), (void **)&list2)) && list2) {
+            list2->WriteBufferImmediate(1, &word, nullptr);
+            list2->Release();
+          }
+        }, words));
+  CHECK(T, !words.empty() && words[0] == 0x11111111);
+  if (buffer)
+    buffer->Release();
+}
+
+// An indexed draw without an index buffer is left out, and the list it was recorded in still runs.
+static void test_draw_without_indices(ID3D12Device *device) {
+  const char *T = "draw_without_indices";
+  Quad quad(device);
+  auto *buffer = make_buffer(device, D3D12_HEAP_TYPE_UPLOAD, 256);
+  D3D12_INDIRECT_ARGUMENT_DESC argument = {D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED};
+  D3D12_COMMAND_SIGNATURE_DESC sd = {sizeof(D3D12_DRAW_INDEXED_ARGUMENTS), 1, &argument};
+  ID3D12CommandSignature *signature = nullptr;
+  device->CreateCommandSignature(&sd, nullptr, __uuidof(ID3D12CommandSignature), (void **)&signature);
+  D3D12_DRAW_INDEXED_ARGUMENTS *arguments = nullptr;
+  CHECK(T, quad.ok() && buffer && signature && SUCCEEDED(buffer->Map(0, nullptr, (void **)&arguments)) && arguments);
+  if (!quad.ok() || !signature || !arguments)
+    return;
+  *arguments = {4, 1, 0, 0, 0};
+  const D3D12_INDEX_BUFFER_VIEW set = {buffer->GetGPUVirtualAddress(), 256, DXGI_FORMAT_R16_UINT},
+                                none = {0, 0, DXGI_FORMAT_UNKNOWN}, elsewhere = {1ull << 46, 256, DXGI_FORMAT_R16_UINT};
+  const struct {
+    const char *name;
+    std::vector<const D3D12_INDEX_BUFFER_VIEW *> views;
+  } cases[] = {
+      {"never set", {}}, {"null", {&set, nullptr}}, {"address 0", {&set, &none}}, {"in no buffer", {&set, &elsewhere}},
+  };
+  for (auto &c : cases)
+    for (bool indirect : {false, true}) {
+      std::vector<UINT> texels;
+      for (bool then : {false, true}) {
+        bool ran = texels_after(device, quad.target, 0, [&](ID3D12GraphicsCommandList *list) {
+          quad.bind(list);
+          for (auto *view : c.views)
+            list->IASetIndexBuffer(view);
+          if (indirect)
+            list->ExecuteIndirect(signature, 1, buffer, 0, nullptr, 0);
+          else
+            list->DrawIndexedInstanced(4, 1, 0, 0, 0);
+          if (then)
+            list->DrawInstanced(4, 1, 0, 0);
+        }, texels);
+        const UINT want = then ? 0xff669933 : kRedTexel;
+        printf("[INFO] %s: %s, %s%s: pixel 0x%08x\n", T, c.name, indirect ? "indirect" : "direct",
+               then ? ", then a draw" : "", texels.empty() ? 0 : texels[65]);
+        CHECK(T, ran && !texels.empty() && std::all_of(texels.begin(), texels.end(), [&](UINT t) { return t == want; }));
+      }
+    }
+
+  // With one bound, or one the signature brings itself, the indirect draw lands.
+  struct Commands {
+    D3D12_INDEX_BUFFER_VIEW view;
+    D3D12_DRAW_INDEXED_ARGUMENTS draw;
+  };
+  const D3D12_INDEX_BUFFER_VIEW indices = {buffer->GetGPUVirtualAddress() + 128, 8, DXGI_FORMAT_R16_UINT};
+  for (UINT16 i = 0; i < 4; i++)
+    ((UINT16 *)arguments)[64 + i] = i;
+  auto *commands = (Commands *)((char *)arguments + 64);
+  *commands = {indices, {4, 1, 0, 0, 0}};
+  D3D12_INDIRECT_ARGUMENT_DESC both[] = {{D3D12_INDIRECT_ARGUMENT_TYPE_INDEX_BUFFER_VIEW},
+                                         {D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED}};
+  sd = {sizeof(Commands), 2, both};
+  ID3D12CommandSignature *brings = nullptr;
+  device->CreateCommandSignature(&sd, nullptr, __uuidof(ID3D12CommandSignature), (void **)&brings);
+  CHECK(T, brings);
+  for (bool own : {false, true}) {
+    std::vector<UINT> texels;
+    bool ran = brings && texels_after(device, quad.target, 0, [&](ID3D12GraphicsCommandList *list) {
+      quad.bind(list);
+      if (!own)
+        list->IASetIndexBuffer(&indices);
+      list->ExecuteIndirect(own ? brings : signature, 1, buffer, own ? 64 : 0, nullptr, 0);
+    }, texels);
+    printf("[INFO] %s: indices %s: pixel 0x%08x\n", T, own ? "from the signature" : "bound",
+           texels.empty() ? 0 : texels[65]);
+    CHECK(T, ran && !texels.empty() && std::all_of(texels.begin(), texels.end(), [](UINT t) { return t == 0xff669933; }));
+  }
+  for (IUnknown *object : {(IUnknown *)brings, (IUnknown *)signature, (IUnknown *)buffer})
+    if (object)
+      object->Release();
+}
+
 struct IsolatedTest {
   const char *name;
   void (*run)(ID3D12Device *);
@@ -6952,6 +7248,9 @@ static const IsolatedTest kIsolatedTests[] = {
     {"copy_texel_sizes", test_copy_texel_sizes},
     {"copy_multisampled", test_copy_multisampled},
     {"texture_limits", test_texture_limits},
+    {"overlapping_buffers", test_overlapping_buffers},
+    {"no_memory", test_no_memory},
+    {"draw_without_indices", test_draw_without_indices},
     {"descriptor_heap_limits", test_descriptor_heap_limits},
     {"command_signature_limits", test_command_signature_limits},
 };

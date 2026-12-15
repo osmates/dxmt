@@ -63,21 +63,22 @@ public:
         return E_INVALIDARG;
     }
 
-    buffer = new Buffer(desc_.Width, device_->GetMTLDevice());
+    Rc<Buffer> created = new Buffer(desc_.Width, device_->GetMTLDevice());
+    Rc<BufferAllocation> allocation;
 
     Flags<BufferAllocationFlag> flags;
-    if (pHeap && pHeap->external) {
-      auto allocation = buffer->allocateExternal(pHeap->external, Offset, flags);
-      if (!allocation) {
-        ERR("D3D12Buffer: Failed to place a buffer on an imported heap");
-        buffer = nullptr;
-        return E_INVALIDARG;
-      }
-      buffer->rename(std::move(allocation));
-    } else if (pHeap)
-      buffer->rename(buffer->allocate(flags, pHeap->heap, Offset));
+    if (pHeap && pHeap->external)
+      allocation = created->allocateExternal(pHeap->external, Offset, flags);
+    else if (pHeap)
+      allocation = created->allocate(flags, pHeap->heap, Offset);
     else
-      buffer->rename(buffer->allocate(flags));
+      allocation = created->allocate(flags);
+    if (!allocation || !allocation->buffer()) {
+      ERR("D3D12Buffer: Metal made no buffer of ", desc_.Width, " bytes");
+      return pHeap ? E_INVALIDARG : E_OUTOFMEMORY;
+    }
+    created->rename(std::move(allocation));
+    buffer = std::move(created);
     device_->RegisterResidencyAndVA(buffer->current());
 
     return S_OK;
