@@ -1516,9 +1516,6 @@ static void test_wave_ops_compute(ID3D12Device *device) {
   }
 }
 
-// Draws a quad of `vs` (dxil_vs_vertex_id when null) with `ps` into a 4 by 4
-// R8G8B8A8 target and gives its pixel at (1, 1). False when it makes no
-// pipeline.
 // Runs cs_gather_sm60.hlsl's 16 threads over a 4x4 R32G32B32A32_FLOAT texture
 // whose texel (x, y) holds 100 * channel + x + 4 * y, with a point sampler
 // that clamps and a shift of (1, 1), and reads its 256 words back. The root
@@ -1681,10 +1678,10 @@ static bool run_gather_cs(ID3D12Device *device, const char *T,
 }
 
 // Gathers without an offset, with a constant one and with one from root
-// constants, from DXC and from a program whose gathers without an offset take
-// undef ones, as other DXIL compilers emit them and Metal's compiler crashed
-// on. Each thread's four gathers return the four texels around the corner
-// they sample, clamped to the texture.
+// constants, from DXC and from a program whose offsets are undef, wholly or in
+// part, before or once optimized, as other DXIL compilers emit them and Metal's
+// compiler crashed on; an undef part is 0. Each thread's four gathers return the
+// four texels around the corner they sample, clamped to the texture.
 static void test_gather_offsets(ID3D12Device *device) {
   const char *T = "gather_offsets";
   auto texel = [](UINT c, INT x, INT y) {
@@ -1696,10 +1693,11 @@ static void test_gather_offsets(ID3D12Device *device) {
     const char *name;
     const unsigned char *code;
     unsigned length;
+    INT runtime_dy;
   } programs[] = {
-      {"DXC's", dxil_cs_gather_sm60, dxil_cs_gather_sm60_len},
+      {"DXC's", dxil_cs_gather_sm60, dxil_cs_gather_sm60_len, 1},
       {"undef offsets", dxil_cs_crafted_gather_undef,
-       dxil_cs_crafted_gather_undef_len},
+       dxil_cs_crafted_gather_undef_len, 0},
   };
   for (auto &p : programs) {
     std::vector<UINT> words(16 * 16, 0xdeadbeef);
@@ -1713,7 +1711,10 @@ static void test_gather_offsets(ID3D12Device *device) {
       struct {
         UINT channel;
         INT dx, dy;
-      } gathers[4] = {{0, 0, 0}, {1, -1, 0}, {2, 1, 1}, {y & 1 ? 3u : 0u, 0, 0}};
+      } gathers[4] = {{0, 0, 0},
+                      {1, -1, 0},
+                      {2, 1, p.runtime_dy},
+                      {y & 1 ? 3u : 0u, 0, 0}};
       for (UINT g = 0; g < 4; g++) {
         INT i = x + gathers[g].dx, j = y + gathers[g].dy;
         UINT c = gathers[g].channel;
@@ -1731,6 +1732,9 @@ static void test_gather_offsets(ID3D12Device *device) {
   }
 }
 
+// Draws a quad of `vs` (dxil_vs_vertex_id when null) with `ps` into a 4 by 4
+// R8G8B8A8 target and gives its pixel at (1, 1). False when it makes no
+// pipeline.
 static bool draw_with_ps(ID3D12Device *device, const char *T,
                          const unsigned char *ps, unsigned length,
                          UINT *pixel, const unsigned char *vs = nullptr,

@@ -34,6 +34,7 @@
 #include "airconv_metal_target.hpp"
 #include "transforms/lower_16bit_texread.hpp"
 #include "transforms/simdgroup_implicit_membarrier.hpp"
+#include "transforms/gather_offset.hpp"
 
 using namespace llvm;
 
@@ -160,6 +161,7 @@ runOptimizationPasses(llvm::Module &M) {
 
     GlobalCleanupPM.addPass(air::Lower16BitTexReadPass());
     GlobalCleanupPM.addPass(air::SimdgroupImplicitMemBarrierPass());
+    GlobalCleanupPM.addPass(air::DefinedGatherOffsetPass());
 
     MPM.addPass(createModuleToFunctionPassAdaptor(std::move(GlobalCleanupPM), true /* ? */));
   }

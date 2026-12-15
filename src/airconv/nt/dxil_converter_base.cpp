@@ -2180,22 +2180,16 @@ Converter::EmitGather(const CallInst &Call, uint32_t OpId) {
   auto C3 = Get(Call.getArgOperand(6));
   if (!C3)
     return C3.takeError();
-  // An offset the shader leaves out is undef in DXIL and 0 in D3D. Metal's compiler crashes on a gather with an undef
-  // offset.
-  auto OffsetPart = [this, &Call](unsigned Index) -> llvm::Expected<llvm::Value *> {
-    if (isa<UndefValue>(Call.getArgOperand(Index)))
-      return ir.getInt32(0);
-    return Get(Call.getArgOperand(Index));
-  };
-  auto O0 = OffsetPart(7);
+  auto O0 = Get(Call.getArgOperand(7));
   if (!O0)
     return O0.takeError();
-  auto O1 = OffsetPart(8);
+  auto O1 = Get(Call.getArgOperand(8));
   if (!O1)
     return O1.takeError();
-  auto Component = Get(Call.getArgOperand(9));
-  if (!Component)
-    return Component.takeError();
+  auto Channel = asU32(Call.getArgOperand(9));
+  if (!Channel || *Channel > 3)
+    return unsupported("dxil: gather channel not an immediate 0 to 3");
+  auto *Component = ir.getInt32(*Channel);
 
   Value *Offset = nullptr;
   Value *Coord = nullptr;
@@ -2244,7 +2238,7 @@ Converter::EmitGather(const CallInst &Call, uint32_t OpId) {
         air.CreateGatherCompare(Texture, TextureDescriptor->ResourceHandle, Sampler, Coord, Array, *Reference, Offset);
   } else {
     std::tie(Value, Residency) =
-        air.CreateGather(Texture, TextureDescriptor->ResourceHandle, Sampler, Coord, Array, Offset, *Component);
+        air.CreateGather(Texture, TextureDescriptor->ResourceHandle, Sampler, Coord, Array, Offset, Component);
   }
   if (!Value)
     return unsupported("dxil: gather operation failed");

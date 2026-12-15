@@ -1,5 +1,6 @@
 ; Written by hand from cs_gather_sm60.cso (dxil_assemble --dis); dxil_assemble makes cs_crafted_gather_undef.cso from it.
-; The gathers without an offset take undef ones, as other DXIL compilers than DXC emit them.
+; The gathers without an offset take undef ones, as DXIL compilers other than DXC emit them; the one from root constants
+; has an undef y, and the one in the branch an x that becomes undef once optimized.
 ; ModuleID = 'dxil'
 source_filename = "dxil"
 target datalayout = "e-m:e-p:32:32-i1:32-i8:32-i16:32-i32:32-i64:64-f16:32-f32:32-f64:64-n8:16:32:64"
@@ -41,7 +42,7 @@ define void @main() {
   %24 = call %dx.types.CBufRet.i32 @dx.op.cbufferLoadLegacy.i32(i32 59, %dx.types.Handle %4, i32 0)
   %25 = extractvalue %dx.types.CBufRet.i32 %24, 0
   %26 = extractvalue %dx.types.CBufRet.i32 %24, 1
-  %27 = call %dx.types.ResRet.f32 @dx.op.textureGather.f32(i32 73, %dx.types.Handle %2, %dx.types.Handle %3, float %12, float %13, float undef, float undef, i32 %25, i32 %26, i32 2)
+  %27 = call %dx.types.ResRet.f32 @dx.op.textureGather.f32(i32 73, %dx.types.Handle %2, %dx.types.Handle %3, float %12, float %13, float undef, float undef, i32 %25, i32 undef, i32 2)
   %28 = extractvalue %dx.types.ResRet.f32 %27, 0
   %29 = extractvalue %dx.types.ResRet.f32 %27, 1
   %30 = extractvalue %dx.types.ResRet.f32 %27, 2
@@ -51,7 +52,8 @@ define void @main() {
   br i1 %33, label %40, label %34
 
 34:                                               ; preds = %0
-  %35 = call %dx.types.ResRet.f32 @dx.op.textureGather.f32(i32 73, %dx.types.Handle %2, %dx.types.Handle %3, float %12, float %13, float undef, float undef, i32 undef, i32 undef, i32 3)
+  %folded = add i32 undef, 1
+  %35 = call %dx.types.ResRet.f32 @dx.op.textureGather.f32(i32 73, %dx.types.Handle %2, %dx.types.Handle %3, float %12, float %13, float undef, float undef, i32 %folded, i32 undef, i32 3)
   %36 = extractvalue %dx.types.ResRet.f32 %35, 0
   %37 = extractvalue %dx.types.ResRet.f32 %35, 1
   %38 = extractvalue %dx.types.ResRet.f32 %35, 2

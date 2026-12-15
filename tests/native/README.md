@@ -133,9 +133,10 @@ to one:
 - gathers from `cs_gather_sm60.hlsl` over a 4x4 texture and a sampler in
   tables: without an offset, with a constant one, with one from root
   constants and under a branch, each returning the four texels around its
-  corner, clamped. `cs_crafted_gather_undef.ll` is the same program with the
-  offsets it leaves out undef, as DXIL compilers other than DXC emit them;
-  Metal's compiler crashed on the gather DXMT made of it;
+  corner, clamped. `cs_crafted_gather_undef.ll` is the same program with
+  offsets undef, as DXIL compilers other than DXC emit the ones a gather
+  leaves out, in part, and once optimized; Metal's compiler crashed on the
+  gathers DXMT made of them, and each undef part is now 0;
 - 6.1's pixel shader inputs from `ps_sm61.hlsl`: SV_ViewID drawing as 0, as
   no pipeline has view instancing, and SV_Barycentrics and
   GetAttributeAtVertex, which the device does not offer, making no pipeline
