@@ -25,6 +25,7 @@ public:
   StagingMapResult tryMap(uint64_t coherent_seq_id, bool read, bool write);
   void unmap();
 
+  // ~0 without the memory for it.
   uint64_t allocate(uint64_t coherent_seq_id);
   void updateImmediateName(uint64_t current_seq_id, uint64_t allocation);
 

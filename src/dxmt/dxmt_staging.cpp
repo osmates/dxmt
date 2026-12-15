@@ -83,7 +83,10 @@ StagingResource::allocate(uint64_t coherent_seq_id) {
     /* Without initial data a staging resource's contents are undefined, and
      * a recycled buffer stays in the process that freed it. */
     flags.set(BufferAllocationFlag::Recycled);
-    buffer_pool.push_back(buffer_->allocate(flags));
+    auto allocation = buffer_->allocate(flags);
+    if (!buffer_pool.empty() && !allocation->mappedMemory(0))
+      return ~0ull;
+    buffer_pool.push_back(std::move(allocation));
     ret = buffer_pool.size() - 1;
   }
   return ret;

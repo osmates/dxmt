@@ -124,6 +124,8 @@ public:
       }
     }
     Rc<BufferAllocation> new_allocation = dynamic->allocate(ctx_state.cmd_queue.CoherentSeqId());
+    if (!new_allocation->mappedMemory(0))
+      return nullptr;
     uint32_t id = ctx_state.current_cmdlist->used_dynamic_buffers.size();
     // track the current allocation in case of a following NO_OVERWRITE map
     if (ret == ctx_state.current_dynamic_buffer_allocations.end()) {
@@ -178,6 +180,8 @@ public:
         }
 
         pMappedResource->pData = MapDynamicBuffer(dynamic);
+        if (!pMappedResource->pData)
+          return E_OUTOFMEMORY;
         pMappedResource->RowPitch = buffer_length;
         pMappedResource->DepthPitch = buffer_length;
         break;
@@ -210,6 +214,8 @@ public:
             stage.SRVs.set_dirty();
         }
         Rc<TextureAllocation> new_allocation = dynamic->allocate(ctx_state.cmd_queue.CoherentSeqId());
+        if (!new_allocation->mappedMemory)
+          return E_OUTOFMEMORY;
         uint32_t id = ctx_state.current_cmdlist->used_dynamic_lineartextures.size();
         // track the current allocation in case of a following NO_OVERWRITE map
         auto ret = ctx_state.current_dynamic_texture_allocations.find(dynamic.ptr());
@@ -260,6 +266,8 @@ public:
             stage.SRVs.set_dirty();
         }
         pMappedResource->pData = MapDynamicBuffer(dynamic);
+        if (!pMappedResource->pData)
+          return E_OUTOFMEMORY;
         pMappedResource->RowPitch = row_pitch;
         pMappedResource->DepthPitch = depth_pitch;
         break;

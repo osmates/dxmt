@@ -33,8 +33,8 @@ private:
 #ifdef DXMT_DEBUG
   std::string debug_name;
 #endif
-  bool structured;
-  bool allow_raw_view;
+  bool structured = false;
+  bool allow_raw_view = false;
 
   Rc<DynamicBuffer> dynamic_;
   /* Mapped pointer -> cookie of each external allocation; an allocation
@@ -79,6 +79,8 @@ private:
   };
 
 public:
+  bool allocated = false;
+
   D3D11Buffer(const tag_buffer::DESC1 *pDesc, const D3D11_SUBRESOURCE_DATA *pInitialData, MTLD3D11Device *device) :
       TResourceBase<tag_buffer>(*pDesc, device) {
     buffer_ = new Buffer(pDesc->ByteWidth, device->GetMTLDevice());
@@ -102,6 +104,9 @@ public:
 #endif
     }
     auto allocation = buffer_->allocate(flags);
+    allocated = allocation->buffer() != nullptr;
+    if (!allocated)
+      return;
     auto &initializer = device->GetDXMTDevice().queue().initializer;
     if (pInitialData) {
       allocation->updateContents(0, pInitialData->pSysMem, pDesc->ByteWidth);
@@ -286,7 +291,10 @@ CreateBuffer(
     MTLD3D11Device *pDevice, const D3D11_BUFFER_DESC *pDesc, const D3D11_SUBRESOURCE_DATA *pInitialData,
     ID3D11Buffer **ppBuffer
 ) {
-  *ppBuffer = reinterpret_cast<ID3D11Buffer *>(ref(new D3D11Buffer(pDesc, pInitialData, pDevice)));
+  Com<D3D11Buffer> buffer = new D3D11Buffer(pDesc, pInitialData, pDevice);
+  if (!buffer->allocated)
+    return E_OUTOFMEMORY;
+  *ppBuffer = reinterpret_cast<ID3D11Buffer *>(buffer.takeOwnership());
   return S_OK;
 }
 

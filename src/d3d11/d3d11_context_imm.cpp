@@ -128,7 +128,10 @@ public:
         allocation->useSuballocation(next_sub);
       });
     } else {
-      dynamic->updateImmediateName(current_seq_id, dynamic->allocate(coherent_seq_id), 0, false);
+      auto next = dynamic->allocate(coherent_seq_id);
+      if (!next->mappedMemory(0))
+        return nullptr;
+      dynamic->updateImmediateName(current_seq_id, std::move(next), 0, false);
       EmitST([allocation = dynamic->immediateName(),
               buffer = Rc(dynamic->buffer)](ArgumentEncodingContext &enc) mutable {
         allocation->useSuballocation(0);
@@ -175,6 +178,8 @@ public:
         }
 
         pMappedResource->pData = MapDynamicBuffer(dynamic, current_seq_id, coherent_seq_id);
+        if (!pMappedResource->pData)
+          return E_OUTOFMEMORY;
         pMappedResource->RowPitch = buffer_length;
         pMappedResource->DepthPitch = buffer_length;
         break;
@@ -203,6 +208,8 @@ public:
         }
 
         pMappedResource->pData = MapDynamicBuffer(dynamic, current_seq_id, coherent_seq_id);
+        if (!pMappedResource->pData)
+          return E_OUTOFMEMORY;
         pMappedResource->RowPitch = row_pitch;
         pMappedResource->DepthPitch = depth_pitch;
         break;
@@ -223,7 +230,10 @@ public:
           stage.SRVs.set_dirty();
         }
 
-        dynamic->updateImmediateName(current_seq_id, dynamic->allocate(coherent_seq_id), false);
+        auto next = dynamic->allocate(coherent_seq_id);
+        if (!next->mappedMemory)
+          return E_OUTOFMEMORY;
+        dynamic->updateImmediateName(current_seq_id, std::move(next), false);
         EmitST([allocation = dynamic->immediateName(),
               texture = Rc(dynamic->texture)](ArgumentEncodingContext &enc) mutable {
           auto _ = texture->rename(forward_rc(allocation));
@@ -260,6 +270,8 @@ public:
         if (result == StagingMapResult::Renamable) {
           // when write to a buffer that is gpu-readonly
           auto next_name = staging->allocate(coherent_seq_id);
+          if (next_name == ~0ull)
+            return E_OUTOFMEMORY;
           // can't guarantee a full overwrite
           std::memcpy(staging->mappedMemory(next_name), staging->mappedImmediateMemory(), staging->length);
           staging->updateImmediateName(current_seq_id, next_name);
