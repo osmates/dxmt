@@ -150,29 +150,23 @@ Buffer::view_(BufferViewKey key) {
 
 BufferView const &
 Buffer::view_(BufferViewKey key, BufferAllocation *allocation) {
-  if (unlikely(allocation->version_ != version_)) {
+  auto view = allocation->cached_view_.find(key.index);
+  if (unlikely(!view)) {
     prepareAllocationViews(allocation);
+    view = allocation->cached_view_.find(key.index);
   }
-  return *allocation->cached_view_[key.index];
+  return *view;
 };
 
 DXMT_RESOURCE_RESIDENCY_STATE &
-Buffer::residency(BufferViewKey key) {
-  return residency(key, current_.ptr());
-}
-
-DXMT_RESOURCE_RESIDENCY_STATE &
 Buffer::residency(BufferViewKey key, BufferAllocation *allocation) {
-  if (unlikely(allocation->version_ != version_)) {
-    prepareAllocationViews(allocation);
-  }
-  return allocation->cached_view_[key.index]->residency;
+  return const_cast<BufferView &>(view_(key, allocation)).residency;
 }
 
 void
 Buffer::prepareAllocationViews(BufferAllocation *allocation) {
   std::unique_lock<dxmt::mutex> lock(mutex_);
-  for (unsigned version = allocation->version_; version < version_; version++) {
+  for (unsigned version = allocation->cached_view_.size(); version < version_; version++) {
     auto format = viewDescriptors_[version].format;
     auto texel_size = MTLGetTexelSize(format);
     assert(texel_size);
@@ -205,7 +199,6 @@ Buffer::prepareAllocationViews(BufferAllocation *allocation) {
         std::move(view), info.gpu_resource_id, allocation->suballocation_size_ / texel_size
     ));
   }
-  allocation->version_ = version_;
 };
 
 bool

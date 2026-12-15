@@ -25,6 +25,7 @@
 #include "rc/util_rc_ptr.hpp"
 #include "thread.hpp"
 #include "util_flags.hpp"
+#include "util_published_list.hpp"
 #include "util_svector.hpp"
 #include <algorithm>
 #include <memory>
@@ -219,9 +220,8 @@ private:
   uint32_t external_cookie_ = kNoExternalCookie;
   WMT::Reference<WMT::Buffer> obj_;
   WMTBufferInfo info_;
-  uint32_t version_ = 0;
   Flags<BufferAllocationFlag> flags_;
-  small_vector<std::unique_ptr<BufferView>, 1> cached_view_;
+  published_list<std::unique_ptr<BufferView>, 1> cached_view_; // grows under the buffer's lock
   void *mappedMemory_;
   uint64_t gpuAddress_;
   uint32_t current_suballocation_ = 0;
@@ -272,7 +272,6 @@ public:
   BufferView const &view_(BufferViewKey key); 
   BufferView const &view_(BufferViewKey key, BufferAllocation *allocation);
 
-  DXMT_RESOURCE_RESIDENCY_STATE &residency(BufferViewKey key);
   DXMT_RESOURCE_RESIDENCY_STATE &residency(BufferViewKey key, BufferAllocation *allocation);
 
   constexpr uint64_t

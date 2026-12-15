@@ -99,15 +99,12 @@ TextureAllocation::free(){
 
 void
 Texture::prepareAllocationViews(TextureAllocation *allocation) {
-  if (allocation->version_ < 1) {
+  std::lock_guard<dxmt::mutex> views_lock(allocation->views_mutex_);
+  if (!allocation->cached_view_.size())
     allocation->cached_view_.push_back(new TextureView(allocation));
-    allocation->version_ = 1;
-  }
   std::shared_lock<dxmt::shared_mutex> lock(mutex_);
-  for (unsigned version = allocation->version_; version < version_; version++) {
+  for (unsigned version = allocation->cached_view_.size(); version < version_; version++)
     allocation->cached_view_.push_back(new TextureView(allocation, version, viewDescriptors_[version]));
-  }
-  allocation->version_ = version_;
 }
 
 bool
@@ -302,10 +299,12 @@ Texture::view(TextureViewKey key) {
 
 TextureView &
 Texture::view(TextureViewKey key, TextureAllocation* allocation) {
-  if (unlikely(allocation->version_ != version_)) {
+  auto view = allocation->cached_view_.find(key.index);
+  if (unlikely(!view)) {
     prepareAllocationViews(allocation);
+    view = allocation->cached_view_.find(key.index);
   }
-  return *allocation->cached_view_[key.index];
+  return *view;
 }
 
 TextureViewKey Texture::checkViewUseArray(TextureViewKey key, bool isArray) {

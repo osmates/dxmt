@@ -24,6 +24,7 @@
 #include "rc/util_rc_ptr.hpp"
 #include "thread.hpp"
 #include "util_flags.hpp"
+#include "util_published_list.hpp"
 #include "util_svector.hpp"
 
 namespace dxmt {
@@ -132,7 +133,8 @@ class TextureAllocation final : public Allocation {
 
   /**
    * notes on thread-safety:
-   * all states in `TextureAllocation` is either immutable or only accessed by `dxmt-encode-thread`
+   * all states in `TextureAllocation` is either immutable or only accessed by `dxmt-encode-thread`,
+   * but for `cached_view_`, which any thread that records for Direct3D 12 reads and grows
    */
 
 public:
@@ -174,9 +176,9 @@ private:
 
   WMT::Reference<WMT::Texture> obj_;
   WMT::Reference<WMT::Buffer> buffer_;
-  uint32_t version_ = 0;
   Flags<TextureAllocationFlag> flags_;
-  small_vector<TextureViewRef, 4> cached_view_;
+  dxmt::mutex views_mutex_; // taken before the texture's own
+  published_list<TextureViewRef, 4> cached_view_;
 };
 
 class Texture {
