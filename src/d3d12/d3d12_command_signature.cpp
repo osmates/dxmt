@@ -329,7 +329,7 @@ public:
                   "  dyn_ib_args->start_vertex = arg.draw_indexed.start_index_location;\n"
                   "  dyn_ib_args->base_vertex = arg.draw_indexed.base_vertex_location;\n"
                   "  dyn_ib_args->start_instance = arg.draw_indexed.start_instance_location;\n"
-                  "  dyn_ib_args->index_format = command_data.index_buffer_format;\n"
+                  "  dyn_ib_args->index_format = ib32bit ? 42 : 57;\n"
                   "  dyn_ib_args->index_buffer = ib;\n"
                   "}\n"
                   "if (is_geometry) {\n"
