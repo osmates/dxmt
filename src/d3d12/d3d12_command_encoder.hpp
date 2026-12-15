@@ -24,6 +24,9 @@
 
 namespace dxmt {
 
+// Direct3D 11 has types of the same names in this namespace, laid out differently and linked into the same library.
+inline namespace d3d12_encoder {
+
 enum class EncoderType {
   Null,
   Clear,
@@ -165,4 +168,6 @@ struct OcclusionQueryResolveEncoderData : EncoderData {
   }
 };
 
-}; // namespace dxmt
+} // namespace d3d12_encoder
+
+} // namespace dxmt
