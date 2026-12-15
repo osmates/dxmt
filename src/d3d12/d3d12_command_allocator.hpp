@@ -136,6 +136,7 @@ public:
   MTLD3D12CommandAllocatorImpl(MTLD3D12Device *pDevice, D3D12_COMMAND_LIST_TYPE Type);
 
   ~MTLD3D12CommandAllocatorImpl() {
+    DestroyPasses();
     for (auto ptr : spilled_cpu_heap_)
       free(ptr);
     free(cpu_heap_);
@@ -157,6 +158,9 @@ public:
       UINT NodeMask, D3D12_COMMAND_LIST_TYPE Type, ID3D12PipelineState *pInitialPipelineState, REFIID riid,
       void **ppCommandList
   );
+
+  // Passes live in the CPU heap, which frees them without a destructor.
+  void DestroyPasses();
 
   void
   InvalidateCurrentPass() {
