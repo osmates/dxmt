@@ -1155,7 +1155,11 @@ public:
     std::lock_guard<mutex_t> lock(mutex);
 
     if (auto uav = static_cast<D3D11UnorderedAccessView *>(pSrcView)) {
-      if (!uav->hasCounter())
+      if (!uav->hasCounter() || !pDstBuffer)
+        return;
+      D3D11_BUFFER_DESC dst_desc;
+      pDstBuffer->GetDesc(&dst_desc);
+      if (dst_desc.ByteWidth < 4 || DstAlignedByteOffset > dst_desc.ByteWidth - 4)
         return;
       if (auto staging_dst = GetStagingResource(pDstBuffer, 0)) {
         SwitchToBlitEncoder(CommandBufferState::ReadbackBlitEncoderActive);
@@ -1218,7 +1222,7 @@ public:
       uint32_t copy_offset = 0;
       uint32_t copy_len = desc.ByteWidth;
       if (pDstBox) {
-        if (pDstBox->right <= pDstBox->left) {
+        if (pDstBox->right <= pDstBox->left || pDstBox->right > desc.ByteWidth) {
           return;
         }
         copy_offset = pDstBox->left;
@@ -3847,7 +3851,9 @@ public:
       SrcBox.left = 0;
       SrcBox.right = src_desc.ByteWidth;
     }
-    if (SrcBox.right <= SrcBox.left)
+    if (SrcBox.right <= SrcBox.left || SrcBox.right > src_desc.ByteWidth)
+      return;
+    if (DstX > dst_desc.ByteWidth || SrcBox.right - SrcBox.left > dst_desc.ByteWidth - DstX)
       return;
     if (auto staging_dst = GetStagingResource(pDstResource, DstSubresource)) {
       if (auto staging_src = GetStagingResource(pSrcResource, SrcSubresource)) {
