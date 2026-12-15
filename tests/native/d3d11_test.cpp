@@ -3896,6 +3896,23 @@ cap_memory() {
   }).detach();
 }
 
+/* What a call writes to the log. */
+template <typename Call>
+static std::string
+logged(Call call) {
+  FILE *file = tmpfile();
+  const int kept = dup(2);
+  dup2(fileno(file), 2);
+  call();
+  fflush(stderr);
+  dup2(kept, 2);
+  close(kept);
+  std::string text(lseek(fileno(file), 0, SEEK_END), 0);
+  pread(fileno(file), text.data(), text.size(), 0);
+  fclose(file);
+  return text;
+}
+
 /* Registers, vertices and instances past D3D11's limits, each a count the converter goes by. */
 static void
 test_declared_counts() {
@@ -3989,7 +4006,15 @@ test_declared_counts() {
     for (uint32_t i = 0; i < count; i++)
       body.insert(body.end(), kMoveColor.begin(), kMoveColor.end());
     auto shader = pixel_program({kDeclareColor, body, kReturn});
-    CHECK("declared_counts.instructions", pixel_shader_made(c, shader) == made);
+    const std::string log = logged([&] { CHECK("declared_counts.instructions", pixel_shader_made(c, shader) == made); });
+    CHECK("declared_counts.logged", (log.find("more than 65536 instructions") != log.npos) == !made);
+    CHECK("declared_counts.logged_once", std::count(log.begin(), log.end(), '\n') == !made);
+  }
+  for (auto [declaration, why] : {std::pair(std::vector<uint32_t>{0x02000068, 4097}, "more than 4096 temporaries"),
+                                  {{0x03000065, 0x001020f2, 8}, "a declared register past the last one"}}) {
+    auto shader = pixel_program({declaration, kDeclareColor, kMoveColor, kReturn});
+    const std::string log = logged([&] { CHECK("declared_counts.refused", !pixel_shader_made(c, shader)); });
+    CHECK("declared_counts.reason", log.find(why) != log.npos, emit("%s", log.c_str()));
   }
 
   /* A hull shader without its input or its output control point count. */
