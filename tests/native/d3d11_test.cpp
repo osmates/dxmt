@@ -31,6 +31,7 @@
 #include <string>
 #include <sys/file.h>
 #include <sys/wait.h>
+#include <mach/mach.h>
 #include <TargetConditionals.h>
 #include <thread>
 #include <time.h>
@@ -3859,6 +3860,124 @@ test_hull_limits() {
     CHECK("hull_limits.factor", made({}, factor));
 }
 
+/* Ends the process at 2 GB, so a shader that takes memory without end fails its test and not the Mac. */
+static void
+cap_memory() {
+  std::thread([] {
+    for (;; usleep(2000)) {
+      task_vm_info_data_t info;
+      mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+      if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&info, &count) == KERN_SUCCESS &&
+          info.phys_footprint > 2ull << 30) {
+        emit("[FAIL] the process took 2 GB");
+        _exit(1);
+      }
+    }
+  }).detach();
+}
+
+/* Registers, vertices and instances past D3D11's limits, each a count the converter goes by. */
+static void
+test_declared_counts() {
+  const char *T = "declared_counts";
+  cap_memory();
+  alarm(60);
+  Ctx c;
+  if (!create_device(c))
+    return;
+  const EditedShader vs(dxbc_vs_pass, sizeof(dxbc_vs_pass)), gs(dxbc_gs_green, sizeof(dxbc_gs_green));
+  auto draw = [&](const EditedShader &vertex, const EditedShader &geometry) {
+    if (FAILED(c.device->CreateGeometryShader(geometry.bytes.data(), geometry.bytes.size(), nullptr, &g_gs)))
+      return std::vector<uint8_t>{};
+    auto img = draw_and_read(
+        c, 16, 16, kQuadFull, 6, vertex.bytes.data(), vertex.bytes.size(), dxbc_ps_color, sizeof(dxbc_ps_color),
+        DXGI_FORMAT_R8G8B8A8_UNORM, bind_gs
+    );
+    g_gs.p->Release();
+    g_gs.p = nullptr;
+    return img;
+  };
+  CHECK(T, draw(vs, gs).size() == 16 * 16 * 4);
+  for (uint32_t type : {0x06u, 0x07u, 0x08u, 0xffu})
+    for (uint32_t reg : {0x4e475349u, 0x100000u, 0x4000u, 1u}) {
+      auto output = EditedShader(vs).declare({0x04000067, 0x001000f2 | type << 12, reg, 1});
+      auto input = EditedShader(vs).declare({0x0300005f, 0x001010f2 & ~0xff000 | type << 12, reg});
+      std::string name = std::string(T) + ".type_" + std::to_string(type) + "_" + std::to_string(reg);
+      CHECK(name.c_str(), draw(output, gs).empty());
+      CHECK(name.c_str(), draw(input, gs).empty());
+    }
+
+  auto geometry = [&](std::vector<uint32_t> declaration) {
+    auto shader = EditedShader(gs).declare(declaration);
+    Com<ID3D11GeometryShader> made;
+    return SUCCEEDED(c.device->CreateGeometryShader(shader.bytes.data(), shader.bytes.size(), nullptr, &made));
+  };
+  for (auto [vertices, made] : {std::pair(1024u, true), {1025u, false}, {0x80000000u, false}, {~0u, false}})
+    CHECK("declared_counts.vertices", geometry({0x0200005e, vertices}) == made);
+  for (auto [instances, made] : {std::pair(1u, true), {32u, true}, {0u, false}, {33u, false}, {~0u, false}})
+    CHECK("declared_counts.instances", geometry({0x020000ce, instances}) == made);
+
+  /* The program up to its first instruction, 300000 emit_stream m0, ret. */
+  std::vector<uint32_t> emits;
+  for (size_t i = gs.chunk + 16; (EditedShader(gs).at(i) & 0x7ff) != 0x36;) {
+    const uint32_t length = EditedShader(gs).at(i) >> 24 & 0x7f;
+    for (uint32_t j = 0; j < length; j++, i += 4)
+      emits.push_back(EditedShader(gs).at(i));
+  }
+  for (uint32_t i = 0; i < 300000; i++)
+    emits.insert(emits.end(), {0x03000075, 0x00110000, 0});
+  emits.push_back(0x0100003e);
+  auto img = draw(vs, EditedShader(gs).program(emits));
+  CHECK("declared_counts.emits", img.empty() || px_eq(img, 16, 8, 8, 0, 0, 0, 255, 1));
+
+  const std::vector<uint32_t> temps = {0x02000068, 1}, use_x0 = {0x06000036, 0x00100012, 0, 0x0020300a, 0, 0};
+  struct {
+    const char *name;
+    std::vector<uint32_t> declaration, body;
+    bool made;
+  } pixel[] = {
+      {"temps_4096", {0x02000068, 4096}, {0x05000036, 0x001000f2, 4095, 0x00100e46, 4095}, true},
+      {"temps_4097", {0x02000068, 4097}, {}, false},
+      {"temps_wrap", {0x02000068, 0x40000001}, {}, false},
+      {"undeclared_temp", temps, {0x05000036, 0x001000f2, 4095, 0x00100e46, 0}, true},
+      {"far_temp", temps, {0x05000036, 0x001000f2, 4096, 0x00100e46, 0}, false},
+      {"last_temp", temps, {0x05000036, 0x001000f2, ~0u, 0x00100e46, 0}, false},
+      {"indexable_4096", {0x02000068, 1, 0x04000069, 0, 4096, 4}, use_x0, true},
+      {"indexable_4097", {0x02000068, 1, 0x04000069, 0, 4097, 4}, use_x0, false},
+      {"indexable_wrap", {0x02000068, 1, 0x04000069, 0, 0x40000001, 4}, use_x0, false},
+      /* mov r0.x, x0[r4096.x + 0].x */
+      {"far_index", {0x02000068, 1, 0x04000069, 0, 4, 4},
+       {0x08000036, 0x00100012, 0, 0x0620300a, 0, 0, 0x0010000a, 4096}, false},
+  };
+  for (auto &p : pixel) {
+    auto shader = pixel_program({p.declaration, kDeclareColor, p.body, kMoveColor, kReturn});
+    CHECK((std::string(T) + "." + p.name).c_str(), pixel_shader_made(c, shader) == p.made);
+  }
+  for (auto [count, made] : {std::pair(4000u, true), {5000u, false}}) {
+    std::vector<uint32_t> body;
+    for (uint32_t i = 0; i < count; i++)
+      body.insert(body.end(), kDeclareColor.begin(), kDeclareColor.end());
+    auto shader = pixel_program({body, kMoveColor, kReturn});
+    CHECK("declared_counts.declarations", pixel_shader_made(c, shader) == made);
+  }
+
+  /* A hull shader without its input or its output control point count. */
+  for (uint32_t left_out : {0u, 0x93u, 0x94u}) {
+    EditedShader hull(dxbc_hs_tri, sizeof(dxbc_hs_tri));
+    std::vector<uint32_t> program;
+    for (size_t i = hull.chunk + 16, end = hull.chunk + 8 + hull.at(hull.chunk + 4); i < end;) {
+      const uint32_t token = hull.at(i), length = std::max(token >> 24 & 0x7f, 1u);
+      for (uint32_t j = 0; j < length; j++, i += 4)
+        if ((token & 0x7ff) != left_out)
+          program.push_back(hull.at(i));
+    }
+    hull.program(program);
+    Com<ID3D11HullShader> made;
+    HRESULT hr = c.device->CreateHullShader(hull.bytes.data(), hull.bytes.size(), nullptr, &made);
+    CHECK("declared_counts.control_points", SUCCEEDED(hr) == !left_out);
+  }
+}
+
 /* One context used from several threads, with protection never asked for. */
 static void
 test_context_threads() {
@@ -4487,6 +4606,7 @@ static const IsolatedTest kIsolatedTests[] = {
     {"update_sizes", test_update_sizes},
     {"signature_registers", test_signature_registers},
     {"hull_limits", test_hull_limits},
+    {"declared_counts", test_declared_counts},
     {"copy_formats", test_copy_formats},
     {"converted_copies", test_converted_copies},
     {"context_threads", test_context_threads},
