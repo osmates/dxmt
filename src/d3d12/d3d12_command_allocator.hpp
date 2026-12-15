@@ -19,6 +19,7 @@
 #pragma once
 
 #include "d3d12_pageable.hpp"
+#include "com/com_pointer.hpp"
 #include "dxmt_command_clear.hpp"
 #include "dxmt_ring_bump_allocator.hpp"
 #include <deque>
@@ -105,6 +106,8 @@ class MTLD3D12CommandAllocatorImpl : public MTLD3D12Pageable<MTLD3D12CommandAllo
   std::vector<WMT::Reference<WMT::Object>> retained_;
   std::vector<Rc<Texture>> retained_textures_;
   std::vector<Rc<Buffer>> retained_buffers_;
+  // Descriptor tables are recorded as heap addresses.
+  std::vector<Com<ID3D12DescriptorHeap>> retained_heaps_;
   uint64_t generation_ = 0;
 
   EncoderData *encoder_last;
@@ -205,6 +208,17 @@ public:
   Retain(const Rc<Buffer> &Buffer) {
     if (Buffer)
       retained_buffers_.push_back(Buffer);
+  }
+
+  void
+  RetainHeap(ID3D12DescriptorHeap *Heap) {
+    if (!Heap)
+      return;
+    for (auto &Retained : retained_heaps_) {
+      if (Retained.ptr() == Heap)
+        return;
+    }
+    retained_heaps_.push_back(Heap);
   }
 
   void *

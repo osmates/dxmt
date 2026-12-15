@@ -1376,7 +1376,11 @@ public:
   void STDMETHODCALLTYPE ExecuteBundle(ID3D12GraphicsCommandList *CommandList) { IMPLEMENT_ME };
 
   void STDMETHODCALLTYPE SetDescriptorHeaps(UINT HeapCount, ID3D12DescriptorHeap *const *Heaps) {
-    // no need to do anything here because because we encode the full descriptor table address in root argument
+    // At most one CBV/SRV/UAV heap and one sampler heap.
+    if (!Heaps || HeapCount > 2 || !allocator_)
+      return;
+    for (UINT i = 0; i < HeapCount; i++)
+      allocator_->RetainHeap(Heaps[i]);
   };
 
   void STDMETHODCALLTYPE

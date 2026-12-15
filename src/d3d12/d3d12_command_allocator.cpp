@@ -147,6 +147,7 @@ MTLD3D12CommandAllocatorImpl::Reset() {
   retained_.clear();
   retained_textures_.clear();
   retained_buffers_.clear();
+  retained_heaps_.clear();
   generation_++;
 
   return Initialize();
