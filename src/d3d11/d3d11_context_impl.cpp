@@ -1906,7 +1906,7 @@ public:
 
 
     if (ppPredicate) {
-      *ppPredicate = state_.predicate.ref();
+      *ppPredicate = reinterpret_cast<ID3D11Predicate *>(state_.predicate.ref());
     }
     if (pPredicateValue) {
       *pPredicateValue = state_.predicate_value;
@@ -1920,7 +1920,7 @@ public:
     std::lock_guard<mutex_t> lock(mutex);
 
 
-    state_.predicate = pPredicate;
+    state_.predicate = static_cast<D3D11QueryCommon *>(static_cast<ID3D11Asynchronous *>(pPredicate));
     state_.predicate_value = PredicateValue;
 
     if (pPredicate)
@@ -1948,7 +1948,7 @@ public:
     std::lock_guard<mutex_t> lock(mutex);
 
     if (auto expected = com_cast<IMTLD3D11InputLayout>(pInputLayout)) {
-      state_.InputAssembler.InputLayout = std::move(expected);
+      state_.InputAssembler.InputLayout = expected.ptr();
     } else {
       state_.InputAssembler.InputLayout = nullptr;
     }
@@ -3427,7 +3427,7 @@ public:
         if (ShaderStage.Shader.ptr() == expected.ptr()) {
           return;
         }
-        ShaderStage.Shader = std::move(expected);
+        ShaderStage.Shader = expected.ptr();
         ShaderStage.ConstantBuffers.set_dirty();
         ShaderStage.SRVs.set_dirty();
         ShaderStage.Samplers.set_dirty();
@@ -5914,9 +5914,9 @@ public:
   std::vector<Rc<StagingResource>> read_staging_resources;
   std::vector<Rc<StagingResource>> written_staging_resources;
   uint32_t visibility_query_count = 0;
-  std::vector<std::pair<Com<MTLD3D11OcclusionQuery>, uint32_t>> issued_visibility_query;
-  std::vector<Com<MTLD3D11EventQuery>> issued_event_query;
-  std::vector<Com<MTLD3D11TimestampQuery>> issued_timestamp_query;
+  std::vector<std::pair<Com<MTLD3D11OcclusionQuery, false>, uint32_t>> issued_visibility_query;
+  std::vector<Com<MTLD3D11EventQuery, false>> issued_event_query;
+  std::vector<Com<MTLD3D11TimestampQuery, false>> issued_timestamp_query;
 
 private:
   UINT context_flag;

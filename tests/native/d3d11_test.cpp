@@ -2471,6 +2471,252 @@ test_state_fields(Ctx &c) {
   }
 }
 
+/* Counts its references: a device holds one while it lives. */
+struct Sentinel final : IUnknown {
+  std::atomic<ULONG> refs = 1;
+  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID, void **object) override {
+    *object = nullptr;
+    return E_NOINTERFACE;
+  }
+  ULONG STDMETHODCALLTYPE AddRef() override { return ++refs; }
+  ULONG STDMETHODCALLTYPE Release() override { return --refs; }
+  bool device_alive() const { return refs > 1; }
+};
+
+static const GUID kSentinel = {0x6a1f0c52, 0x3c5e, 0x4b0e, {0x9d, 0x11, 0x52, 0x7a, 0x0e, 0x33, 0x90, 0x01}};
+
+static bool
+create_watched_device(Ctx &c, Sentinel &sentinel) {
+  return create_device(c) && SUCCEEDED(c.device->SetPrivateDataInterface(kSentinel, &sentinel));
+}
+
+static void
+drop_device(Ctx &c) {
+  c.ctx.p->Release();
+  c.ctx.p = nullptr;
+  c.device.p->Release();
+  c.device.p = nullptr;
+}
+
+struct ChildKind {
+  const char *name;
+  HRESULT (*make)(Ctx &, ID3D11DeviceChild **);
+};
+
+template <typename T>
+static ID3D11Buffer *
+make_child_buffer(Ctx &c, T usage, UINT bind, UINT cpu, UINT misc = 0, UINT stride = 0) {
+  D3D11_BUFFER_DESC bd = {256, usage, bind, cpu, misc, stride};
+  ID3D11Buffer *buffer = nullptr;
+  c.device->CreateBuffer(&bd, nullptr, &buffer);
+  return buffer;
+}
+
+static ID3D11Texture2D *
+make_child_tex2d(Ctx &c, DXGI_FORMAT format, D3D11_USAGE usage, UINT bind, UINT cpu) {
+  D3D11_TEXTURE2D_DESC td = {16, 16, 1, 1, format, {1, 0}, usage, bind, cpu, 0};
+  ID3D11Texture2D *texture = nullptr;
+  c.device->CreateTexture2D(&td, nullptr, &texture);
+  return texture;
+}
+
+template <typename T>
+static HRESULT
+as_child(T *object, ID3D11DeviceChild **out) {
+  *out = object;
+  return object ? S_OK : E_FAIL;
+}
+
+static const ChildKind kChildKinds[] = {
+    {"buffer",
+     [](Ctx &c, ID3D11DeviceChild **o) {
+       return as_child(make_child_buffer(c, D3D11_USAGE_DEFAULT, D3D11_BIND_VERTEX_BUFFER, 0), o);
+     }},
+    {"dynamic_buffer",
+     [](Ctx &c, ID3D11DeviceChild **o) {
+       return as_child(
+           make_child_buffer(c, D3D11_USAGE_DYNAMIC, D3D11_BIND_CONSTANT_BUFFER, D3D11_CPU_ACCESS_WRITE), o
+       );
+     }},
+    {"staging_buffer",
+     [](Ctx &c, ID3D11DeviceChild **o) {
+       return as_child(make_child_buffer(c, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ), o);
+     }},
+    {"texture1d",
+     [](Ctx &c, ID3D11DeviceChild **o) {
+       D3D11_TEXTURE1D_DESC td = {16, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_USAGE_DEFAULT,
+                                  D3D11_BIND_SHADER_RESOURCE, 0, 0};
+       return c.device->CreateTexture1D(&td, nullptr, (ID3D11Texture1D **)o);
+     }},
+    {"texture2d",
+     [](Ctx &c, ID3D11DeviceChild **o) {
+       return as_child(
+           make_child_tex2d(c, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0), o
+       );
+     }},
+    {"dynamic_texture",
+     [](Ctx &c, ID3D11DeviceChild **o) {
+       return as_child(
+           make_child_tex2d(
+               c, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_USAGE_DYNAMIC, D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_WRITE
+           ),
+           o
+       );
+     }},
+    {"staging_texture",
+     [](Ctx &c, ID3D11DeviceChild **o) {
+       return as_child(
+           make_child_tex2d(c, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ), o
+       );
+     }},
+    {"texture3d",
+     [](Ctx &c, ID3D11DeviceChild **o) {
+       D3D11_TEXTURE3D_DESC td = {8, 8, 8, 1, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_USAGE_DEFAULT,
+                                  D3D11_BIND_SHADER_RESOURCE, 0, 0};
+       return c.device->CreateTexture3D(&td, nullptr, (ID3D11Texture3D **)o);
+     }},
+    {"shader_resource_view",
+     [](Ctx &c, ID3D11DeviceChild **o) {
+       Com<ID3D11Texture2D> t;
+       t.p = make_child_tex2d(c, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0);
+       return t ? c.device->CreateShaderResourceView(t, nullptr, (ID3D11ShaderResourceView **)o) : E_FAIL;
+     }},
+    {"unordered_access_view",
+     [](Ctx &c, ID3D11DeviceChild **o) {
+       Com<ID3D11Buffer> b;
+       b.p = make_child_buffer(
+           c, D3D11_USAGE_DEFAULT, D3D11_BIND_UNORDERED_ACCESS, 0, D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, 4
+       );
+       return b ? c.device->CreateUnorderedAccessView(b, nullptr, (ID3D11UnorderedAccessView **)o) : E_FAIL;
+     }},
+    {"render_target_view",
+     [](Ctx &c, ID3D11DeviceChild **o) {
+       Com<ID3D11Texture2D> t;
+       t.p = make_child_tex2d(c, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET, 0);
+       return t ? c.device->CreateRenderTargetView(t, nullptr, (ID3D11RenderTargetView **)o) : E_FAIL;
+     }},
+    {"depth_stencil_view",
+     [](Ctx &c, ID3D11DeviceChild **o) {
+       Com<ID3D11Texture2D> t;
+       t.p = make_child_tex2d(c, DXGI_FORMAT_D32_FLOAT, D3D11_USAGE_DEFAULT, D3D11_BIND_DEPTH_STENCIL, 0);
+       return t ? c.device->CreateDepthStencilView(t, nullptr, (ID3D11DepthStencilView **)o) : E_FAIL;
+     }},
+    {"vertex_shader",
+     [](Ctx &c, ID3D11DeviceChild **o) {
+       return c.device->CreateVertexShader(dxbc_vs_pass, sizeof(dxbc_vs_pass), nullptr, (ID3D11VertexShader **)o);
+     }},
+    {"pixel_shader",
+     [](Ctx &c, ID3D11DeviceChild **o) {
+       return c.device->CreatePixelShader(dxbc_ps_color, sizeof(dxbc_ps_color), nullptr, (ID3D11PixelShader **)o);
+     }},
+    {"compute_shader",
+     [](Ctx &c, ID3D11DeviceChild **o) {
+       return c.device->CreateComputeShader(dxbc_cs_main, sizeof(dxbc_cs_main), nullptr, (ID3D11ComputeShader **)o);
+     }},
+    {"stream_output",
+     [](Ctx &c, ID3D11DeviceChild **o) {
+       D3D11_SO_DECLARATION_ENTRY so = {0, "SV_POSITION", 0, 0, 4, 0};
+       UINT stride = 16;
+       return c.device->CreateGeometryShaderWithStreamOutput(
+           dxbc_vs_pass, sizeof(dxbc_vs_pass), &so, 1, &stride, 1, D3D11_SO_NO_RASTERIZED_STREAM, nullptr,
+           (ID3D11GeometryShader **)o
+       );
+     }},
+    {"input_layout",
+     [](Ctx &c, ID3D11DeviceChild **o) {
+       return c.device->CreateInputLayout(kLayout, 3, dxbc_vs_pass, sizeof(dxbc_vs_pass), (ID3D11InputLayout **)o);
+     }},
+    {"event_query",
+     [](Ctx &c, ID3D11DeviceChild **o) {
+       D3D11_QUERY_DESC qd = {D3D11_QUERY_EVENT, 0};
+       return c.device->CreateQuery(&qd, (ID3D11Query **)o);
+     }},
+    {"occlusion_query",
+     [](Ctx &c, ID3D11DeviceChild **o) {
+       D3D11_QUERY_DESC qd = {D3D11_QUERY_OCCLUSION, 0};
+       return c.device->CreateQuery(&qd, (ID3D11Query **)o);
+     }},
+    {"timestamp_query",
+     [](Ctx &c, ID3D11DeviceChild **o) {
+       D3D11_QUERY_DESC qd = {D3D11_QUERY_TIMESTAMP, 0};
+       return c.device->CreateQuery(&qd, (ID3D11Query **)o);
+     }},
+    {"predicate",
+     [](Ctx &c, ID3D11DeviceChild **o) {
+       D3D11_QUERY_DESC qd = {D3D11_QUERY_OCCLUSION_PREDICATE, 0};
+       return c.device->CreatePredicate(&qd, (ID3D11Predicate **)o);
+     }},
+    {"blend_state",
+     [](Ctx &c, ID3D11DeviceChild **o) {
+       D3D11_BLEND_DESC bd = {};
+       bd.RenderTarget[0] = {TRUE, D3D11_BLEND_ONE, D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD, D3D11_BLEND_ONE,
+                             D3D11_BLEND_ZERO, D3D11_BLEND_OP_ADD, D3D11_COLOR_WRITE_ENABLE_ALL};
+       return c.device->CreateBlendState(&bd, (ID3D11BlendState **)o);
+     }},
+    {"sampler_state",
+     [](Ctx &c, ID3D11DeviceChild **o) {
+       D3D11_SAMPLER_DESC sd = {};
+       sd.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
+       sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+       sd.ComparisonFunc = D3D11_COMPARISON_NEVER;
+       return c.device->CreateSamplerState(&sd, (ID3D11SamplerState **)o);
+     }},
+    {"class_linkage",
+     [](Ctx &c, ID3D11DeviceChild **o) { return c.device->CreateClassLinkage((ID3D11ClassLinkage **)o); }},
+    {"fence",
+     [](Ctx &c, ID3D11DeviceChild **o) {
+       Com<ID3D11Device5> dev5;
+       HRESULT hr = c.device->QueryInterface(__uuidof(ID3D11Device5), (void **)&dev5);
+       return FAILED(hr) ? hr : dev5->CreateFence(0, D3D11_FENCE_FLAG_NONE, __uuidof(ID3D11Fence), (void **)o);
+     }},
+    {"context_state",
+     [](Ctx &c, ID3D11DeviceChild **o) {
+       Com<ID3D11Device1> dev1;
+       HRESULT hr = c.device->QueryInterface(__uuidof(ID3D11Device1), (void **)&dev1);
+       const D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_11_0;
+       return FAILED(hr) ? hr
+                         : dev1->CreateDeviceContextState(
+                               0, &level, 1, D3D11_SDK_VERSION, __uuidof(ID3D11Device1), nullptr,
+                               (ID3DDeviceContextState **)o
+                           );
+     }},
+    {"deferred_context",
+     [](Ctx &c, ID3D11DeviceChild **o) { return c.device->CreateDeferredContext(0, (ID3D11DeviceContext **)o); }},
+    {"command_list",
+     [](Ctx &c, ID3D11DeviceChild **o) {
+       Com<ID3D11DeviceContext> deferred;
+       HRESULT hr = c.device->CreateDeferredContext(0, &deferred);
+       return FAILED(hr) ? hr : deferred->FinishCommandList(FALSE, (ID3D11CommandList **)o);
+     }},
+};
+
+/* A child keeps its device until the child's last reference goes. */
+static void
+test_child_keeps_device() {
+  for (auto &kind : kChildKinds) {
+    std::string name = std::string("child_keeps_device.") + kind.name;
+    const char *T = name.c_str();
+    Sentinel sentinel;
+    Ctx own;
+    if (!create_watched_device(own, sentinel))
+      return;
+    ID3D11DeviceChild *child = nullptr;
+    HRESULT hr = kind.make(own, &child);
+    ID3D11Device *device = own.device.p;
+    drop_device(own);
+    CHECK(T, SUCCEEDED(hr) && child, continue);
+    CHECK(T, sentinel.device_alive());
+    ID3D11Device *got = nullptr;
+    child->GetDevice(&got);
+    CHECK(T, got == device);
+    if (got)
+      got->Release();
+    CHECK(T, sentinel.device_alive());
+    child->Release();
+    CHECK(T, !sentinel.device_alive());
+  }
+}
+
 enum OperandType : uint32_t { kSamplerOperand = 6, kResourceOperand = 7, kConstantBufferOperand = 8, kUAVOperand = 30 };
 
 /* A program whose declarations and registers a test changes. */
@@ -2861,6 +3107,7 @@ static const IsolatedTest kIsolatedTests[] = {
     {"program_nesting", test_program_nesting},
     {"container_tables", test_container_tables},
     {"program_blocks", test_program_blocks},
+    {"child_keeps_device", test_child_keeps_device},
 };
 
 static int

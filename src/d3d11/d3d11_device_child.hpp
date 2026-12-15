@@ -47,31 +47,13 @@ private:
 };
 
 /**
-In DXVK, DeviceChild hold a strong reference of Device
-if it has public reference count > 0
+A DeviceChild holds a strong reference to the Device while its public
+reference count is above 0, so the Device outlives every child an application
+still has.
 
-At the moment, I prevent holding a strong reference to Device
-in all internal interfaces (DeviceChild) expect for swapchain
-
-So that the Device can use strong reference to any other interfaces
-without circular reference. And yes the Device interface can be disposed
-before DeviceChild. This should be OK since the document says:
-
-> Direct3D 10 or later has slightly modified lifetime rules for objects.
-> In particular, objects that are derived from ID3DxxDeviceChild never
-> outlive their parent device (that is, if the owning ID3DxxDevice hits
-> a 0 refcount, then all child objects are immediately invalid as well)
-
-see https://learn.microsoft.com/en-us/windows/win32/prog-dx-with-com
-
-(by the way, the next statement "Also, when you use Set methods to bind
-objects to the render pipeline, these references don't increase the
-reference count (that is, they are weak references)." is false in DX11)
-
-Speaking of multi-threading:
-- might be appropriate to let CommandChunk hold a strong ref
-- should double check ThreadgroupWork
-
+Whatever the Device owns (the immediate context and its state, command lists
+and the chunks that run them) must therefore hold its DeviceChild by a private
+reference, `Com<T, false>`: a public one would keep the Device alive forever.
 */
 
 template <typename... Base>
@@ -82,6 +64,26 @@ public:
       : MTLD3D11DeviceObject<ComObject<Base...>>(pDevice) {}
 
   virtual ~MTLD3D11DeviceChild() {};
+
+  ULONG STDMETHODCALLTYPE AddRef() {
+    uint32_t refCount = this->m_refCount++;
+    if (unlikely(!refCount)) {
+      this->m_parent->AddRef();
+      this->AddRefPrivate();
+    }
+    return refCount + 1;
+  }
+
+  ULONG STDMETHODCALLTYPE Release() {
+    // The last private reference deletes this object, whose destructor still uses the device.
+    MTLD3D11Device *parent = this->m_parent;
+    uint32_t refCount = --this->m_refCount;
+    if (unlikely(!refCount)) {
+      this->ReleasePrivate();
+      parent->Release();
+    }
+    return refCount;
+  }
 };
 
 /**

@@ -7,6 +7,11 @@
 
 namespace dxmt {
 
+struct D3D11QueryCommon : public ID3D11Query1 {
+  virtual void AddRefPrivate() = 0;
+  virtual void ReleasePrivate() = 0;
+};
+
 template <typename Query>
 class MTLD3DQueryBase : public MTLD3D11DeviceChild<Query> {
 public:
@@ -60,10 +65,10 @@ protected:
 };
 
 template <typename DataType>
-class MTLD3D11DummyQuery : public MTLD3DQueryBase<ID3D11Query1> {
+class MTLD3D11DummyQuery : public MTLD3DQueryBase<D3D11QueryCommon> {
 public:
   MTLD3D11DummyQuery(MTLD3D11Device *pDevice, const D3D11_QUERY_DESC1 *desc)
-      : MTLD3DQueryBase<ID3D11Query1>(pDevice, desc) {}
+      : MTLD3DQueryBase<D3D11QueryCommon>(pDevice, desc) {}
 
   virtual UINT STDMETHODCALLTYPE GetDataSize() override {
     return sizeof(DataType);
@@ -117,7 +122,7 @@ enum class EventState {
 
 constexpr size_t kEventStallThreshold = 64;
 
-struct MTLD3D11EventQuery : public ID3D11Query1 {
+struct MTLD3D11EventQuery : public D3D11QueryCommon {
   virtual void Issue(uint64_t current_seq_id) = 0;
   virtual EventState CheckEventState(uint64_t coherent_seq_id) = 0;
 };
@@ -160,7 +165,7 @@ private:
   uint64_t should_be_signaled_at = 0;
 };
 
-class MTLD3D11OcclusionQuery : public ID3D11Query1 {
+class MTLD3D11OcclusionQuery : public D3D11QueryCommon {
 public:
   virtual HRESULT GetData(void *data) = 0;
   virtual VisibilityResultQuery *Begin() = 0;
@@ -172,7 +177,7 @@ HRESULT CreateOcclusionQuery(MTLD3D11Device *pDevice,
                               const D3D11_QUERY_DESC1 *pDesc,
                               ID3D11Query1 **ppQuery);
 
-class MTLD3D11TimestampQuery : public ID3D11Query1 {
+class MTLD3D11TimestampQuery : public D3D11QueryCommon {
 public:
   virtual HRESULT GetData(void *data) = 0;
   virtual TimestampQuery *End() = 0;

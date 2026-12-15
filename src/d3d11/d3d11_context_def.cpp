@@ -19,7 +19,7 @@ struct DeferredContextInternalState {
   Com<MTLD3D11CommandList> current_cmdlist;
   std::unordered_map<DynamicBuffer *, DynamicBufferAllocation> current_dynamic_buffer_allocations;
   std::unordered_map<DynamicLinearTexture *, std::pair<TextureAllocation *, uint32_t>> current_dynamic_texture_allocations;
-  std::unordered_map<void *, std::pair<Com<MTLD3D11OcclusionQuery>, uint32_t>> building_visibility_queries;
+  std::unordered_map<void *, std::pair<Com<MTLD3D11OcclusionQuery, false>, uint32_t>> building_visibility_queries;
 };
 
 template<typename Object> Rc<Object> forward_rc(Rc<Object>& obj) {
@@ -98,8 +98,9 @@ public:
     uint32_t refCount = --this->refcount;
     D3D11_ASSERT(refCount != ~0u && "try to release a 0 reference object");
     if (unlikely(!refCount)) {
-      this->m_parent->Release();
+      MTLD3D11Device *parent = this->m_parent;
       delete this;
+      parent->Release();
     }
 
     return refCount;
