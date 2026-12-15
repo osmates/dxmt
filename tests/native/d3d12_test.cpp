@@ -1518,11 +1518,13 @@ static void test_wave_ops_compute(ID3D12Device *device) {
 
 // Runs cs_gather_sm60.hlsl's 16 threads over a 4x4 R32G32B32A32_FLOAT texture
 // whose texel (x, y) holds 100 * channel + x + 4 * y, with a point sampler
-// that clamps and a shift of (1, 1), and reads its 256 words back. The root
-// signature is cs_gather_sm60's. False when it makes no pipeline.
+// that clamps and a shift of (1, 1), and reads its 256 words back. With
+// `compare`, the texture is a 32-bit depth one whose texel holds
+// (x + 4 * y) / 16 and the sampler compares with LESS. The root signature is
+// cs_gather_sm60's. False when it makes no pipeline.
 static bool run_gather_cs(ID3D12Device *device, const char *T,
                           const unsigned char *code, unsigned length,
-                          std::vector<UINT> &words) {
+                          std::vector<UINT> &words, bool compare = false) {
   ID3D12RootSignature *rs = nullptr;
   device->CreateRootSignature(0, dxil_cs_gather_sm60, dxil_cs_gather_sm60_len,
                               __uuidof(ID3D12RootSignature), (void **)&rs);
@@ -1568,8 +1570,11 @@ static bool run_gather_cs(ID3D12Device *device, const char *T,
   td.Height = 4;
   td.DepthOrArraySize = 1;
   td.MipLevels = 1;
-  td.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+  td.Format = compare ? DXGI_FORMAT_R32_TYPELESS
+                      : DXGI_FORMAT_R32G32B32A32_FLOAT;
   td.SampleDesc.Count = 1;
+  if (compare)
+    td.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
   D3D12_HEAP_PROPERTIES defaults = {D3D12_HEAP_TYPE_DEFAULT};
   ID3D12Resource *texture = nullptr;
   device->CreateCommittedResource(&defaults, D3D12_HEAP_FLAG_NONE, &td,
@@ -1607,14 +1612,16 @@ static bool run_gather_cs(ID3D12Device *device, const char *T,
     texels->Map(0, nullptr, (void **)&mapped);
     for (UINT y = 0; y < 4; y++)
       for (UINT x = 0; x < 4; x++)
-        for (UINT c = 0; c < 4; c++)
-          ((float *)(mapped + y * pitch))[x * 4 + c] = 100.0f * c + x + 4 * y;
+        if (compare)
+          ((float *)(mapped + y * pitch))[x] = (x + 4 * y) / 16.0f;
+        else
+          for (UINT c = 0; c < 4; c++)
+            ((float *)(mapped + y * pitch))[x * 4 + c] = 100.0f * c + x + 4 * y;
     texels->Unmap(0, nullptr);
     D3D12_TEXTURE_COPY_LOCATION from = {}, to = {};
     from.pResource = texels;
     from.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-    from.PlacedFootprint.Footprint = {DXGI_FORMAT_R32G32B32A32_FLOAT, 4, 4, 1,
-                                      pitch};
+    from.PlacedFootprint.Footprint = {td.Format, 4, 4, 1, pitch};
     to.pResource = texture;
     to.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
     list->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
@@ -1625,7 +1632,12 @@ static bool run_gather_cs(ID3D12Device *device, const char *T,
         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
     list->ResourceBarrier(1, &barrier);
     D3D12_CPU_DESCRIPTOR_HANDLE cpu = views->GetCPUDescriptorHandleForHeapStart();
-    device->CreateShaderResourceView(texture, nullptr, cpu);
+    D3D12_SHADER_RESOURCE_VIEW_DESC sv = {};
+    sv.Format = DXGI_FORMAT_R32_FLOAT;
+    sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    sv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    sv.Texture2D.MipLevels = 1;
+    device->CreateShaderResourceView(texture, compare ? &sv : nullptr, cpu);
     cpu.ptr += device->GetDescriptorHandleIncrementSize(
         D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     D3D12_UNORDERED_ACCESS_VIEW_DESC ud = {};
@@ -1635,8 +1647,10 @@ static bool run_gather_cs(ID3D12Device *device, const char *T,
     ud.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
     device->CreateUnorderedAccessView(out, nullptr, &ud, cpu);
     D3D12_SAMPLER_DESC sd = {};
-    sd.Filter = D3D12_FILTER_MIN_MAG_MIP_POINT;
+    sd.Filter = compare ? D3D12_FILTER_COMPARISON_MIN_MAG_MIP_POINT
+                        : D3D12_FILTER_MIN_MAG_MIP_POINT;
     sd.AddressU = sd.AddressV = sd.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+    sd.ComparisonFunc = D3D12_COMPARISON_FUNC_LESS;
     sd.MaxLOD = D3D12_FLOAT32_MAX;
     device->CreateSampler(&sd, samplers->GetCPUDescriptorHandleForHeapStart());
     ID3D12DescriptorHeap *heaps[] = {views, samplers};
@@ -1728,6 +1742,49 @@ static void test_gather_offsets(ID3D12Device *device) {
       }
     }
     printf("[INFO] %s: %s, %u of 256 words wrong\n", T, p.name, wrong);
+    CHECK(T, wrong == 0);
+  }
+}
+
+// GatherCmp from DXC and from a program whose offset and channel, which
+// GatherCmp does not read, are undef. Each thread compares its four texels
+// around the corner it samples against 0.1 or 0.5 and gives 1 where the
+// reference is less.
+static void test_gather_compare(ID3D12Device *device) {
+  const char *T = "gather_compare";
+  struct {
+    const char *name;
+    const unsigned char *code;
+    unsigned length;
+  } programs[] = {
+      {"DXC's", dxil_cs_gather_cmp_sm60, dxil_cs_gather_cmp_sm60_len},
+      {"undef offset and channel", dxil_cs_crafted_gather_cmp_undef,
+       dxil_cs_crafted_gather_cmp_undef_len},
+  };
+  for (auto &p : programs) {
+    std::vector<UINT> words(16 * 16, 0xdeadbeef);
+    bool made = run_gather_cs(device, T, p.code, p.length, words, true);
+    CHECK(T, made);
+    if (!made)
+      continue;
+    UINT wrong = 0, passed = 0;
+    for (INT id = 0; id < 16; id++) {
+      INT x = id & 3, y = id >> 2;
+      const float reference = id & 1 ? 0.5f : 0.1f;
+      auto texel = [](INT i, INT j) {
+        return (std::clamp(i, 0, 3) + 4 * std::clamp(j, 0, 3)) / 16.0f;
+      };
+      const float depths[4] = {texel(x, y + 1), texel(x + 1, y + 1),
+                               texel(x + 1, y), texel(x, y)};
+      for (UINT k = 0; k < 4; k++) {
+        float got, expected = reference < depths[k] ? 1.0f : 0.0f;
+        memcpy(&got, &words[id * 16 + k], 4);
+        wrong += got != expected;
+        passed += expected == 1.0f;
+      }
+    }
+    printf("[INFO] %s: %s, %u of 64 words wrong, %u expected 1\n", T, p.name,
+           wrong, passed);
     CHECK(T, wrong == 0);
   }
 }
@@ -2203,6 +2260,7 @@ int main() {
   test_cbv_within_its_size(device);
   test_dxil_crafted_declarations(device);
   test_gather_offsets(device);
+  test_gather_compare(device);
   test_unread_ps_input(device);
   test_denorm_modes(device);
   test_shader_model_61_inputs(device);

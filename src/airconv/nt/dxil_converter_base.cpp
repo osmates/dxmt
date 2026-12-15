@@ -2186,11 +2186,6 @@ Converter::EmitGather(const CallInst &Call, uint32_t OpId) {
   auto O1 = Get(Call.getArgOperand(8));
   if (!O1)
     return O1.takeError();
-  auto Channel = asU32(Call.getArgOperand(9));
-  if (!Channel || *Channel > 3)
-    return unsupported("dxil: gather channel not an immediate 0 to 3");
-  auto *Component = ir.getInt32(*Channel);
-
   Value *Offset = nullptr;
   Value *Coord = nullptr;
   Value *Array = nullptr;
@@ -2237,8 +2232,13 @@ Converter::EmitGather(const CallInst &Call, uint32_t OpId) {
     std::tie(Value, Residency) =
         air.CreateGatherCompare(Texture, TextureDescriptor->ResourceHandle, Sampler, Coord, Array, *Reference, Offset);
   } else {
-    std::tie(Value, Residency) =
-        air.CreateGather(Texture, TextureDescriptor->ResourceHandle, Sampler, Coord, Array, Offset, Component);
+    // GatherCmp reads no channel.
+    auto Channel = asU32(Call.getArgOperand(9));
+    if (!Channel || *Channel > 3)
+      return unsupported("dxil: gather channel not an immediate 0 to 3");
+    std::tie(Value, Residency) = air.CreateGather(
+        Texture, TextureDescriptor->ResourceHandle, Sampler, Coord, Array, Offset, ir.getInt32(*Channel)
+    );
   }
   if (!Value)
     return unsupported("dxil: gather operation failed");

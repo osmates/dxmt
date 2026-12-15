@@ -136,7 +136,10 @@ to one:
   corner, clamped. `cs_crafted_gather_undef.ll` is the same program with
   offsets undef, as DXIL compilers other than DXC emit the ones a gather
   leaves out, in part, and once optimized; Metal's compiler crashed on the
-  gathers DXMT made of them, and each undef part is now 0;
+  gathers DXMT made of them, and each undef part is now 0. Its `cmp`
+  program runs GatherCmp over a depth texture with a LESS sampler, from DXC
+  and as `cs_crafted_gather_cmp_undef.ll` with the offset and the channel,
+  which GatherCmp does not read, undef;
 - 6.1's pixel shader inputs from `ps_sm61.hlsl`: SV_ViewID drawing as 0, as
   no pipeline has view instancing, and SV_Barycentrics and
   GetAttributeAtVertex, which the device does not offer, making no pipeline
