@@ -502,7 +502,7 @@ public:
 
     switch (ViewDesc.ViewDimension) {
     case D3D12_SRV_DIMENSION_TEXTURE1D: {
-      view_descriptor.type = WMTTextureType2D; // FIXME: lowering to 2d array
+      view_descriptor.type = WMTTextureType2DArray;
       view_descriptor.firstMiplevel = ViewDesc.Texture1D.MostDetailedMip;
       if (ViewDesc.Texture1D.MipLevels == ~0u)
         view_descriptor.miplevelCount = desc_.MipLevels - ViewDesc.Texture1D.MostDetailedMip;
@@ -531,7 +531,7 @@ public:
       break;
     }
     case D3D12_SRV_DIMENSION_TEXTURE2D: {
-      view_descriptor.type = WMTTextureType2D; // FIXME: lowering to 2d array
+      view_descriptor.type = WMTTextureType2DArray;
       view_descriptor.firstMiplevel = ViewDesc.Texture2D.MostDetailedMip;
       if (ViewDesc.Texture2D.MipLevels == ~0u)
         view_descriptor.miplevelCount = desc_.MipLevels - ViewDesc.Texture2D.MostDetailedMip;
@@ -560,7 +560,7 @@ public:
       break;
     }
     case D3D12_SRV_DIMENSION_TEXTURECUBE: {
-      view_descriptor.type = WMTTextureTypeCube; // FIXME: lowering to cube array
+      view_descriptor.type = WMTTextureTypeCubeArray;
       view_descriptor.firstMiplevel = ViewDesc.TextureCube.MostDetailedMip;
       if (ViewDesc.TextureCube.MipLevels == ~0u)
         view_descriptor.miplevelCount = desc_.MipLevels - ViewDesc.TextureCube.MostDetailedMip;
@@ -579,6 +579,7 @@ public:
         view_descriptor.miplevelCount = desc_.MipLevels - ViewDesc.TextureCubeArray.MostDetailedMip;
       else
         view_descriptor.miplevelCount = ViewDesc.TextureCubeArray.MipLevels;
+      view_descriptor.firstArraySlice = ViewDesc.TextureCubeArray.First2DArrayFace;
       if (ViewDesc.TextureCubeArray.NumCubes == ~0u)
         view_descriptor.arraySize = desc_.DepthOrArraySize - ViewDesc.TextureCubeArray.First2DArrayFace;
       else
@@ -659,7 +660,7 @@ public:
 
     switch (ViewDesc.ViewDimension) {
     case D3D12_UAV_DIMENSION_TEXTURE1D: {
-      view_descriptor.type = WMTTextureType2D; // FIXME: lowering to 2d array
+      view_descriptor.type = WMTTextureType2DArray;
       view_descriptor.firstMiplevel = ViewDesc.Texture1D.MipSlice;
       view_descriptor.miplevelCount = 1;
       view_descriptor.firstArraySlice = 0;
@@ -668,7 +669,7 @@ public:
       break;
     }
     case D3D12_UAV_DIMENSION_TEXTURE2D: {
-      view_descriptor.type = WMTTextureType2D; // FIXME: lowering to 2d array
+      view_descriptor.type = WMTTextureType2DArray;
       view_descriptor.firstMiplevel = ViewDesc.Texture2D.MipSlice;
       view_descriptor.miplevelCount = 1;
       view_descriptor.firstArraySlice = 0;

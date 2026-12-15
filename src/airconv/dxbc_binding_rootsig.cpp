@@ -227,7 +227,7 @@ public:
     if (DescriptorOffset == ~0u)
       return {}; // root descriptor can only be a buffer
     auto ResourceKindLogical = air::to_air_resource_type(SRV.resource_type, SRV.compared);
-    auto ResourceKind = air::lowering_texture_1d_to_2d(ResourceKindLogical);
+    auto ResourceKind = air::lowering_texture_to_array(ResourceKindLogical);
     auto SampleType = air::to_air_sample_type(SRV.scaler_type, SRV.compared);
     auto MemoryAccess = SRV.sampled ? Texture::MemoryAccess::access_sample : Texture::MemoryAccess::access_read;
 
@@ -251,7 +251,7 @@ public:
     if (DescriptorOffset == ~0u)
       return {}; // root descriptor can only be a buffer
     auto ResourceKindLogical = air::to_air_resource_type(UAV.resource_type);
-    auto ResourceKind = air::lowering_texture_1d_to_2d(ResourceKindLogical);
+    auto ResourceKind = air::lowering_texture_to_array(ResourceKindLogical);
     auto SampleType = air::to_air_sample_type(UAV.scaler_type);
     auto MemoryAccess = UAV.written
                             ? (UAV.read ? Texture::MemoryAccess::acesss_readwrite : Texture::MemoryAccess::access_write)
