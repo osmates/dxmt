@@ -2920,6 +2920,45 @@ static void test_signature_usage_masks(ID3D12Device *device) {
   CHECK(T, pixel == 0xff669933);
 }
 
+// Signature elements of several rows out of a geometry and a domain shader, and 31 rows beside SV_Position: each row
+// holds one component of the colour.
+static void test_signature_rows(ID3D12Device *device) {
+  const char *T = "signature_rows";
+  const D3D12_SHADER_BYTECODE gs = {dxil_gs_rows_sm60, dxil_gs_rows_sm60_len},
+                              hs = {dxil_hs_rows_sm60, dxil_hs_rows_sm60_len},
+                              ds = {dxil_ds_rows_sm60, dxil_ds_rows_sm60_len};
+  UINT geometry = 0, domain = 0, full = 0;
+  CHECK(T, draw_with_ps(device, T, dxil_ps_rows_sm60, dxil_ps_rows_sm60_len, &geometry, nullptr, 0, nullptr, gs));
+  CHECK(T, draw_with_ps(device, T, dxil_ps_rows_sm60, dxil_ps_rows_sm60_len, &domain, nullptr, 0, nullptr, {}, hs, ds));
+  CHECK(T, draw_with_ps(device, T, dxil_ps_full_sm60, dxil_ps_full_sm60_len, &full, dxil_vs_full_sm60,
+                        dxil_vs_full_sm60_len));
+  printf("[INFO] %s: geometry shader 0x%08x, domain shader 0x%08x, 32 registers 0x%08x\n", T, geometry, domain, full);
+  CHECK(T, geometry == 0xff669933);
+  CHECK(T, domain == 0xff669933);
+  CHECK(T, full == 0xff669933);
+}
+
+// EvaluateAttribute on two inputs DXC packs into one register, and on the rows of a third.
+static void test_packed_evaluation(ID3D12Device *device) {
+  const char *T = "packed_evaluation";
+  const struct {
+    const char *name;
+    const unsigned char *code;
+    unsigned length;
+  } programs[] = {
+      {"at a sample", dxil_ps_eval_sample_sm60, dxil_ps_eval_sample_sm60_len},
+      {"at the centroid", dxil_ps_eval_centroid_sm60, dxil_ps_eval_centroid_sm60_len},
+      {"at an offset", dxil_ps_eval_snapped_sm60, dxil_ps_eval_snapped_sm60_len},
+      {"of a row", dxil_ps_eval_row_sm60, dxil_ps_eval_row_sm60_len},
+  };
+  for (auto &p : programs) {
+    UINT pixel = 0;
+    CHECK(T, draw_with_ps(device, T, p.code, p.length, &pixel, dxil_vs_packed_sm60, dxil_vs_packed_sm60_len));
+    printf("[INFO] %s: %s, pixel 0x%08x\n", T, p.name, pixel);
+    CHECK(T, pixel == 0xff669933);
+  }
+}
+
 struct Crafted {
   const char *name;
   D3D12_SHADER_BYTECODE code;
@@ -5492,6 +5531,8 @@ static const IsolatedTest kIsolatedTests[] = {
     {"feature_support", test_feature_support},
     {"pipeline_fields", test_pipeline_fields},
     {"copy_bounds", test_copy_bounds},
+    {"signature_rows", test_signature_rows},
+    {"packed_evaluation", test_packed_evaluation},
     {"crafted_tess_factors", test_crafted_tess_factors},
     {"crafted_signature_places", test_crafted_signature_places},
     {"crafted_semantic_indices", test_crafted_semantic_indices},

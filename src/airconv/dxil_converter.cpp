@@ -476,14 +476,15 @@ initialize_pixel_signature(dxmt::dxbc::SM50ShaderInternal *shader) {
           return err;
         shader->signature_handlers.push_back([=, user = *user, reg = reg + row,
                                               interpolation = *interpolation](SignatureContext &ctx) {
-          bool pull_mode = bool(ctx.pull_mode_reg_mask & (1 << i)) && interpolation != air::Interpolation::flat;
+          bool pull_mode =
+              i < 32 && (ctx.pull_mode_reg_mask & (1u << i)) && interpolation != air::Interpolation::flat;
           uint32_t arg = ctx.func_signature.DefineInput(
               air::InputFragmentStageIn{
                   .user = user, .type = *msl_type, .interpolation = interpolation, .pull_mode = pull_mode
               }
           );
           if (pull_mode) {
-            ctx.resource.interpolant_map[reg] = interpolant_descriptor{
+            ctx.resource.interpolant_map[interpolant_key(i, row)] = interpolant_descriptor{
                 arg, (interpolation == air::Interpolation::sample_perspective ||
                       interpolation == air::Interpolation::center_perspective ||
                       interpolation == air::Interpolation::centroid_perspective)
@@ -704,7 +705,7 @@ initialize_geometry_signature(dxmt::dxbc::SM50ShaderInternal *shader) {
         shader->func_signature.DefineMeshVertexOutput(
             air::OutputMeshData{.user = *user, .type = *msl_type, .index = mesh_vertex_data_index}
         );
-        mesh_output_handlers.push_back([=, type = *msl_type](MeshOutputContext &output, IOHelper &io) {
+        mesh_output_handlers.push_back([=, reg = reg + row, type = *msl_type](MeshOutputContext &output, IOHelper &io) {
           io.PopulateMeshOutputVertexData(reg, mask, mesh_vertex_data_index, output.vertex_id, type);
         });
       }
@@ -880,7 +881,7 @@ initialize_domain_signature(dxmt::dxbc::SM50ShaderInternal *shader) {
         shader->func_signature.DefineMeshVertexOutput(
             air::OutputMeshData{.user = *user, .type = *msl_type, .index = mesh_vertex_data_index}
         );
-        mesh_output_handlers.push_back([=, type = *msl_type](MeshOutputContext &output, IOHelper &io) {
+        mesh_output_handlers.push_back([=, reg = reg + row, type = *msl_type](MeshOutputContext &output, IOHelper &io) {
           io.PopulateMeshOutputVertexData(reg, mask, mesh_vertex_data_index, output.vertex_id, type);
         });
       }

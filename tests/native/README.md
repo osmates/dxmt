@@ -220,6 +220,11 @@ hands it to one:
   function, its state in a vertex shader, and an entry point without a body.
   Each is refused for its reason. Without the checks five of them crash the
   library, the 2^24 rows by reading the heap past their semantic indices;
+- the programs of `signatures.hlsl`: an element of three rows out of a
+  geometry and out of a domain shader reaches the pixel shader row by row, 31
+  rows beside SV_Position fill the 32 registers, and `EvaluateAttribute` at a
+  sample, the centroid and an offset reads each of two inputs DXC packs into
+  one register;
 - CPU descriptor handles as a guest hands them back, on every heap type and
   on CPU-only and shader-visible heaps: a random value and 0, a handle into a
   released heap and into the heap made after it (whose start must differ), a
@@ -340,7 +345,7 @@ hands it to one:
 
 The handle, heap, root signature, allocator, box, `WriteBufferImmediate`,
 clear, queue, fence, view, resolve, bundle, unsupported call, feature,
-pipeline field, copy, and crafted metadata cases run each in a process of
+pipeline field, copy, signature and crafted metadata cases run each in a process of
 their own (`d3d12_test --only <name>`), so one that crashes the library
 counts as a failure and the rest still run.
 

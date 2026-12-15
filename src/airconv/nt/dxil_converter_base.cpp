@@ -2975,14 +2975,15 @@ Converter::EmitEval(const CallInst &Call, uint32_t OpId) {
   const auto &signature = entry.inputs[*Element];
   if (signature.start_row < 0 || signature.start_col < 0)
     return unsupported("dxil: eval signature element is not mapped");
+  if (*Row >= signature.rows)
+    return unsupported("dxil: eval row out of range");
 
   auto *Type = Call.getType();
-  uint32_t Reg = (uint32_t)signature.start_row + *Row;
   uint32_t Lane = (uint32_t)signature.start_col + *Component;
   if (Lane > 3)
     return unsupported("dxil: eval component out of range");
 
-  auto iter = ctx.resource.interpolant_map.find(Reg);
+  auto iter = ctx.resource.interpolant_map.find(interpolant_key(*Element, *Row));
   if (iter == ctx.resource.interpolant_map.end())
     return unsupported("dxil: no eval interpolant");
 
