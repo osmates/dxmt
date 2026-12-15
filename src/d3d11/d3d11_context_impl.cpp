@@ -359,6 +359,23 @@ GetFormatFamily(DXGI_FORMAT Format) {
   return Format;
 }
 
+// Blocks also copy to and from texels of their size, and R9G9B9E5 to and from R32: "Format Conversion Using
+// Direct3D 10.1" in Microsoft's block compression guide.
+inline bool
+CanCopyFormat(
+    DXGI_FORMAT Src, const MTL_DXGI_FORMAT_DESC &SrcFormat, DXGI_FORMAT Dst, const MTL_DXGI_FORMAT_DESC &DstFormat
+) {
+  const auto from = GetFormatFamily(Src), to = GetFormatFamily(Dst);
+  if (from == to)
+    return true;
+  if (SrcFormat.BytesPerTexel != DstFormat.BytesPerTexel)
+    return false;
+  if ((SrcFormat.Flag ^ DstFormat.Flag) & MTL_DXGI_FORMAT_BC)
+    return true;
+  return (from == DXGI_FORMAT_R32_TYPELESS && to == DXGI_FORMAT_R9G9B9E5_SHAREDEXP) ||
+         (from == DXGI_FORMAT_R9G9B9E5_SHAREDEXP && to == DXGI_FORMAT_R32_TYPELESS);
+}
+
 class TextureCopyCommand {
 public:
   ID3D11Resource *pSrc;
@@ -484,9 +501,7 @@ public:
 
     const bool src_compressed = SrcFormat.Flag & MTL_DXGI_FORMAT_BC;
     const bool dst_compressed = DstFormat.Flag & MTL_DXGI_FORMAT_BC;
-    // Blocks also copy to and from texels of their size.
-    if (GetFormatFamily(Src.Format) != GetFormatFamily(Dst.Format) &&
-        (src_compressed == dst_compressed || SrcFormat.BytesPerTexel != DstFormat.BytesPerTexel))
+    if (!CanCopyFormat(Src.Format, SrcFormat, Dst.Format, DstFormat))
       return;
     if (DimensionIncompatible && !SrcFormat.BytesPerTexel)
       return;
