@@ -53,9 +53,12 @@ static void test_wave_lane_counts(ID3D12Device *device) {
 // below the shader model the feature arrived with.
 static void test_shader_model_gates(ID3D12Device *device) {
   const char *T = "shader_model_gates";
-  D3D12_FEATURE_DATA_SHADER_MODEL sm = {D3D_SHADER_MODEL_6_0};
+  D3D12_FEATURE_DATA_SHADER_MODEL sm = {D3D_SHADER_MODEL_6_2};
   CHECK(T, SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL,
                                                  &sm, sizeof(sm))));
+  // Programs built for 6.2, such as Godot's, are refused by the runtime below
+  // it; its 16-bit types stay unclaimed, as the converter does not take them.
+  CHECK(T, sm.HighestShaderModel == D3D_SHADER_MODEL_6_2);
   D3D12_FEATURE_DATA_D3D12_OPTIONS3 o3 = {};
   CHECK(T, SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS3,
                                                  &o3, sizeof(o3))));
@@ -72,8 +75,7 @@ static void test_shader_model_gates(ID3D12Device *device) {
                sm.HighestShaderModel >= D3D_SHADER_MODEL_6_1);
   CHECK(T, o3.ViewInstancingTier == D3D12_VIEW_INSTANCING_TIER_NOT_SUPPORTED ||
                sm.HighestShaderModel >= D3D_SHADER_MODEL_6_1);
-  CHECK(T, !o4.Native16BitShaderOpsSupported ||
-               sm.HighestShaderModel >= D3D_SHADER_MODEL_6_2);
+  CHECK(T, !o4.Native16BitShaderOpsSupported);
   CHECK(T, o7.MeshShaderTier == D3D12_MESH_SHADER_TIER_NOT_SUPPORTED ||
                sm.HighestShaderModel >= D3D_SHADER_MODEL_6_5);
   CHECK(T,
@@ -371,6 +373,115 @@ static void test_dxil_program_alone(ID3D12Device *device) {
   rs->Release();
 }
 
+// A shader model 6.2 compute program, whose byte address buffer access is
+// DXIL's RawBufferLoad and RawBufferStore, makes a pipeline and runs: each of
+// 256 words becomes 3 * word + 1.
+static void test_dxil_sm62_raw_buffer(ID3D12Device *device) {
+  const char *T = "dxil_sm62_raw_buffer";
+  const UINT count = 256, bytes = count * 4;
+  D3D12_ROOT_PARAMETER param = {};
+  param.ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+  param.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+  D3D12_ROOT_SIGNATURE_DESC rsd = {1, &param};
+  ID3DBlob *blob = nullptr;
+  ID3D12RootSignature *rs = nullptr;
+  CHECK(T, SUCCEEDED(D3D12SerializeRootSignature(
+               &rsd, D3D_ROOT_SIGNATURE_VERSION_1, &blob, nullptr)));
+  if (!blob)
+    return;
+  CHECK(T, SUCCEEDED(device->CreateRootSignature(
+               0, blob->GetBufferPointer(), blob->GetBufferSize(),
+               __uuidof(ID3D12RootSignature), (void **)&rs)));
+  blob->Release();
+  D3D12_COMPUTE_PIPELINE_STATE_DESC pd = {};
+  pd.pRootSignature = rs;
+  pd.CS = {dxil_cs_raw_sm62, dxil_cs_raw_sm62_len};
+  ID3D12PipelineState *pso = nullptr;
+  CHECK(T, SUCCEEDED(device->CreateComputePipelineState(
+               &pd, __uuidof(ID3D12PipelineState), (void **)&pso)));
+
+  D3D12_RESOURCE_DESC bd = {};
+  bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+  bd.Width = bytes;
+  bd.Height = 1;
+  bd.DepthOrArraySize = 1;
+  bd.MipLevels = 1;
+  bd.SampleDesc.Count = 1;
+  bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+  D3D12_HEAP_PROPERTIES upload = {D3D12_HEAP_TYPE_UPLOAD},
+                        defaults = {D3D12_HEAP_TYPE_DEFAULT},
+                        readback = {D3D12_HEAP_TYPE_READBACK};
+  ID3D12Resource *src = nullptr, *buf = nullptr, *dst = nullptr;
+  device->CreateCommittedResource(&upload, D3D12_HEAP_FLAG_NONE, &bd,
+                                  D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                  __uuidof(ID3D12Resource), (void **)&src);
+  device->CreateCommittedResource(&readback, D3D12_HEAP_FLAG_NONE, &bd,
+                                  D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                  __uuidof(ID3D12Resource), (void **)&dst);
+  bd.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+  device->CreateCommittedResource(&defaults, D3D12_HEAP_FLAG_NONE, &bd,
+                                  D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                  __uuidof(ID3D12Resource), (void **)&buf);
+  CHECK(T, src && buf && dst);
+  ID3D12CommandQueue *queue = nullptr;
+  ID3D12CommandAllocator *allocator = nullptr;
+  ID3D12GraphicsCommandList *list = nullptr;
+  ID3D12Fence *fence = nullptr;
+  D3D12_COMMAND_QUEUE_DESC qd = {D3D12_COMMAND_LIST_TYPE_DIRECT};
+  device->CreateCommandQueue(&qd, __uuidof(ID3D12CommandQueue), (void **)&queue);
+  device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
+                                 __uuidof(ID3D12CommandAllocator),
+                                 (void **)&allocator);
+  if (allocator)
+    device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator,
+                              nullptr, __uuidof(ID3D12GraphicsCommandList),
+                              (void **)&list);
+  device->CreateFence(0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence),
+                      (void **)&fence);
+  if (pso && src && buf && dst && queue && list && fence) {
+    UINT *words = nullptr;
+    src->Map(0, nullptr, (void **)&words);
+    for (UINT i = 0; i < count; i++)
+      words[i] = i;
+    src->Unmap(0, nullptr);
+    list->CopyBufferRegion(buf, 0, src, 0, bytes);
+    D3D12_RESOURCE_BARRIER barrier = {};
+    barrier.Transition.pResource = buf;
+    barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+    barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    list->ResourceBarrier(1, &barrier);
+    list->SetComputeRootSignature(rs);
+    list->SetPipelineState(pso);
+    list->SetComputeRootUnorderedAccessView(0, buf->GetGPUVirtualAddress());
+    list->Dispatch(count / 64, 1, 1);
+    barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    list->ResourceBarrier(1, &barrier);
+    list->CopyBufferRegion(dst, 0, buf, 0, bytes);
+    CHECK(T, SUCCEEDED(list->Close()));
+    ID3D12CommandList *lists[] = {list};
+    queue->ExecuteCommandLists(1, lists);
+    queue->Signal(fence, 1);
+    for (int i = 0; i < 500 && fence->GetCompletedValue() < 1; i++)
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    CHECK(T, fence->GetCompletedValue() >= 1);
+    UINT wrong = 0;
+    D3D12_RANGE all = {0, bytes};
+    dst->Map(0, &all, (void **)&words);
+    for (UINT i = 0; i < count; i++)
+      wrong += words[i] != i * 3 + 1;
+    dst->Unmap(0, nullptr);
+    printf("[INFO] %s: %u of %u words wrong\n", T, wrong, count);
+    CHECK(T, wrong == 0);
+  }
+  for (IUnknown *object :
+       {(IUnknown *)fence, (IUnknown *)list, (IUnknown *)allocator,
+        (IUnknown *)queue, (IUnknown *)dst, (IUnknown *)buf, (IUnknown *)src,
+        (IUnknown *)pso, (IUnknown *)rs})
+    if (object)
+      object->Release();
+}
+
 int main() {
   ID3D12Device *device = nullptr;
   HRESULT hr = D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_11_0,
@@ -387,6 +498,7 @@ int main() {
   test_list_default_state(device);
   test_shared_texture(device);
   test_dxil_program_alone(device);
+  test_dxil_sm62_raw_buffer(device);
 
   device->Release();
   printf("[SUMMARY] passed=%d failed=%d\n", g_passes, g_fails);

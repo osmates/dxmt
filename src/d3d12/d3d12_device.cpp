@@ -32,7 +32,9 @@ namespace dxmt {
 
 const GUID kD3D12DeviceDownlevelUUID = {0x74eaee3f, 0x2f4b, 0x476d, {0x82, 0xba, 0x2b, 0x85, 0xcb, 0x49, 0xe3, 0x10}};
 
-constexpr auto kHighestShaderModel = D3D_SHADER_MODEL_6_0;
+// DXIL 1.2's raw buffer operations convert, so programs built for shader model 6.2 run; its 16-bit types are not
+// claimed, see D3D12_FEATURE_D3D12_OPTIONS4.
+constexpr auto kHighestShaderModel = D3D_SHADER_MODEL_6_2;
 
 HRESULT PopulateWMTTextureInfo(WMT::Device Device, WMTTextureInfo &InfoOut, const D3D12_RESOURCE_DESC &Desc);
 
@@ -380,8 +382,8 @@ public:
         return E_INVALIDARG;
       auto *out = reinterpret_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS4 *>(pFeatureData);
       out->MSAA64KBAlignedTextureSupported = TRUE;
-      // 16-bit shader types need shader model 6.2; Windows' runtime refuses a driver claiming them below it.
-      out->Native16BitShaderOpsSupported = kHighestShaderModel >= D3D_SHADER_MODEL_6_2;
+      // The DXIL converter does not take 16-bit types, which shader model 6.2 offers apart from its other operations.
+      out->Native16BitShaderOpsSupported = FALSE;
       // TODO(d3d12): revise when d3d12 shared resource is implemented
       out->SharedResourceCompatibilityTier = D3D12_SHARED_RESOURCE_COMPATIBILITY_TIER_0;
       return S_OK;

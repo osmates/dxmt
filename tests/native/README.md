@@ -72,7 +72,12 @@ to one:
   11 device's `OpenSharedResource`, as the guest's compositor opens it;
 - a pipeline whose vertex shader comes as a container holding the DXIL
   program alone, as Windows' runtime hands a guest's driver its own shaders
-  and Vulkan's Dozen driver's, with no input layout to need a signature.
+  and Vulkan's Dozen driver's, with no input layout to need a signature;
+- shader model 6.2 as the highest, which Windows' runtime holds a program's
+  shader model to (Godot's programs are 6.2), with no 16-bit shader ops
+  claimed, and a 6.2 compute program from `cs_raw_sm62.hlsl`, whose byte
+  address buffer access is DXIL's `RawBufferLoad` and `RawBufferStore`,
+  making a pipeline that turns each of 256 words into 3 * word + 1.
 
 Its DXIL shader is compiled offline with dxc (SM 6.0) and embedded
 (`shaders_dxil.h`, regenerate with `xxd -n dxil_<name> -i <name>.cso`, the
