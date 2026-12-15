@@ -33,15 +33,22 @@ namespace dxmt {
  * contract with the producer (the surface starts import_offset bytes into
  * the fd).
  *
- * On success out_pod is fully filled and owns a NEW fd (close it when the
- * owning resource dies), and out_texture/out_allocation hold the linear
- * texture (not yet renamed in).
+ * On success out_pod is fully filled and owns a NEW fd (CloseSharedTexture
+ * when the owning resource dies), and out_texture/out_allocation hold the
+ * linear texture (not yet renamed in).
  */
 HRESULT AllocateShmLinearTexture2D(
     WMT::Device device, const dxn_texture_meta &meta, const WMTTextureInfo &info, int import_fd, uint64_t import_stride,
     uint64_t import_size, uint64_t import_offset, Rc<Texture> &out_texture, Rc<TextureAllocation> &out_allocation,
     dxn_shared_texture &out_pod
 );
+
+/* Closes the fd of a filled out_pod, and gives a producer's memory back to
+ * the embedder's release. */
+void CloseSharedTexture(dxn_shared_texture &pod);
+
+/* dxmt_set_shared_memory (dxmt_native.h). */
+bool SetSharedMemory(int (*create)(uint64_t size), void (*release)(uint64_t size));
 
 } // namespace dxmt
 

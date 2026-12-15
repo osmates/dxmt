@@ -26,6 +26,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fcntl.h>
+#include <mutex>
 #include <signal.h>
 #include <spawn.h>
 #include <string>
@@ -4306,6 +4307,87 @@ test_copy_formats() {
   CHECK("copy_formats.samples", image.size() == 1024 && image[0] == 0);
 }
 
+static std::mutex g_shared_mutex;
+static std::vector<uint64_t> g_shared_created, g_shared_released;
+static bool g_shared_unmappable = false;
+
+static int
+create_shared_memory(uint64_t size) {
+  std::lock_guard lock(g_shared_mutex);
+  g_shared_created.push_back(size);
+  if (g_shared_unmappable)
+    return open("/dev/null", O_RDWR);
+  char name[32];
+  snprintf(name, sizeof(name), "/dxmt-test-%d-%zu", getpid(), g_shared_created.size());
+  int fd = shm_open(name, O_CREAT | O_EXCL | O_RDWR, 0600);
+  shm_unlink(name);
+  return fd >= 0 && ftruncate(fd, size) == 0 ? fd : -1;
+}
+
+static void
+release_shared_memory(uint64_t size) {
+  std::lock_guard lock(g_shared_mutex);
+  g_shared_released.push_back(size);
+}
+
+/* Shared textures on the embedder's memory: one release of its size for each
+ * create, none for a texture opened from another. */
+static void
+test_shared_memory() {
+  const char *T = "shared_memory";
+  auto drop = [](auto &object) {
+    object->Release();
+    object.p = nullptr;
+  };
+  CHECK(T, dxmt_set_shared_memory(create_shared_memory, nullptr) == -1);
+  CHECK(T, dxmt_set_shared_memory(nullptr, release_shared_memory) == -1);
+  CHECK(T, dxmt_set_shared_memory(create_shared_memory, release_shared_memory) == 0);
+  Ctx c;
+  if (!create_device(c))
+    return;
+  auto desc = [](UINT width, UINT height) {
+    return D3D11_TEXTURE2D_DESC{width, height, 1, 1, DXGI_FORMAT_B8G8R8A8_UNORM, {1, 0}, D3D11_USAGE_DEFAULT,
+                                D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, 0, D3D11_RESOURCE_MISC_SHARED};
+  };
+  const auto small = desc(64, 32), large = desc(1000, 700);
+  Com<ID3D11Texture2D> first, second, opened;
+  CHECK_HR(T, c.device->CreateTexture2D(&small, nullptr, &first));
+  CHECK_HR(T, c.device->CreateTexture2D(&large, nullptr, &second));
+  CHECK(T, g_shared_created.size() == 2 && g_shared_released.empty(), return);
+  const uint64_t first_size = g_shared_created[0], second_size = g_shared_created[1];
+  CHECK(T, first_size >= 64 * 32 * 4 && first_size % getpagesize() == 0);
+  CHECK(T, second_size >= 1000 * 700 * 4 && second_size % getpagesize() == 0);
+
+  Com<IDXGIResource> resource;
+  CHECK_HR(T, first->QueryInterface(__uuidof(IDXGIResource), (void **)&resource));
+  HANDLE handle = nullptr;
+  CHECK_HR(T, resource->GetSharedHandle(&handle));
+  drop(resource);
+  CHECK_HR(T, c.device->OpenSharedResource(handle, __uuidof(ID3D11Texture2D), (void **)&opened));
+  CHECK(T, g_shared_created.size() == 2);
+
+  Com<ID3D11RenderTargetView> rtv;
+  CHECK_HR(T, c.device->CreateRenderTargetView(first, nullptr, &rtv));
+  const float green[4] = {0, 1, 0, 1};
+  c.ctx->ClearRenderTargetView(rtv, green);
+  drop(rtv);
+  drop(first);
+  CHECK(T, g_shared_released == std::vector{first_size});
+  auto image = readback_tex2d(c, opened, 0, 4);
+  CHECK(T, image.size() == 64 * 32 * 4 && image[0] == 0 && image[1] == 0xff && image[3] == 0xff);
+  drop(opened);
+  drop(second);
+  CHECK(T, (g_shared_released == std::vector{first_size, second_size}));
+
+  g_shared_unmappable = true;
+  CHECK(T, FAILED(c.device->CreateTexture2D(&small, nullptr, &first)));
+  CHECK(T, g_shared_created.size() == 3 && g_shared_released.size() == 3 && g_shared_released[2] == g_shared_created[2]);
+  CHECK(T, dxmt_set_shared_memory(nullptr, nullptr) == 0);
+  CHECK_HR(T, c.device->CreateTexture2D(&small, nullptr, &first));
+  drop(first);
+  CHECK(T, g_shared_created.size() == 3 && g_shared_released.size() == 3);
+}
+
 /* Each of these makes its own device and runs in a process of its own: a crash
  * is one failure and the suite goes on. */
 struct IsolatedTest {
@@ -4340,6 +4422,7 @@ static const IsolatedTest kIsolatedTests[] = {
     {"child_keeps_device", test_child_keeps_device},
     {"bound_frees_device", test_bound_frees_device},
     {"release_with_pending_work", test_release_with_pending_work},
+    {"shared_memory", test_shared_memory},
 };
 
 static int

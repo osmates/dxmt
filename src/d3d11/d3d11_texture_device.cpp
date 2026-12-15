@@ -196,8 +196,7 @@ public:
 
   ~DeviceTexture() {
 #ifndef _WIN32
-    if (shm_pod_.magic == DXN_SHARED_TEXTURE_MAGIC && shm_pod_.fd >= 0)
-      close(shm_pod_.fd);
+    CloseSharedTexture(shm_pod_);
 #endif
     if (local_kmt_) {
       D3DKMT_DESTROYALLOCATION destroy = {};

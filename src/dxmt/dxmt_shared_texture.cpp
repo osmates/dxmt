@@ -9,15 +9,84 @@
 #include <cstdint>
 #include <errno.h>
 #include <fcntl.h>
+#include <mutex>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <unordered_map>
 
 #include <directx-native/dxn_shm.h>
 
 namespace dxmt {
+
+namespace {
+
+using CreateSharedMemory = int (*)(uint64_t size);
+using ReleaseSharedMemory = void (*)(uint64_t size);
+
+struct ProducedMemory {
+  uint64_t size;
+  ReleaseSharedMemory release;
+};
+
+std::mutex shared_memory_mutex;
+CreateSharedMemory create_shared_memory = dxn_shm_create;
+ReleaseSharedMemory release_shared_memory = nullptr;
+// Never destroyed: a texture may go while the process exits.
+std::unordered_map<int, ProducedMemory> &produced_memory = *new std::unordered_map<int, ProducedMemory>;
+
+int
+ProduceMemory(uint64_t size) {
+  CreateSharedMemory create;
+  ReleaseSharedMemory release;
+  {
+    std::lock_guard lock(shared_memory_mutex);
+    create = create_shared_memory;
+    release = release_shared_memory;
+  }
+  int fd = create(size);
+  if (fd >= 0 && release) {
+    std::lock_guard lock(shared_memory_mutex);
+    produced_memory[fd] = {size, release};
+  }
+  return fd;
+}
+
+void
+CloseMemory(int fd) {
+  ProducedMemory produced = {};
+  {
+    std::lock_guard lock(shared_memory_mutex);
+    if (auto found = produced_memory.find(fd); found != produced_memory.end()) {
+      produced = found->second;
+      produced_memory.erase(found);
+    }
+  }
+  close(fd);
+  if (produced.release)
+    produced.release(produced.size);
+}
+
+} // namespace
+
+bool
+SetSharedMemory(CreateSharedMemory create, ReleaseSharedMemory release) {
+  if (!create != !release)
+    return false;
+  std::lock_guard lock(shared_memory_mutex);
+  create_shared_memory = create ? create : dxn_shm_create;
+  release_shared_memory = release;
+  return true;
+}
+
+void
+CloseSharedTexture(dxn_shared_texture &pod) {
+  if (pod.magic == DXN_SHARED_TEXTURE_MAGIC && pod.fd >= 0)
+    CloseMemory(pod.fd);
+  pod = {};
+}
 
 HRESULT
 AllocateShmLinearTexture2D(
@@ -76,9 +145,9 @@ AllocateShmLinearTexture2D(
   }
   const uint64_t mapped_size = dxn_shm_page_align(delta + logical_size);
 
-  int fd = import_fd >= 0 ? import_fd : dxn_shm_create(mapped_size);
+  int fd = import_fd >= 0 ? import_fd : ProduceMemory(mapped_size);
   if (fd < 0) {
-    ERR("shm texture: shm_open failed: ", errno);
+    ERR("shm texture: no shared memory: ", errno);
     return E_FAIL;
   }
 
@@ -96,7 +165,7 @@ AllocateShmLinearTexture2D(
   if (mapped == MAP_FAILED) {
     ERR("shm texture: mmap failed: ", errno);
     if (import_fd < 0)
-      close(fd);
+      CloseMemory(fd);
     return E_FAIL;
   }
 
@@ -113,7 +182,7 @@ AllocateShmLinearTexture2D(
     ERR("shm texture: newBufferWithBytesNoCopy failed");
     munmap(mapped, mapped_size);
     if (import_fd < 0)
-      close(fd);
+      CloseMemory(fd);
     return E_FAIL;
   }
 
@@ -135,7 +204,7 @@ AllocateShmLinearTexture2D(
     ERR("shm texture: linear texture creation failed (stride=", stride, ")");
     /* buffer reference died with `allocation`; its deallocator munmaps. */
     if (import_fd < 0)
-      close(fd);
+      CloseMemory(fd);
     return E_FAIL;
   }
 
