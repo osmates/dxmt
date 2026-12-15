@@ -120,6 +120,11 @@ public:
   LoadOperandIndex(const OperandIndex &SrcOpIndex) {
     return std::visit([this](auto &SrcOpIndex) { return this->LoadOperandIndex(SrcOpIndex); }, SrcOpIndex);
   }
+  // What a register or a value reads as when the shader doesn't declare it.
+  llvm::Value *
+  LoadZero(const SrcOperandCommon &Common, mask_t Mask) {
+    return ApplySrcModifier(Common, llvm::Constant::getNullValue(air.getIntTy(4)), Mask);
+  }
   llvm::Value *LoadOperand(const SrcOperandConstantBuffer &SrcOp, mask_t Mask);
   llvm::Value *LoadOperand(const SrcOperandImmediateConstantBuffer &SrcOp, mask_t Mask);
   llvm::Value *LoadOperand(const SrcOperandImmediate32 &SrcOp, mask_t Mask);
@@ -505,6 +510,9 @@ public:
   llvm::Value * CreateGEPInt32WithBoundCheck(BufferResourceHandle &Buffer, llvm::Value* Index);
 
   llvm::Value * CreateGEPInt32WithBoundCheck(AtomicBufferResourceHandle &Buffer, llvm::Value* Index);
+  llvm::Value *BoundedAtomic(
+      AtomicBufferResourceHandle &Buffer, llvm::Value *Index, llvm::function_ref<llvm::Value *(llvm::Value *)> Atomic
+  );
 
   [[nodiscard]]
   std::unique_ptr<llvm::IRBuilder<>::FastMathFlagGuard> UseFastMath(bool OptOut);

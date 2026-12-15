@@ -49,7 +49,8 @@ Converter::LoadOperandIndex(const IndexByTempComponent &SrcOpIndex) {
 
 llvm::Value *
 Converter::LoadOperandIndex(const IndexByControlPointId &SrcOpIndex) {
-  return ir.CreateAdd(res.thread_id_in_patch, ir.getInt32(SrcOpIndex.offset));
+  auto Id = res.thread_id_in_patch ? res.thread_id_in_patch : ir.getInt32(0);
+  return ir.CreateAdd(Id, ir.getInt32(SrcOpIndex.offset));
 }
 
 llvm::Value *
@@ -94,6 +95,8 @@ Converter::LoadOperand(const SrcOperandConstantBuffer &SrcOp, mask_t Mask) {
 llvm::Value *
 Converter::LoadOperand(const SrcOperandImmediateConstantBuffer &SrcOp, mask_t Mask) {
   auto Handle = res.icb;
+  if (!Handle)
+    return LoadZero(SrcOp._, Mask);
   auto TyHandle = GetArrayType(Handle);
 
   if (auto Comp = ComponentFromScalarMask(Mask, SrcOp._.swizzle); Comp >= 0) {
@@ -181,6 +184,8 @@ llvm::Value *
 Converter::LoadOperand(const SrcOperandInput &SrcOp, mask_t Mask) {
 
   auto Handle = res.input.ptr_int4;
+  if (!Handle)
+    return LoadZero(SrcOp._, Mask);
   auto TyHandle = GetArrayType(Handle);
 
   if (auto Comp = ComponentFromScalarMask(Mask, SrcOp._.swizzle); Comp >= 0) {
@@ -204,6 +209,8 @@ Converter::LoadOperand(const SrcOperandTemp &SrcOp, mask_t Mask) {
   if (SrcOp.phase != ~0u) {
     Handle = res.phases[SrcOp.phase].temp.ptr_int4;
   }
+  if (!Handle)
+    return LoadZero(SrcOp._, Mask);
   auto TyHandle = GetArrayType(Handle);
   auto TyInt = air.getIntTy();
 
@@ -261,8 +268,9 @@ Converter::LoadOperand(const SrcOperandAttribute &SrcOp, mask_t Mask) {
     break;
   }
   case InputAttribute::CoverageMask: {
-    Ret = ctx.pso_sample_mask != 0xffffffff ? ir.CreateAnd(res.coverage_mask_arg, ctx.pso_sample_mask)
-                                            : res.coverage_mask_arg;
+    Ret = res.coverage_mask_arg;
+    if (Ret && ctx.pso_sample_mask != 0xffffffff)
+      Ret = ir.CreateAnd(Ret, ctx.pso_sample_mask);
     break;
   }
   case InputAttribute::Domain: {
@@ -279,9 +287,8 @@ Converter::LoadOperand(const SrcOperandAttribute &SrcOp, mask_t Mask) {
   }
   }
 
-  // One the shader uses but doesn't declare.
   if (!Ret)
-    Ret = llvm::Constant::getNullValue(air.getIntTy(4));
+    return LoadZero(SrcOp._, Mask);
 
   return ApplySrcModifier(SrcOp._, Ret, Mask);
 }
@@ -298,6 +305,8 @@ Converter::LoadOperand(const SrcOperandIndexableTemp &SrcOp, mask_t Mask) {
   }
 
   auto Handle = regfile.ptr_int_vec;
+  if (!Handle)
+    return LoadZero(SrcOp._, Mask);
   auto TyHandle = GetArrayType(Handle);
   auto Index = LoadOperandIndex(SrcOp.regindex);
   auto TyInt = air.getIntTy();
@@ -327,6 +336,8 @@ llvm::Value *
 Converter::LoadOperand(const SrcOperandIndexableInput &SrcOp, mask_t Mask) {
 
   auto Handle = res.input.ptr_int4;
+  if (!Handle)
+    return LoadZero(SrcOp._, Mask);
   auto TyHandle = GetArrayType(Handle);
 
   if (auto Comp = ComponentFromScalarMask(Mask, SrcOp._.swizzle); Comp >= 0) {
@@ -346,6 +357,8 @@ llvm::Value *
 Converter::LoadOperand(const SrcOperandInputICP &SrcOp, mask_t Mask) {
   /* applies to both hull and domain shader, in this case input is a "2d" array */
   auto Handle = res.input.ptr_int4;
+  if (!Handle)
+    return LoadZero(SrcOp._, Mask);
   auto TyHandle = GetArrayType(Handle);
 
   auto CPId = LoadOperandIndex(SrcOp.cpid);
@@ -368,6 +381,8 @@ llvm::Value *
 Converter::LoadOperand(const SrcOperandInputPC &SrcOp, mask_t Mask) {
 
   auto Handle = res.patch_constant_output.ptr_int4;
+  if (!Handle)
+    return LoadZero(SrcOp._, Mask);
   auto TyHandle = GetArrayType(Handle);
 
   if (auto Comp = ComponentFromScalarMask(Mask, SrcOp._.swizzle); Comp >= 0) {
@@ -387,6 +402,8 @@ llvm::Value *
 Converter::LoadOperand(const SrcOperandInputOCP &SrcOp, mask_t Mask) {
   /* applies to both hull and domain shader, in this case input is a "2d" array */
   auto Handle = res.output.ptr_int4;
+  if (!Handle)
+    return LoadZero(SrcOp._, Mask);
   auto TyHandle = GetArrayType(Handle);
 
   auto CPId = LoadOperandIndex(SrcOp.cpid);
@@ -588,6 +605,8 @@ Converter::StoreOperand(const DstOperandOutput &DstOp, llvm::Value *Value) {
   if (DstOp.phase != ~0u) {
     Handle = res.patch_constant_output.ptr_int4;
   }
+  if (!Handle)
+    return;
   auto TyHandle = GetArrayType(Handle);
 
   if ((DstOp._.mask & kMaskAll) == kMaskAll) {
@@ -606,6 +625,8 @@ Converter::StoreOperandHull(const DstOperandOutput &DstOp, llvm::Value *Value) {
   auto ValueInt = ZExtAndBitcastToInt32(Value);
 
   auto Handle = res.output.ptr_int4;
+  if (!Handle)
+    return;
   auto TyHandle = GetArrayType(Handle);
 
   auto CPId = res.thread_id_in_patch;
@@ -660,6 +681,8 @@ Converter::StoreOperand(const DstOperandIndexableOutput &DstOp, llvm::Value *Val
   if (DstOp.phase != ~0u) {
     Handle = res.patch_constant_output.ptr_int4;
   }
+  if (!Handle)
+    return;
   auto TyHandle = GetArrayType(Handle);
   auto Index = LoadOperandIndex(DstOp.regindex);
 
@@ -679,6 +702,8 @@ Converter::StoreOperandHull(const DstOperandIndexableOutput &DstOp, llvm::Value 
   auto ValueInt = ZExtAndBitcastToInt32(Value);
 
   auto Handle = res.output.ptr_int4;
+  if (!Handle)
+    return;
   auto TyHandle = GetArrayType(Handle);
   auto Index = ir.CreateAdd(
       ir.CreateMul(res.thread_id_in_patch, ir.getInt32(res.output_element_count)), LoadOperandIndex(DstOp.regindex)
@@ -704,6 +729,8 @@ Converter::StoreOperand(const DstOperandTemp &DstOp, llvm::Value *Value) {
   if (DstOp.phase != ~0u) {
     Handle = res.phases[DstOp.phase].temp.ptr_int4;
   }
+  if (!Handle)
+    return;
   auto TyHandle = GetArrayType(Handle);
 
   for (auto [DstComp, SrcComp] : EnumerateComponents(DstOp._.mask)) {
@@ -727,6 +754,8 @@ Converter::StoreOperand(const DstOperandIndexableTemp &DstOp, llvm::Value *Value
   }
 
   auto Handle = regfile.ptr_int_vec;
+  if (!Handle)
+    return;
   auto TyHandle = GetArrayType(Handle);
   auto Index = LoadOperandIndex(DstOp.regindex);
 
@@ -809,6 +838,8 @@ Converter::ZExtAndBitcastToFloat(llvm::Value *Value) {
 
 llvm::Value *
 Converter::MaskSwizzle(llvm::Value *Value, mask_t Mask, Swizzle Swizzle) {
+  if (!Value)
+    return nullptr;
   if (!isa<llvm::FixedVectorType>(Value->getType())) {
     switch (Mask) {
     case 0b1:
@@ -1414,14 +1445,14 @@ Converter::operator()(const InstLoad &load) {
   case Texture::texture2d_ms:
   case Texture::depth_2d_ms:
     Address = LoadOperand(load.src_address, kMaskVecXY);
-    SampleIndex = LoadOperand(load.src_sample_index.value(), kMaskComponentX);
+    SampleIndex = load.src_sample_index ? LoadOperand(*load.src_sample_index, kMaskComponentX) : air.getInt(0);
     Offset = air.getInt2(load.offsets[0], load.offsets[1]);
     break;
   case Texture::texture2d_ms_array:
   case Texture::depth_2d_ms_array:
     Address = LoadOperand(load.src_address, kMaskVecXY);
     ArrayIndex = LoadOperand(load.src_address, kMaskComponentZ);
-    SampleIndex = LoadOperand(load.src_sample_index.value(), kMaskComponentX);
+    SampleIndex = load.src_sample_index ? LoadOperand(*load.src_sample_index, kMaskComponentX) : air.getInt(0);
     Offset = air.getInt2(load.offsets[0], load.offsets[1]);
     break;
   default: // invalid type
@@ -2444,9 +2475,11 @@ Converter::operator()(const InstAtomicBinOp &atomic) {
   auto Buf = LoadBuffer(atomic.dst);
 
   if (Buf) {
-    auto IntPtrOffset = LoadAtomicOpAddress(Buf.getValue(), atomic.dst_address);
-    auto Ptr = ir.CreateGEP(ir.getInt32Ty(), Buf->Pointer, {IntPtrOffset});
-    auto Value = air.CreateAtomicRMW(Op, Ptr, LoadOperand(atomic.src, kMaskComponentX));
+    auto Index = LoadAtomicOpAddress(Buf.getValue(), atomic.dst_address);
+    auto Operand = LoadOperand(atomic.src, kMaskComponentX);
+    auto Value = BoundedAtomic(Buf.getValue(), Index, [&](llvm::Value *Ptr) {
+      return air.CreateAtomicRMW(Op, Ptr, Operand);
+    });
     StoreOperand(atomic.dst_original, Value);
     return;
   }
@@ -2503,13 +2536,14 @@ Converter::operator()(const InstAtomicImmCmpExchange &atomic) {
   auto Buf = LoadBuffer(atomic.dst_resource);
 
   if (Buf) {
-    auto IntPtrOffset = LoadAtomicOpAddress(Buf.getValue(), atomic.dst_address);
-    auto Ptr = ir.CreateGEP(ir.getInt32Ty(), Buf->Pointer, {IntPtrOffset});
-    auto Value = ir.CreateAtomicCmpXchg(
-        Ptr, LoadOperand(atomic.src0, kMaskComponentX), LoadOperand(atomic.src1, kMaskComponentX), {},
-        AtomicOrdering::Monotonic, AtomicOrdering::Monotonic
-    );
-    StoreOperand(atomic.dst, ir.CreateExtractValue(Value, 0));
+    auto Index = LoadAtomicOpAddress(Buf.getValue(), atomic.dst_address);
+    auto Compared = LoadOperand(atomic.src0, kMaskComponentX), New = LoadOperand(atomic.src1, kMaskComponentX);
+    auto Value = BoundedAtomic(Buf.getValue(), Index, [&](llvm::Value *Ptr) {
+      auto Exchange =
+          ir.CreateAtomicCmpXchg(Ptr, Compared, New, {}, AtomicOrdering::Monotonic, AtomicOrdering::Monotonic);
+      return ir.CreateExtractValue(Exchange, 0);
+    });
+    StoreOperand(atomic.dst, Value);
     return;
   }
 
@@ -2518,10 +2552,12 @@ Converter::operator()(const InstAtomicImmCmpExchange &atomic) {
   if (Tex) {
     llvm::Value *Address = nullptr;
     llvm::Value *ArrayIndex = nullptr;
+    llvm::Value *OOB = nullptr;
 
     switch (Tex->Logical) {
     case Texture::texture_buffer:
       Address = LoadOperand(atomic.dst_address, kMaskComponentX);
+      OOB = ir.CreateICmpUGE(Address, DecodeTextureBufferElement(Tex->Metadata));
       Address = ir.CreateAdd(Address, DecodeTextureBufferOffset(Tex->Metadata));
       break;
     case Texture::texture1d:
@@ -2546,6 +2582,8 @@ Converter::operator()(const InstAtomicImmCmpExchange &atomic) {
     default:
       return;
     }
+    if (OOB)
+      Address = ir.CreateSelect(OOB, llvm::ConstantInt::getAllOnesValue(Address->getType()), Address);
     auto [Value, Flag_DISCARDED] = air.CreateAtomicCmpXchg(
         Tex->Texture, Tex->Handle, Address, LoadOperand(atomic.src0, kMaskAll), LoadOperand(atomic.src1, kMaskAll),
         ArrayIndex
@@ -2663,12 +2701,14 @@ Converter::operator()(const InstMaskedSumOfAbsDiff &msad) {
 }
 void
 Converter::operator()(const InstEmit &) {
-  res.call_emit();
+  if (res.call_emit)
+    res.call_emit();
 }
 
 void
 Converter::operator()(const InstCut &) {
-  res.call_cut();
+  if (res.call_cut)
+    res.call_cut();
 }
 
 llvm::Value *
@@ -2942,6 +2982,29 @@ Converter::CreateGEPInt32WithBoundCheck(AtomicBufferResourceHandle &Buffer, llvm
   return ir.CreateSelect(
       ir.CreateICmpULT(Index, ir.CreateLShr(ByteLength, 2)), Addr, llvm::Constant::getNullValue(Addr->getType())
   );
+}
+
+// Past the view's end an atomic writes nothing and gives 0. Group memory has no view.
+llvm::Value *
+Converter::BoundedAtomic(
+    AtomicBufferResourceHandle &Buffer, llvm::Value *Index, llvm::function_ref<llvm::Value *(llvm::Value *)> Atomic
+) {
+  auto Ptr = ir.CreateGEP(ir.getInt32Ty(), Buffer.Pointer, {Index});
+  if (!Buffer.Metadata)
+    return Atomic(Ptr);
+  auto Within = ir.CreateICmpULT(Index, ir.CreateLShr(DecodeRawBufferByteLength(Buffer.Metadata), 2));
+  auto Before = ir.GetInsertBlock();
+  auto AtomicBB = llvm::BasicBlock::Create(air.getContext(), "atomic", ctx.function);
+  auto AfterBB = llvm::BasicBlock::Create(air.getContext(), "atomic_end", ctx.function);
+  ir.CreateCondBr(Within, AtomicBB, AfterBB);
+  ir.SetInsertPoint(AtomicBB);
+  auto Result = Atomic(Ptr);
+  ir.CreateBr(AfterBB);
+  ir.SetInsertPoint(AfterBB);
+  auto Phi = ir.CreatePHI(ir.getInt32Ty(), 2);
+  Phi->addIncoming(Result ? Result : ir.getInt32(0), AtomicBB);
+  Phi->addIncoming(ir.getInt32(0), Before);
+  return Phi;
 }
 
 std::unique_ptr<llvm::IRBuilder<>::FastMathFlagGuard>
