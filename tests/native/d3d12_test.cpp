@@ -1407,6 +1407,29 @@ static std::vector<WaveSlot> wave_expected(const char *program, UINT i,
     put(7, max_h);
     if (active & 2)
       put(8, lane_a[1] & 0xff);
+  } else if (!strcmp(program, "range")) {
+    const UINT base = lane & ~3u;
+    const UINT from[4] = {(lane + 2) % 32, (lane + 61) % 32, base + 1, base + 2};
+    for (UINT s = 0; s < 4; s++)
+      if (active & (1u << from[s]))
+        put(s, lane_a[from[s]]);
+  } else if (!strcmp(program, "loop")) {
+    UINT remaining = active;
+    for (UINT pass = 1; remaining; pass++) {
+      UINT key = lane_a[__builtin_ctz(remaining)] & 3, group = 0, sum = 0;
+      for (UINT l = 0; l < 32; l++)
+        if ((remaining & (1u << l)) && (lane_a[l] & 3) == key) {
+          group |= 1u << l;
+          sum += lane_a[l];
+        }
+      if (group & (1u << lane)) {
+        put(0, __builtin_popcount(group));
+        put(1, pass);
+        put(2, sum);
+        put(3, __builtin_popcount(group & ((1u << lane) - 1)));
+      }
+      remaining &= ~group;
+    }
   }
   return out;
 }
@@ -1427,6 +1450,8 @@ static void test_wave_ops_compute(ID3D12Device *device) {
       {"prefix", dxil_cs_wave_prefix_sm60, dxil_cs_wave_prefix_sm60_len},
       {"quad", dxil_cs_wave_quad_sm60, dxil_cs_wave_quad_sm60_len},
       {"small", dxil_cs_wave_small_sm60, dxil_cs_wave_small_sm60_len},
+      {"range", dxil_cs_wave_range_sm60, dxil_cs_wave_range_sm60_len},
+      {"loop", dxil_cs_wave_loop_sm60, dxil_cs_wave_loop_sm60_len},
   };
   const UINT kThreads = 256, kMode = 256, kOut = 512, kSlots = 40;
   std::vector<UINT> input(kThreads);
@@ -1836,10 +1861,12 @@ static bool draw_with_ps(ID3D12Device *device, const char *T,
   return true;
 }
 
-// Draws ps_wave_sm60.hlsl's triangle into an 8 by 8 target with u0 a root UAV
-// over `words`, which it reads back. False when it makes no pipeline.
+// Draws `vertices` of `vs` with ps_wave_sm60.hlsl's pixel shader into an 8 by 8
+// target with u0 a root UAV over `words`, which it reads back. False when it
+// makes no pipeline.
 static bool draw_wave_ps(ID3D12Device *device, const char *T,
-                         std::vector<UINT> &words) {
+                         std::vector<UINT> &words, const unsigned char *vs,
+                         unsigned vs_length, UINT vertices) {
   const UINT bytes = (UINT)words.size() * 4;
   D3D12_ROOT_PARAMETER param = {};
   param.ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
@@ -1856,7 +1883,7 @@ static bool draw_wave_ps(ID3D12Device *device, const char *T,
   blob->Release();
   D3D12_GRAPHICS_PIPELINE_STATE_DESC desc = {};
   desc.pRootSignature = rs;
-  desc.VS = {dxil_vs_wave_sm60, dxil_vs_wave_sm60_len};
+  desc.VS = {vs, vs_length};
   desc.PS = {dxil_ps_wave_sm60, dxil_ps_wave_sm60_len};
   desc.BlendState.RenderTarget[0].RenderTargetWriteMask =
       D3D12_COLOR_WRITE_ENABLE_ALL;
@@ -1954,7 +1981,7 @@ static bool draw_wave_ps(ID3D12Device *device, const char *T,
     list->SetPipelineState(pso);
     list->SetGraphicsRootUnorderedAccessView(0, buf->GetGPUVirtualAddress());
     list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-    list->DrawInstanced(3, 1, 0, 0);
+    list->DrawInstanced(vertices, 1, 0, 0);
     barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
     barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
     list->ResourceBarrier(1, &barrier);
@@ -1983,13 +2010,15 @@ static bool draw_wave_ps(ID3D12Device *device, const char *T,
 // Wave operations in a pixel shader, against what the pixels written say of
 // their waves: the pixels with the same first lane share a wave, and only they
 // take part in its wave operations, not the helper lanes of the quads on the
-// triangle's edge or of the pixels that discarded. The quad operations read
-// the helper lanes too.
+// triangle's edge or of the pixels that discarded, for which the shader's
+// `inside` is false. The quad operations read the helper lanes too.
 static void test_wave_ops_pixel(ID3D12Device *device) {
   const char *T = "wave_ops_pixel";
-  std::vector<UINT> words(64 * 16, 0);
-  CHECK(T, draw_wave_ps(device, T, words));
-  auto at = [&](UINT pixel, UINT slot) { return words[pixel * 16 + slot]; };
+  const UINT kSlots = 32;
+  std::vector<UINT> words(64 * kSlots, 0);
+  CHECK(T, draw_wave_ps(device, T, words, dxil_vs_wave_sm60,
+                        dxil_vs_wave_sm60_len, 3));
+  auto at = [&](UINT pixel, UINT slot) { return words[pixel * kSlots + slot]; };
   UINT written = 0, wrong = 0, helpers_beside = 0;
   for (UINT y = 0; y < 8; y++) {
     for (UINT x = 0; x < 8; x++) {
@@ -2002,7 +2031,10 @@ static void test_wave_ops_pixel(ID3D12Device *device) {
       written += at(id, 0) == 1;
       UINT first = at(id, 8), lane = at(id, 1);
       UINT ballot = 0, count = 0, sum = 0, min = UINT32_MAX, below = 0,
-           prefix = 0, lowest = 32, lowest_id = UINT32_MAX;
+           prefix = 0, lowest = 32, lowest_id = UINT32_MAX, product = 1,
+           prefix_product = 1, bits = 0;
+      float sum_f = 0, max_f = -INFINITY, prefix_f = 0, product_f = 1;
+      uint64_t sum64 = 0, max64 = 0, product64 = 1;
       for (UINT other = 0; other < 64; other++) {
         if (at(other, 0) != 1 || at(other, 8) != first)
           continue;
@@ -2011,6 +2043,14 @@ static void test_wave_ops_pixel(ID3D12Device *device) {
         count++;
         sum += other;
         min = std::min(min, other);
+        product *= 1 + (other & 1);
+        bits |= 1u << (other & 31);
+        sum_f += float(other);
+        max_f = std::max(max_f, float(other));
+        product_f *= (other & 1) ? 2.0f : 1.0f;
+        sum64 += ((uint64_t)other << 32) | other;
+        max64 = std::max(max64, (uint64_t)other << 40);
+        product64 *= (other & 3) + 1;
         if (l < lowest) {
           lowest = l;
           lowest_id = other;
@@ -2018,14 +2058,19 @@ static void test_wave_ops_pixel(ID3D12Device *device) {
         if (l < lane) {
           below++;
           prefix += other;
+          prefix_f += float(other);
+          prefix_product *= 1 + (other & 1);
         }
       }
       UINT qx = id ^ 1, qy = id ^ 8, qd = id ^ 9, q0 = id & ~9u;
       helpers_beside += (qx % 8) + qx / 8 > 7 || (qy % 8) + qy / 8 > 7;
-      UINT expected[16] = {1,  lane, count, ballot, 0,  sum, below,
-                           lane == lowest, lowest_id, min, 1, qx, qy,
-                           qd, q0, prefix};
-      for (UINT s = 0; s < 16; s++) {
+      const UINT expected[kSlots] = {
+          1, lane, count, ballot, 0, sum, below, lane == lowest, lowest_id,
+          min, 1, qx, qy, qd, q0, prefix, 0, 1, 1, wave_f32(sum_f),
+          wave_f32(max_f), wave_f32(prefix_f), product, wave_f32(product_f),
+          prefix_product, (UINT)sum64, (UINT)(sum64 >> 32), (UINT)max64,
+          (UINT)(max64 >> 32), (UINT)product64, (UINT)(product64 >> 32), bits};
+      for (UINT s = 0; s < kSlots; s++) {
         if (at(id, s) != expected[s]) {
           if (wrong < 8)
             printf("[INFO] %s: pixel (%u, %u) slot %u: %u, not %u\n", T, x, y,
@@ -2040,6 +2085,62 @@ static void test_wave_ops_pixel(ID3D12Device *device) {
          T, written, helpers_beside, wrong);
   CHECK(T, written == 30);
   CHECK(T, helpers_beside > 0);
+  CHECK(T, wrong == 0);
+}
+
+// Wave operations in a vertex shader whose active lanes have gaps: of 96
+// vertices every third sits them out. The vertices with the same ballot and
+// first lane share a wave; within it each lane is one of the ballot's, reads
+// back its own value by its index, and counts, sums and firsts go by the
+// ballot's lanes.
+static void test_wave_ops_vertex_gaps(ID3D12Device *device) {
+  const char *T = "wave_ops_vertex_gaps";
+  const UINT kVertices = 96, kSlots = 12;
+  std::vector<UINT> words(64 * 32, 0);
+  CHECK(T, draw_wave_ps(device, T, words, dxil_vs_wave_gaps_sm60,
+                        dxil_vs_wave_gaps_sm60_len, kVertices));
+  auto at = [&](UINT v, UINT slot) { return words[v * kSlots + slot]; };
+  UINT written = 0, wrong = 0, gapped = 0;
+  for (UINT v = 0; v < kVertices; v++) {
+    if (v % 3 == 1) {
+      wrong += at(v, 0) != 0;
+      continue;
+    }
+    written += at(v, 0) == 1;
+    UINT lane = at(v, 1), ballot = at(v, 2), first = at(v, 9);
+    UINT count = 0, sum = 0, prefix = 0, lanes = 0, first_id = UINT32_MAX;
+    const UINT lowest = ballot ? __builtin_ctz(ballot) : 32;
+    for (UINT other = 0; other < kVertices; other++) {
+      if (other % 3 == 1 || at(other, 0) != 1 || at(other, 2) != ballot ||
+          at(other, 9) != first)
+        continue;
+      UINT l = at(other, 1);
+      count++;
+      sum += other;
+      lanes |= l < 32 ? 1u << l : 0;
+      if (l < lane)
+        prefix += other;
+      if (l == lowest)
+        first_id = other;
+    }
+    UINT run = ballot >> lowest;
+    gapped += (run & (run + 1)) != 0;
+    const UINT expected[kSlots] = {
+        1, lane, lanes, 0, (UINT)__builtin_popcount(ballot & ((1u << lane) - 1)),
+        count, v, 32, lane == lowest, first_id, sum, prefix};
+    for (UINT s = 0; s < kSlots; s++) {
+      if (at(v, s) != expected[s]) {
+        if (wrong < 8)
+          printf("[INFO] %s: vertex %u slot %u: %u, not %u\n", T, v, s,
+                 at(v, s), expected[s]);
+        wrong++;
+      }
+    }
+  }
+  printf("[INFO] %s: %u vertices written, %u in a wave with gaps, %u wrong\n",
+         T, written, gapped, wrong);
+  CHECK(T, written == kVertices / 3 * 2);
+  CHECK(T, gapped > 0);
   CHECK(T, wrong == 0);
 }
 
@@ -2103,6 +2204,7 @@ int main() {
   test_shader_model_61_inputs(device);
   test_wave_ops_compute(device);
   test_wave_ops_pixel(device);
+  test_wave_ops_vertex_gaps(device);
 
   device->Release();
   printf("[SUMMARY] passed=%d failed=%d\n", g_passes, g_fails);

@@ -8,6 +8,7 @@
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/IRBuilder.h"
@@ -646,7 +647,12 @@ Converter::TranslateInstruction(llvm::Instruction *Inst) {
     auto Ptr = operand(0);
     if (!Ptr)
       return Ptr.takeError();
-    auto *Load = new llvm::LoadInst(MapType(Inst->getType()), *Ptr, "", OldLoad->isVolatile(), OldLoad->getAlign());
+    // DXIL keeps a break block in its loop by a branch on a load of @dx.break.cond, which reads 0. Folded, the block
+    // leaves the loop and its wave operations run once every lane has left, not over the lanes breaking in its pass.
+    bool Volatile = OldLoad->isVolatile();
+    if (auto *Global = dyn_cast<GlobalVariable>(getUnderlyingObject(OldLoad->getPointerOperand())))
+      Volatile |= Global->getName() == "dx.break.cond";
+    auto *Load = new llvm::LoadInst(MapType(Inst->getType()), *Ptr, "", Volatile, OldLoad->getAlign());
     if (OldLoad->isAtomic())
       Load->setOrdering(OldLoad->getOrdering());
     ir.Insert(Load);
@@ -3363,8 +3369,10 @@ Converter::EmitWaveOp(const CallInst &Call, uint32_t OpId) {
     auto LaneId = Get(Call.getArgOperand(2));
     if (!LaneId)
       return LaneId.takeError();
-    auto *Lane = ir.CreateTrunc(*LaneId, ir.getInt16Ty());
-    return WaveMove(Value, [&](llvm::Value *V) { return air.CreateShuffle(V, Lane, OpId == kOpQuadReadLaneAt); });
+    // An index past the wave or the quad wraps, as on other GPUs; Apple's reads another lane or gives 0.
+    const bool Quad = OpId == kOpQuadReadLaneAt;
+    auto *Lane = ir.CreateTrunc(ir.CreateAnd(*LaneId, Quad ? 3 : kWaveLanes - 1), ir.getInt16Ty());
+    return WaveMove(Value, [&](llvm::Value *V) { return air.CreateShuffle(V, Lane, Quad); });
   }
   case kOpQuadOp: {
     // ReadAcrossX, Y and Diagonal: D3D's quad lanes 0 to 3 run left to right then top to bottom, as Metal's do.

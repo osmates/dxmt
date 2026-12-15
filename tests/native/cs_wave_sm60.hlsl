@@ -128,6 +128,31 @@ void small(uint i, uint a) {
   put(i, 8, (uint)WaveReadLaneAt(s, 1) + 128);
 }
 
+// Lane indices past the wave and the quad, which wrap.
+void range(uint i, uint a) {
+  uint lane = WaveGetLaneIndex();
+  put(i, 0, WaveReadLaneAt(a, lane + 2));
+  put(i, 1, WaveReadLaneAt(a, lane + 61));
+  put(i, 2, QuadReadLaneAt(a, 5));
+  put(i, 3, QuadReadLaneAt(a, 6 + buf.Load(kMode * 4) * 4));
+}
+
+// A waterfall: each pass, the lanes whose key the first lane holds take their wave operations and leave the loop.
+// DXIL keeps that break inside the loop, so the operations run over those lanes alone.
+void loop(uint i, uint a) {
+  uint key = a & 3, pass = 0;
+  for (;;) {
+    pass++;
+    if (WaveReadLaneFirst(key) == key) {
+      put(i, 0, WaveActiveCountBits(true));
+      put(i, 1, pass);
+      put(i, 2, WaveActiveSum(a));
+      put(i, 3, WavePrefixCountBits(true));
+      break;
+    }
+  }
+}
+
 #define ENTRY(name)                                                                                                    \
   [numthreads(64, 1, 1)] void name##_main(uint i : SV_DispatchThreadID) {                                             \
     uint a = buf.Load(i * 4);                                                                                          \
@@ -152,3 +177,5 @@ ENTRY(reduce)
 ENTRY(prefix)
 ENTRY(quad)
 ENTRY(small)
+ENTRY(range)
+ENTRY(loop)
