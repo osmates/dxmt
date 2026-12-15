@@ -36,6 +36,14 @@ of them (mips, slices, an odd width, a render target, 4 samples) are
 refused instead of failing Metal's assertion. At four bytes a texel each
 update read into the guard and the STAGING box landed at the wrong byte.
 
+Two threads at once set, read back and drop private data on one texture and
+on the DXGI device, each under GUIDs of its own, and every read gives what
+its thread wrote; with an unlocked store this aborts on a corrupt heap.
+`ID3D11Multithread::Enter`, nested or not, keeps another thread's count of
+200000 increments whole; a thread waiting 200 ms for another's Enter
+spends no measurable CPU on it, and its own Leave without an Enter is
+ignored rather than letting it in early, as the spinning lock did.
+
 Shaders are compiled offline with fxc (SM 5.0), or with `D3DCompile` of
 Windows' `d3dcompiler_47.dll`, which fxc uses, and embedded as DXBC
 (`shaders_dxbc.h`, regenerate with `xxd -n dxbc_<name> -i <name>.cso`); there
@@ -246,12 +254,26 @@ to one:
 - `ClearUnorderedAccessViewUint` on a view of words 16 to 31, typed and
   raw, with a rect over the whole buffer and one starting before it: only
   the view's words are cleared. Without the clip the clear covers words 0
-  to 63, or 0 to 19.
+  to 63, or 0 to 19;
+- two threads executing a list and signalling a fence of their own 3000
+  times each on one queue the GPU waits on, so both meet it full and race
+  for each slot it frees: every signal lands once the wait ends. With the
+  slot wait outside the commit lock this crashes or hangs;
+- a fence signalled down to 5 and up to 10 again 20000 times while two
+  threads read its value and wait on it, and a queue waits on it and
+  signals: every read gives 5 or 10. Without the lock on its event this
+  crashes;
+- views Metal cannot make of a 64x32 texture of 3 levels and 4 slices
+  (levels or slices past its end, none of them, a 3D view, a cube view of a
+  non-square texture) are written null, for SRVs, UAVs and RTVs, and a view
+  inside it still clears; resolves from a single-sampled texture, into a
+  multisampled one or into one of another size are left out of the list.
+  Each of these fails Metal's assertion without the check.
 
-The handle, heap, root signature, allocator, box, `WriteBufferImmediate`
-and clear cases run each in a process of their own
-(`d3d12_test --only <name>`), so one that crashes the library counts as a
-failure and the rest still run.
+The handle, heap, root signature, allocator, box, `WriteBufferImmediate`,
+clear, queue, fence, view and resolve cases run each in a process of their
+own (`d3d12_test --only <name>`), so one that crashes the library counts as
+a failure and the rest still run.
 
 Its DXIL shaders are compiled offline with dxc and embedded (`shaders_dxil.h`,
 regenerate with `xxd -n dxil_<name> -i <name>.cso`, the command line is at the

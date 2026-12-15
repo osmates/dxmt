@@ -16,6 +16,8 @@
 #include <windows.h>
 #include <d3d11_4.h>
 
+#include <atomic>
+#include <chrono>
 #include <cinttypes>
 #include <cmath>
 #include <cstdarg>
@@ -26,6 +28,8 @@
 #include <signal.h>
 #include <sys/file.h>
 #include <string>
+#include <thread>
+#include <time.h>
 #include <unistd.h>
 #include <vector>
 
@@ -1983,6 +1987,112 @@ test_packed_422(Ctx &c) {
   }
 }
 
+/* Sets `value` under `guid`, reads it back and drops it every so often. */
+template <typename Object>
+static bool
+private_data_round(Object *object, const GUID &guid, uint32_t value) {
+  uint32_t read = 0;
+  UINT size = sizeof(read);
+  const bool ok = SUCCEEDED(object->SetPrivateData(guid, sizeof(value), &value)) &&
+                  SUCCEEDED(object->GetPrivateData(guid, &size, &read)) && size == sizeof(read) && read == value;
+  if (value % 7 == 0)
+    object->SetPrivateData(guid, 0, nullptr);
+  return ok;
+}
+
+/* Two threads set, read and drop private data on one texture and on the
+ * DXGI device at once, each under GUIDs of its own. */
+static void
+test_private_data_threads(Ctx &c) {
+  const char *T = "private_data_threads";
+  D3D11_TEXTURE2D_DESC td = {};
+  td.Width = td.Height = 16;
+  td.MipLevels = td.ArraySize = 1;
+  td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+  td.SampleDesc.Count = 1;
+  td.Usage = D3D11_USAGE_DEFAULT;
+  td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+  Com<ID3D11Texture2D> tex;
+  CHECK_HR(T, c.device->CreateTexture2D(&td, nullptr, &tex));
+  Com<IDXGIDevice> dxgi;
+  CHECK_HR(T, c.device->QueryInterface(__uuidof(IDXGIDevice), (void **)&dxgi));
+  std::atomic<int> bad{0};
+  auto run = [&](uint32_t t) {
+    for (uint32_t i = 0; i < 20000; i++) {
+      const GUID guid = {0x6e7c0000u + t * 16 + i % 16, 1, 2, {3, 4, 5, 6, 7, 8, 9, 10}};
+      if (!private_data_round(tex.p, guid, i))
+        bad++;
+      if (!private_data_round(dxgi.p, guid, i))
+        bad++;
+    }
+  };
+  std::thread a(run, 0), b(run, 1);
+  a.join();
+  b.join();
+  CHECK(T, bad.load() == 0, emit("[INFO] %s: %d bad reads", T, bad.load()));
+}
+
+static double
+thread_cpu_ms() {
+  timespec ts;
+  clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
+  return ts.tv_sec * 1e3 + ts.tv_nsec / 1e6;
+}
+
+/* ID3D11Multithread::Enter excludes another thread, nested or not, sleeps
+ * while it waits, and ignores a Leave from a thread that did not enter. */
+static void
+test_multithread_enter(Ctx &c) {
+  const char *T = "multithread_enter";
+  Com<ID3D11Multithread> mt;
+  CHECK_HR(T, c.device->QueryInterface(__uuidof(ID3D11Multithread), (void **)&mt));
+  const BOOL was = mt->SetMultithreadProtected(TRUE);
+
+  long shared = 0;
+  auto count = [&] {
+    for (int i = 0; i < 100000; i++) {
+      mt->Enter();
+      mt->Enter();
+      shared++;
+      mt->Leave();
+      mt->Leave();
+    }
+  };
+  std::thread a(count), b(count);
+  a.join();
+  b.join();
+  CHECK(T, shared == 200000, emit("[INFO] %s: %ld counted", T, shared));
+
+  std::atomic<int> stage{0};
+  double waited_ms = 0, waited_cpu_ms = 0;
+  std::thread holder([&] {
+    mt->Enter();
+    stage = 1;
+    while (stage.load() < 2)
+      std::this_thread::yield();
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    mt->Leave();
+  });
+  std::thread waiter([&] {
+    while (stage.load() < 1)
+      std::this_thread::yield();
+    mt->Leave();
+    stage = 2;
+    const double cpu = thread_cpu_ms();
+    const auto start = std::chrono::steady_clock::now();
+    mt->Enter();
+    waited_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+    waited_cpu_ms = thread_cpu_ms() - cpu;
+    mt->Leave();
+  });
+  holder.join();
+  waiter.join();
+  emit("[INFO] %s: waited %.1f ms, %.1f ms of it on the CPU", T, waited_ms, waited_cpu_ms);
+  CHECK(T, waited_ms >= 150);
+  CHECK(T, waited_cpu_ms < 50);
+  mt->SetMultithreadProtected(was);
+}
+
 int
 main(int argc, char **argv) {
   g_out = stdout;
@@ -2049,6 +2159,8 @@ main(int argc, char **argv) {
   test_buffer_box_limits(c);
   test_bytecode_limits(c);
   test_packed_422(c);
+  test_private_data_threads(c);
+  test_multithread_enter(c);
 
   emit("[SUMMARY] passed=%d failed=%d", g_passes, g_fails);
   if (g_out != stdout)

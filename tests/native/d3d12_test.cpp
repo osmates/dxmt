@@ -4083,6 +4083,223 @@ static void test_handle_heap_released_by_other_thread(ID3D12Device *device) {
   source->Release();
 }
 
+static bool wait_value(ID3D12Fence *fence, UINT64 value) {
+  for (int i = 0; i < 1000 && fence->GetCompletedValue() < value; i++)
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  return fence->GetCompletedValue() >= value;
+}
+
+// Two threads execute and signal on one queue while the GPU waits on a
+// gate, so both meet the queue full and race for each slot it frees.
+static void test_queue_commit_at_capacity(ID3D12Device *device) {
+  const char *T = "queue_commit_at_capacity";
+  OneList shared(device);
+  OneList own[2] = {OneList(device), OneList(device)};
+  ID3D12Fence *gate = nullptr;
+  device->CreateFence(0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence), (void **)&gate);
+  CHECK(T, shared.ok() && own[0].ok() && own[1].ok() && gate);
+  if (!shared.ok() || !own[0].ok() || !own[1].ok() || !gate) {
+    if (gate)
+      gate->Release();
+    return;
+  }
+  for (auto &one : own)
+    CHECK(T, SUCCEEDED(one.list->Close()));
+  ID3D12CommandQueue *queue = shared.queue;
+  queue->Wait(gate, 1);
+  const UINT64 kRounds = 3000;
+  std::atomic<int> started{0};
+  auto submit = [&](int t) {
+    started++;
+    while (started.load() < 2)
+      std::this_thread::yield();
+    ID3D12CommandList *lists[] = {own[t].list};
+    for (UINT64 i = 1; i <= kRounds; i++) {
+      queue->ExecuteCommandLists(1, lists);
+      queue->Signal(own[t].fence, i);
+    }
+  };
+  std::thread a(submit, 0), b(submit, 1);
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  CHECK(T, own[0].fence->GetCompletedValue() == 0 && own[1].fence->GetCompletedValue() == 0);
+  gate->Signal(1);
+  a.join();
+  b.join();
+  CHECK(T, wait_value(own[0].fence, kRounds));
+  CHECK(T, wait_value(own[1].fence, kRounds));
+  queue->Signal(shared.fence, 1);
+  CHECK(T, wait_value(shared.fence, 1));
+  gate->Release();
+}
+
+// Signal down then up again swaps the fence's event while other threads
+// read it; they only ever see a value some Signal set.
+static void test_fence_signal_down_up(ID3D12Device *device) {
+  const char *T = "fence_signal_down_up";
+  ID3D12Fence *fence = nullptr;
+  device->CreateFence(5, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence), (void **)&fence);
+  OneList one(device);
+  CHECK(T, fence && one.ok());
+  if (!fence || !one.ok()) {
+    if (fence)
+      fence->Release();
+    return;
+  }
+  std::atomic<bool> stop{false};
+  std::atomic<int> odd{0};
+  std::atomic<UINT64> reads{0};
+  std::thread signaler([&] {
+    for (int i = 0; i < 20000; i++) {
+      fence->Signal(10);
+      fence->Signal(5);
+    }
+    stop = true;
+  });
+  auto read = [&] {
+    while (!stop) {
+      UINT64 value = fence->GetCompletedValue();
+      if (value != 5 && value != 10)
+        odd++;
+      // A wait on the CPU, which is done at once at 5 or 10.
+      fence->SetEventOnCompletion(5, nullptr);
+      reads++;
+    }
+  };
+  std::thread r0(read), r1(read);
+  // The queue side takes the event too.
+  for (UINT64 i = 1; !stop; i++) {
+    one.queue->Wait(fence, 5);
+    one.queue->Signal(one.fence, i);
+  }
+  signaler.join();
+  r0.join();
+  r1.join();
+  printf("[INFO] %s: %llu reads\n", T, (unsigned long long)reads.load());
+  CHECK(T, reads.load() > 0);
+  CHECK(T, odd.load() == 0);
+  fence->Signal(7);
+  CHECK(T, fence->GetCompletedValue() == 7);
+  fence->Release();
+}
+
+static ID3D12Resource *make_texture_array(ID3D12Device *device, UINT width, UINT height, UINT16 slices, UINT16 mips,
+                                          UINT samples, D3D12_RESOURCE_FLAGS flags) {
+  D3D12_RESOURCE_DESC td = {};
+  td.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+  td.Width = width;
+  td.Height = height;
+  td.DepthOrArraySize = slices;
+  td.MipLevels = mips;
+  td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+  td.SampleDesc.Count = samples;
+  td.Flags = flags;
+  D3D12_HEAP_PROPERTIES heap = {D3D12_HEAP_TYPE_DEFAULT};
+  ID3D12Resource *texture = nullptr;
+  device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                  __uuidof(ID3D12Resource), (void **)&texture);
+  return texture;
+}
+
+// Views Metal cannot make of a 64x32 texture of 3 levels and 4 slices: levels
+// or slices past its end, none of them, a 3D or cube type. Each is left null
+// and a view inside it still clears.
+static void test_texture_view_ranges(ID3D12Device *device) {
+  const char *T = "texture_view_ranges";
+  auto *texture = make_texture_array(device, 64, 32, 4, 3, 1,
+                                     D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET |
+                                         D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+  auto *views = make_heap(device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 16, true);
+  auto *targets = make_heap(device, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 8, false);
+  CHECK(T, texture && views && targets);
+  if (!texture || !views || !targets) {
+    for (IUnknown *object : {(IUnknown *)texture, (IUnknown *)views, (IUnknown *)targets})
+      if (object)
+        object->Release();
+    return;
+  }
+  auto view_at = [&](UINT i) { return at(device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, views->GetCPUDescriptorHandleForHeapStart(), i); };
+  auto target_at = [&](UINT i) { return at(device, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, targets->GetCPUDescriptorHandleForHeapStart(), i); };
+
+  D3D12_SHADER_RESOURCE_VIEW_DESC srv = {};
+  srv.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+  srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+  srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+  srv.Texture2DArray = {1, 5, 0, 4, 0, 0};
+  device->CreateShaderResourceView(texture, &srv, view_at(0));
+  srv.Texture2DArray = {0, 1, 2, 5, 0, 0};
+  device->CreateShaderResourceView(texture, &srv, view_at(1));
+  srv.Texture2DArray = {0, 0, 0, 1, 0, 0};
+  device->CreateShaderResourceView(texture, &srv, view_at(2));
+  srv.Texture2DArray = {4, ~0u, 0, 1, 0, 0};
+  device->CreateShaderResourceView(texture, &srv, view_at(3));
+  srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
+  srv.Texture3D = {0, 1, 0};
+  device->CreateShaderResourceView(texture, &srv, view_at(4));
+  srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBE;
+  srv.TextureCube = {0, 1, 0};
+  device->CreateShaderResourceView(texture, &srv, view_at(5));
+  srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+  srv.Texture2DArray = {1, 2, 1, 3, 0, 0};
+  device->CreateShaderResourceView(texture, &srv, view_at(6));
+
+  D3D12_UNORDERED_ACCESS_VIEW_DESC uav = {};
+  uav.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+  uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2DARRAY;
+  uav.Texture2DArray = {7, 0, 1, 0};
+  device->CreateUnorderedAccessView(texture, nullptr, &uav, view_at(7));
+  uav.Texture2DArray = {0, 3, 4, 0};
+  device->CreateUnorderedAccessView(texture, nullptr, &uav, view_at(8));
+
+  D3D12_RENDER_TARGET_VIEW_DESC rtv = {};
+  rtv.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+  rtv.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DARRAY;
+  rtv.Texture2DArray = {5, 0, 1, 0};
+  device->CreateRenderTargetView(texture, &rtv, target_at(0));
+  rtv.Texture2DArray = {0, 2, 9, 0};
+  device->CreateRenderTargetView(texture, &rtv, target_at(1));
+  rtv.Texture2DArray = {1, 3, 1, 0};
+  device->CreateRenderTargetView(texture, &rtv, target_at(2));
+
+  OneList one(device);
+  CHECK(T, one.ok());
+  if (one.ok()) {
+    const float color[4] = {0, 1, 0, 1};
+    D3D12_RESOURCE_BARRIER barrier = {};
+    barrier.Transition.pResource = texture;
+    barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
+    barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
+    one.list->ResourceBarrier(1, &barrier);
+    one.list->ClearRenderTargetView(target_at(2), color, 0, nullptr);
+    CHECK(T, one.run());
+  }
+  views->Release();
+  targets->Release();
+  texture->Release();
+}
+
+// A resolve Metal cannot do, from a single-sampled texture, into a
+// multisampled one or one of another size, is left out of the list.
+static void test_resolve_refused(ID3D12Device *device) {
+  const char *T = "resolve_refused";
+  auto *single = make_texture_array(device, 64, 64, 1, 1, 1, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+  auto *other = make_texture_array(device, 64, 64, 1, 1, 1, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+  auto *multi = make_texture_array(device, 64, 64, 1, 1, 4, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+  auto *small = make_texture_array(device, 32, 32, 1, 1, 1, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+  OneList one(device);
+  CHECK(T, single && other && multi && small && one.ok());
+  if (single && other && multi && small && one.ok()) {
+    one.list->ResolveSubresource(other, 0, single, 0, DXGI_FORMAT_R8G8B8A8_UNORM);
+    one.list->ResolveSubresource(multi, 0, multi, 0, DXGI_FORMAT_R8G8B8A8_UNORM);
+    one.list->ResolveSubresource(small, 0, multi, 0, DXGI_FORMAT_R8G8B8A8_UNORM);
+    one.list->ResolveSubresource(single, 0, multi, 0, DXGI_FORMAT_R8G8B8A8_UNORM);
+    CHECK(T, one.run());
+  }
+  for (IUnknown *object : {(IUnknown *)single, (IUnknown *)other, (IUnknown *)multi, (IUnknown *)small})
+    if (object)
+      object->Release();
+}
+
 struct IsolatedTest {
   const char *name;
   void (*run)(ID3D12Device *);
@@ -4104,6 +4321,10 @@ static const IsolatedTest kIsolatedTests[] = {
     {"descriptor_heaps_kept_by_list", test_descriptor_heaps_kept_by_list},
     {"descriptor_handle_list_and_views", test_handle_list_and_views},
     {"descriptor_handle_heap_released_by_other_thread", test_handle_heap_released_by_other_thread},
+    {"queue_commit_at_capacity", test_queue_commit_at_capacity},
+    {"fence_signal_down_up", test_fence_signal_down_up},
+    {"texture_view_ranges", test_texture_view_ranges},
+    {"resolve_refused", test_resolve_refused},
 };
 
 // Runs `test` in a copy of this program, `--only <name>`, and takes its counts
