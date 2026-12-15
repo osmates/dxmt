@@ -1494,6 +1494,218 @@ static void test_wave_ops_compute(ID3D12Device *device) {
 // Draws a quad of `vs` (dxil_vs_vertex_id when null) with `ps` into a 4 by 4
 // R8G8B8A8 target and gives its pixel at (1, 1). False when it makes no
 // pipeline.
+// Runs cs_gather_sm60.hlsl's 16 threads over a 4x4 R32G32B32A32_FLOAT texture
+// whose texel (x, y) holds 100 * channel + x + 4 * y, with a point sampler
+// that clamps and a shift of (1, 1), and reads its 256 words back. The root
+// signature is cs_gather_sm60's. False when it makes no pipeline.
+static bool run_gather_cs(ID3D12Device *device, const char *T,
+                          const unsigned char *code, unsigned length,
+                          std::vector<UINT> &words) {
+  ID3D12RootSignature *rs = nullptr;
+  device->CreateRootSignature(0, dxil_cs_gather_sm60, dxil_cs_gather_sm60_len,
+                              __uuidof(ID3D12RootSignature), (void **)&rs);
+  D3D12_COMPUTE_PIPELINE_STATE_DESC pd = {};
+  pd.pRootSignature = rs;
+  pd.CS = {code, length};
+  ID3D12PipelineState *pso = nullptr;
+  if (!rs || FAILED(device->CreateComputePipelineState(
+                 &pd, __uuidof(ID3D12PipelineState), (void **)&pso))) {
+    if (rs)
+      rs->Release();
+    return false;
+  }
+  const UINT bytes = (UINT)words.size() * 4, pitch = 256;
+  auto buffer = [&](D3D12_HEAP_TYPE type, UINT64 size, bool uav,
+                    D3D12_RESOURCE_STATES state) {
+    D3D12_RESOURCE_DESC bd = {};
+    bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    bd.Width = size;
+    bd.Height = 1;
+    bd.DepthOrArraySize = 1;
+    bd.MipLevels = 1;
+    bd.SampleDesc.Count = 1;
+    bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    bd.Flags = uav ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
+                   : D3D12_RESOURCE_FLAG_NONE;
+    D3D12_HEAP_PROPERTIES heap = {type};
+    ID3D12Resource *r = nullptr;
+    device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &bd, state,
+                                    nullptr, __uuidof(ID3D12Resource),
+                                    (void **)&r);
+    return r;
+  };
+  ID3D12Resource *texels = buffer(D3D12_HEAP_TYPE_UPLOAD, pitch * 4, false,
+                                  D3D12_RESOURCE_STATE_GENERIC_READ);
+  ID3D12Resource *out = buffer(D3D12_HEAP_TYPE_DEFAULT, bytes, true,
+                               D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+  ID3D12Resource *back = buffer(D3D12_HEAP_TYPE_READBACK, bytes, false,
+                                D3D12_RESOURCE_STATE_COPY_DEST);
+  D3D12_RESOURCE_DESC td = {};
+  td.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+  td.Width = 4;
+  td.Height = 4;
+  td.DepthOrArraySize = 1;
+  td.MipLevels = 1;
+  td.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+  td.SampleDesc.Count = 1;
+  D3D12_HEAP_PROPERTIES defaults = {D3D12_HEAP_TYPE_DEFAULT};
+  ID3D12Resource *texture = nullptr;
+  device->CreateCommittedResource(&defaults, D3D12_HEAP_FLAG_NONE, &td,
+                                  D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                  __uuidof(ID3D12Resource), (void **)&texture);
+  ID3D12DescriptorHeap *views = nullptr, *samplers = nullptr;
+  D3D12_DESCRIPTOR_HEAP_DESC hd = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 2,
+                                   D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
+  device->CreateDescriptorHeap(&hd, __uuidof(ID3D12DescriptorHeap),
+                               (void **)&views);
+  hd = {D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, 1,
+        D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
+  device->CreateDescriptorHeap(&hd, __uuidof(ID3D12DescriptorHeap),
+                               (void **)&samplers);
+  ID3D12CommandQueue *queue = nullptr;
+  ID3D12CommandAllocator *allocator = nullptr;
+  ID3D12GraphicsCommandList *list = nullptr;
+  ID3D12Fence *fence = nullptr;
+  D3D12_COMMAND_QUEUE_DESC qd = {D3D12_COMMAND_LIST_TYPE_DIRECT};
+  device->CreateCommandQueue(&qd, __uuidof(ID3D12CommandQueue), (void **)&queue);
+  device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
+                                 __uuidof(ID3D12CommandAllocator),
+                                 (void **)&allocator);
+  if (allocator)
+    device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator,
+                              nullptr, __uuidof(ID3D12GraphicsCommandList),
+                              (void **)&list);
+  device->CreateFence(0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence),
+                      (void **)&fence);
+  bool ready = texels && out && back && texture && views && samplers &&
+               queue && list && fence;
+  CHECK(T, ready);
+  if (ready) {
+    char *mapped = nullptr;
+    texels->Map(0, nullptr, (void **)&mapped);
+    for (UINT y = 0; y < 4; y++)
+      for (UINT x = 0; x < 4; x++)
+        for (UINT c = 0; c < 4; c++)
+          ((float *)(mapped + y * pitch))[x * 4 + c] = 100.0f * c + x + 4 * y;
+    texels->Unmap(0, nullptr);
+    D3D12_TEXTURE_COPY_LOCATION from = {}, to = {};
+    from.pResource = texels;
+    from.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    from.PlacedFootprint.Footprint = {DXGI_FORMAT_R32G32B32A32_FLOAT, 4, 4, 1,
+                                      pitch};
+    to.pResource = texture;
+    to.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    list->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+    D3D12_RESOURCE_BARRIER barrier = {};
+    barrier.Transition.pResource = texture;
+    barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+    barrier.Transition.StateAfter =
+        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    list->ResourceBarrier(1, &barrier);
+    D3D12_CPU_DESCRIPTOR_HANDLE cpu = views->GetCPUDescriptorHandleForHeapStart();
+    device->CreateShaderResourceView(texture, nullptr, cpu);
+    cpu.ptr += device->GetDescriptorHandleIncrementSize(
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    D3D12_UNORDERED_ACCESS_VIEW_DESC ud = {};
+    ud.Format = DXGI_FORMAT_R32_TYPELESS;
+    ud.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+    ud.Buffer.NumElements = (UINT)words.size();
+    ud.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
+    device->CreateUnorderedAccessView(out, nullptr, &ud, cpu);
+    D3D12_SAMPLER_DESC sd = {};
+    sd.Filter = D3D12_FILTER_MIN_MAG_MIP_POINT;
+    sd.AddressU = sd.AddressV = sd.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+    sd.MaxLOD = D3D12_FLOAT32_MAX;
+    device->CreateSampler(&sd, samplers->GetCPUDescriptorHandleForHeapStart());
+    ID3D12DescriptorHeap *heaps[] = {views, samplers};
+    list->SetDescriptorHeaps(2, heaps);
+    list->SetComputeRootSignature(rs);
+    list->SetPipelineState(pso);
+    list->SetComputeRootDescriptorTable(
+        0, views->GetGPUDescriptorHandleForHeapStart());
+    list->SetComputeRootDescriptorTable(
+        1, samplers->GetGPUDescriptorHandleForHeapStart());
+    const INT shift[2] = {1, 1};
+    list->SetComputeRoot32BitConstants(2, 2, shift, 0);
+    list->Dispatch(1, 1, 1);
+    barrier.Transition.pResource = out;
+    barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    list->ResourceBarrier(1, &barrier);
+    list->CopyBufferRegion(back, 0, out, 0, bytes);
+    CHECK(T, SUCCEEDED(list->Close()));
+    ID3D12CommandList *lists[] = {list};
+    queue->ExecuteCommandLists(1, lists);
+    queue->Signal(fence, 1);
+    for (int i = 0; i < 500 && fence->GetCompletedValue() < 1; i++)
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    CHECK(T, fence->GetCompletedValue() >= 1);
+    D3D12_RANGE all = {0, bytes};
+    back->Map(0, &all, (void **)&mapped);
+    memcpy(words.data(), mapped, bytes);
+    back->Unmap(0, nullptr);
+  }
+  for (IUnknown *object :
+       {(IUnknown *)fence, (IUnknown *)list, (IUnknown *)allocator,
+        (IUnknown *)queue, (IUnknown *)samplers, (IUnknown *)views,
+        (IUnknown *)texture, (IUnknown *)back, (IUnknown *)out,
+        (IUnknown *)texels, (IUnknown *)pso, (IUnknown *)rs})
+    if (object)
+      object->Release();
+  return true;
+}
+
+// Gathers without an offset, with a constant one and with one from root
+// constants, from DXC and from a program whose gathers without an offset take
+// undef ones, as other DXIL compilers emit them and Metal's compiler crashed
+// on. Each thread's four gathers return the four texels around the corner
+// they sample, clamped to the texture.
+static void test_gather_offsets(ID3D12Device *device) {
+  const char *T = "gather_offsets";
+  auto texel = [](UINT c, INT x, INT y) {
+    x = std::clamp(x, 0, 3);
+    y = std::clamp(y, 0, 3);
+    return 100.0f * c + x + 4 * y;
+  };
+  struct {
+    const char *name;
+    const unsigned char *code;
+    unsigned length;
+  } programs[] = {
+      {"DXC's", dxil_cs_gather_sm60, dxil_cs_gather_sm60_len},
+      {"undef offsets", dxil_cs_crafted_gather_undef,
+       dxil_cs_crafted_gather_undef_len},
+  };
+  for (auto &p : programs) {
+    std::vector<UINT> words(16 * 16, 0xdeadbeef);
+    bool made = run_gather_cs(device, T, p.code, p.length, words);
+    CHECK(T, made);
+    if (!made)
+      continue;
+    UINT wrong = 0;
+    for (INT id = 0; id < 16; id++) {
+      INT x = id & 3, y = id >> 2;
+      struct {
+        UINT channel;
+        INT dx, dy;
+      } gathers[4] = {{0, 0, 0}, {1, -1, 0}, {2, 1, 1}, {y & 1 ? 3u : 0u, 0, 0}};
+      for (UINT g = 0; g < 4; g++) {
+        INT i = x + gathers[g].dx, j = y + gathers[g].dy;
+        UINT c = gathers[g].channel;
+        const float expected[4] = {texel(c, i, j + 1), texel(c, i + 1, j + 1),
+                                   texel(c, i + 1, j), texel(c, i, j)};
+        for (UINT k = 0; k < 4; k++) {
+          float got;
+          memcpy(&got, &words[id * 16 + g * 4 + k], 4);
+          wrong += got != expected[k];
+        }
+      }
+    }
+    printf("[INFO] %s: %s, %u of 256 words wrong\n", T, p.name, wrong);
+    CHECK(T, wrong == 0);
+  }
+}
+
 static bool draw_with_ps(ID3D12Device *device, const char *T,
                          const unsigned char *ps, unsigned length,
                          UINT *pixel, const unsigned char *vs = nullptr,
@@ -1885,6 +2097,7 @@ int main() {
   test_uav_counters(device);
   test_cbv_within_its_size(device);
   test_dxil_crafted_declarations(device);
+  test_gather_offsets(device);
   test_unread_ps_input(device);
   test_denorm_modes(device);
   test_shader_model_61_inputs(device);

@@ -2174,10 +2174,17 @@ Converter::EmitGather(const CallInst &Call, uint32_t OpId) {
   auto C3 = Get(Call.getArgOperand(6));
   if (!C3)
     return C3.takeError();
-  auto O0 = Get(Call.getArgOperand(7));
+  // An offset the shader leaves out is undef in DXIL and 0 in D3D. Metal's compiler crashes on a gather with an undef
+  // offset.
+  auto OffsetPart = [this, &Call](unsigned Index) -> llvm::Expected<llvm::Value *> {
+    if (isa<UndefValue>(Call.getArgOperand(Index)))
+      return ir.getInt32(0);
+    return Get(Call.getArgOperand(Index));
+  };
+  auto O0 = OffsetPart(7);
   if (!O0)
     return O0.takeError();
-  auto O1 = Get(Call.getArgOperand(8));
+  auto O1 = OffsetPart(8);
   if (!O1)
     return O1.takeError();
   auto Component = Get(Call.getArgOperand(9));

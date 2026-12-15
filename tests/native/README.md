@@ -124,6 +124,12 @@ to one:
   `cs_raw_sm62`, runs. `dxil_assemble.cpp`, built against DXMT's LLVM,
   prints a container's program (`--dis`) and makes a container of a
   program's text;
+- gathers from `cs_gather_sm60.hlsl` over a 4x4 texture and a sampler in
+  tables: without an offset, with a constant one, with one from root
+  constants and under a branch, each returning the four texels around its
+  corner, clamped. `cs_crafted_gather_undef.ll` is the same program with the
+  offsets it leaves out undef, as DXIL compilers other than DXC emit them;
+  Metal's compiler crashed on the gather DXMT made of it;
 - 6.1's pixel shader inputs from `ps_sm61.hlsl`: SV_ViewID drawing as 0, as
   no pipeline has view instancing, and SV_Barycentrics and
   GetAttributeAtVertex, which the device does not offer, making no pipeline
