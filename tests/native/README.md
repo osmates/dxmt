@@ -7,25 +7,43 @@ copy, so the same binary runs on macOS and on the headless Apple platforms
 runs are diffable across platforms; the `[CRC]` lines are the rendered-image
 checksums to compare.  Exit code is the number of failures.
 
-Covers: device creation + feature levels, CheckFormatSupport,
-buffer/texture round-trips (DEFAULT/DYNAMIC/IMMUTABLE/STAGING, mips, partial
-copies), staging textures made and freed in turn on reused Metal buffers, draw (basic / deferred-context / cbuffer / textured / instanced),
-depth test, additive blending, 4x MSAA resolve, compute (structured buffer +
-raw-view atomics), the code DXMT links into a program of its own (a geometry
-shader, a hull and domain shader pair, msad4 against its definition, and a 4x
-texture's sample positions), EVENT + OCCLUSION queries,
-ID3D11Fence with dxmt_event_*,
-sRGB render targets, input layouts and stream output refused for a
-container longer than the length passed with it, an input slot past 31 or a
-fifth stride, buffer updates, copies and structure counts dropped whole when
-their range leaves the buffer, and BC1 through every upload path (IMMUTABLE initial
-data, UpdateSubresource, staging copy -- including one written after being
-recorded on a deferred context -- DYNAMIC initial data / Map(DISCARD) on the
-immediate and deferred contexts, the R32G32_UINT reinterpret-alias upload,
-staging-to-staging copies, and the FORMAT_SUPPORT2 mask).  All BC tests run
-against hardware BC or CPU emulation, whichever the device has;
-`DXMT_FORCE_BC_EMULATION=1` forces the emulated path on capable devices and
-must produce CRC-identical images.
+Covers:
+
+- device creation, feature levels and CheckFormatSupport;
+- buffer and texture round trips (DEFAULT, DYNAMIC, IMMUTABLE, STAGING, mips,
+  partial copies), and staging textures made and freed in turn on reused
+  Metal buffers;
+- draws (basic, deferred context, cbuffer, textured, instanced), depth test,
+  additive blending, 4x MSAA resolve and sRGB render targets;
+- compute (structured buffer and raw-view atomics);
+- the code DXMT links into a program of its own: a geometry shader, a hull
+  and domain shader pair, msad4 against its definition, and a 4x texture's
+  sample positions;
+- EVENT and OCCLUSION queries, and ID3D11Fence with `dxmt_event_*`;
+- input layouts and stream output refused for a container longer than the
+  length passed with it, an input slot past 31 or a fifth stride;
+- buffer updates, copies and structure counts dropped whole when their range
+  leaves the buffer;
+- BC1 through every upload path: IMMUTABLE initial data, UpdateSubresource,
+  staging copies (one written after being recorded on a deferred context
+  too), DYNAMIC initial data and Map(DISCARD) on the immediate and deferred
+  contexts, the R32G32_UINT alias upload, staging-to-staging copies, and the
+  FORMAT_SUPPORT2 mask. These run on hardware BC or CPU emulation, whichever
+  the device has; `DXMT_FORCE_BC_EMULATION=1` forces the emulated path and
+  must give CRC-identical images;
+- calls with nothing behind them (tiled resources, a resolve of integers, a
+  command list executed on a deferred context, `IDXGIDevice::CreateSurface`,
+  a swap chain for a window): each is left out and counted in
+  `dxmt_unsupported_calls`, and the context goes on. Copies between a buffer
+  and a texture change neither, a bad usage is E_INVALIDARG, and Map on
+  DEFAULT resources is not claimed;
+- views: a buffer view is cut at its buffer's end and refused from there on,
+  by an offset that wraps 32 bits too, and in a format no texel buffer has; a
+  3D target's planes are held to its level; and every DXGI format as each
+  kind of view of a colour and of a depth texture is made and cleared, or
+  refused. Metal ends the process on a view it cannot make;
+- `ClearView` on typed, raw and structured buffer UAVs clears the view's 16
+  words, or the 4 a rect names from the view's start.
 
 R8G8_B8G8 and G8R8_G8B8 are checked in D3D's layout, two bytes a texel in
 pairs of four bytes: UpdateSubresource of the whole texture, of a box and
@@ -55,6 +73,7 @@ both only run on Windows.
 ```
 clang++ -std=c++20 -O1 \
   -I../../include/native/windows -I../../include/native/directx \
+  -I../../subprojects/directx-native/include \
   d3d11_test.cpp -o d3d11_test \
   -L../../build-native/src/dxmt-native -ldxmt-native \
   -Wl,-rpath,$PWD/../../build-native/src/dxmt-native
@@ -75,10 +94,9 @@ watchdog-killed, reboot the device (`pymobiledevice3 diagnostics restart`).
 
 ## Direct3D 12
 
-`d3d12_test.cpp` needs a library built with `-Denable_d3d12=true`, and
-directx-native's headers, which Meson's setup fetches.  It checks what a
-Windows guest's driver needs from DXMT's Direct3D 12 when an embedder hands it
-to one:
+`d3d12_test.cpp` needs a library built with `-Denable_d3d12=true`.  It checks
+what a Windows guest's driver needs from DXMT's Direct3D 12 when an embedder
+hands it to one:
 
 - `D3D12_FEATURE_D3D12_OPTIONS1`: wave operations offered at Apple GPUs' 32
   lanes, and lane counts that Windows' runtime takes, which it refuses below 4
@@ -252,9 +270,11 @@ to one:
   word and 2 bytes in from the start are skipped. Without the check the
   last word reads 0x33333311 and two other words change;
 - `ClearUnorderedAccessViewUint` on a view of words 16 to 31, typed and
-  raw, with a rect over the whole buffer and one starting before it: only
-  the view's words are cleared. Without the clip the clear covers words 0
-  to 63, or 0 to 19;
+  raw: a rect over the whole buffer, or starting before it, clears those
+  words, and one of elements 2 to 5 clears words 18 to 21;
+- clears far into a 2 GiB buffer: 16 words at 2 GiB through a raw view, the
+  last 16 of the 2^28 texels Metal's texel buffers have through a typed one,
+  and none through a typed view past them, which is null;
 - two threads executing a list and signalling a fence of their own 3000
   times each on one queue the GPU waits on, so both meet it full and race
   for each slot it frees: every signal lands once the wait ends. With the
@@ -266,14 +286,39 @@ to one:
 - views Metal cannot make of a 64x32 texture of 3 levels and 4 slices
   (levels or slices past its end, none of them, a 3D view, a cube view of a
   non-square texture) are written null, for SRVs, UAVs and RTVs, and a view
-  inside it still clears; resolves from a single-sampled texture, into a
-  multisampled one or into one of another size are left out of the list.
-  Each of these fails Metal's assertion without the check.
+  inside it still clears;
+- view fields past the bits Metal's view has for them (level 16, slice 4096,
+  4097 slices), formats of another texel size and blocks: a clear through
+  each changes nothing, while a slice count of -1 clears the slices from the
+  first one on and no others;
+- a 3D target's planes, read back plane by plane: 2 to 4 of 8, the rest from
+  plane 6, and the rest from plane 1 of the second level clear those planes;
+  a range past the level's last plane, or of none, clears nothing;
+- every DXGI format as an SRV, UAV, RTV or DSV of 25 textures and a buffer,
+  each cleared as integers and as floats where it can be, ends with every
+  list run. Metal ends the process on a view it cannot make;
+- resolves from a single-sampled texture, into a multisampled one or into one
+  of another size are left out of the list;
+- `ResolveSubresourceRegion`, read back texel by texel: a 32x16 region lands
+  at (16, 8) and nowhere else, no region resolves the whole, and a region past
+  the end, the minimum of the samples and integers are left out;
+- a draw from a vertex buffer through a bundle gives the pixel it gives on the
+  list, the bundle reset right after `ExecuteBundle`. A bundle still recording, one whose
+  `Close` failed for a call bundles do not have, a direct list, and none at
+  all are left out, and a queue does not run a bundle;
+- calls Metal has nothing for, on a list that still runs: predication by a
+  buffer, `AtomicCopyBufferUINT` and `UINT64`, view instance masks, sample
+  positions, tiles, copies between two buffers with `CopyTextureRegion`,
+  render target views of a buffer or of a second plane, and swap chains for a
+  window. Each counts in `dxmt_unsupported_calls` under its kind;
+- `CheckFeatureSupport` claims no tiled, video, overlay or logic-op format
+  support, each of the formats it gives as render targets makes one, BC7 is
+  sampled only, and integers do not resolve.
 
 The handle, heap, root signature, allocator, box, `WriteBufferImmediate`,
-clear, queue, fence, view and resolve cases run each in a process of their
-own (`d3d12_test --only <name>`), so one that crashes the library counts as
-a failure and the rest still run.
+clear, queue, fence, view, resolve, bundle and unsupported call cases run
+each in a process of their own (`d3d12_test --only <name>`), so one that
+crashes the library counts as a failure and the rest still run.
 
 Its DXIL shaders are compiled offline with dxc and embedded (`shaders_dxil.h`,
 regenerate with `xxd -n dxil_<name> -i <name>.cso`, the command line is at the

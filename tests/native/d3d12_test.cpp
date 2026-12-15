@@ -2,6 +2,7 @@
 #include <windows.h>
 #include <d3d11.h>
 #include <d3d12.h>
+#include <dxgi1_2.h>
 
 #include <directx-native/dxn_shared.h>
 
@@ -2377,7 +2378,8 @@ static bool draw_with_ps(ID3D12Device *device, const char *T,
                          const float (*vertices)[8] = nullptr,
                          D3D12_SHADER_BYTECODE gs = {},
                          D3D12_SHADER_BYTECODE hs = {},
-                         D3D12_SHADER_BYTECODE ds = {}) {
+                         D3D12_SHADER_BYTECODE ds = {},
+                         bool in_bundle = false) {
   D3D12_ROOT_SIGNATURE_DESC rsd = {};
   ID3DBlob *blob = nullptr;
   ID3D12RootSignature *rs = nullptr;
@@ -2486,18 +2488,42 @@ static bool draw_with_ps(ID3D12Device *device, const char *T,
     D3D12_RECT scissor = {0, 0, 4, 4};
     list->RSSetViewports(1, &viewport);
     list->RSSetScissorRects(1, &scissor);
-    list->SetGraphicsRootSignature(rs);
-    list->SetPipelineState(pso);
-    list->IASetPrimitiveTopology(
+    ID3D12CommandAllocator *bundle_allocator = nullptr;
+    ID3D12GraphicsCommandList *bundle = nullptr;
+    if (in_bundle) {
+      device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_BUNDLE,
+                                     __uuidof(ID3D12CommandAllocator),
+                                     (void **)&bundle_allocator);
+      if (bundle_allocator)
+        device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_BUNDLE,
+                                  bundle_allocator, pso,
+                                  __uuidof(ID3D12GraphicsCommandList),
+                                  (void **)&bundle);
+      CHECK(T, bundle != nullptr);
+    }
+    auto *recorder = bundle ? bundle : list;
+    recorder->SetGraphicsRootSignature(rs);
+    if (!bundle)
+      recorder->SetPipelineState(pso);
+    recorder->IASetPrimitiveTopology(
         hs.pShaderBytecode ? D3D_PRIMITIVE_TOPOLOGY_3_CONTROL_POINT_PATCHLIST
                            : D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
     if (vertex_buffer) {
       D3D12_VERTEX_BUFFER_VIEW view = {vertex_buffer->GetGPUVirtualAddress(),
                                        4 * sizeof(*vertices),
                                        sizeof(*vertices)};
-      list->IASetVertexBuffers(0, 1, &view);
+      recorder->IASetVertexBuffers(0, 1, &view);
     }
-    list->DrawInstanced(hs.pShaderBytecode ? 3 : 4, 1, 0, 0);
+    recorder->DrawInstanced(hs.pShaderBytecode ? 3 : 4, 1, 0, 0);
+    if (bundle) {
+      CHECK(T, bundle->GetType() == D3D12_COMMAND_LIST_TYPE_BUNDLE);
+      CHECK(T, SUCCEEDED(bundle->Close()));
+      list->ExecuteBundle(bundle);
+      // What it recorded is the list's now.
+      CHECK(T, SUCCEEDED(bundle->Reset(bundle_allocator, nullptr)));
+      bundle->Release();
+      bundle_allocator->Release();
+    }
     D3D12_RESOURCE_BARRIER barrier = {};
     barrier.Transition.pResource = target;
     barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
@@ -2851,28 +2877,30 @@ with_texcoord_inputs(const unsigned char *container, unsigned length) {
   return out;
 }
 
+// A quad over the whole target, each vertex 0xff669933.
+static const float kColourQuad[4][8] = {{-1, 1, 0, 1, 0.2f, 0.6f, 0.4f, 1},
+                                        {1, 1, 0, 1, 0.2f, 0.6f, 0.4f, 1},
+                                        {-1, -1, 0, 1, 0.2f, 0.6f, 0.4f, 1},
+                                        {1, -1, 0, 1, 0.2f, 0.6f, 0.4f, 1}};
+
 // Inputs and outputs whose usage masks name x alone while the programs read
 // and write all four components, as Mesa's compiler gives its inputs': from a
 // vertex buffer, between the shaders, with a geometry shader or a hull and
 // domain shader too, through patch constants, SV_Position and SV_Target.
 static void test_signature_usage_masks(ID3D12Device *device) {
   const char *T = "signature_usage_masks";
-  const float vertices[4][8] = {{-1, 1, 0, 1, 0.2f, 0.6f, 0.4f, 1},
-                                {1, 1, 0, 1, 0.2f, 0.6f, 0.4f, 1},
-                                {-1, -1, 0, 1, 0.2f, 0.6f, 0.4f, 1},
-                                {1, -1, 0, 1, 0.2f, 0.6f, 0.4f, 1}};
   auto vs = with_texcoord_inputs(dxil_vs_crafted_usage_mask,
                                  dxil_vs_crafted_usage_mask_len);
   UINT pixel = 0;
   CHECK(T, draw_with_ps(device, T, dxil_ps_crafted_usage_mask,
                         dxil_ps_crafted_usage_mask_len, &pixel, vs.data(),
-                        vs.size(), vertices));
+                        vs.size(), kColourQuad));
   printf("[INFO] %s: pixel 0x%08x\n", T, pixel);
   CHECK(T, pixel == 0xff669933);
   pixel = 0;
   CHECK(T, draw_with_ps(device, T, dxil_ps_crafted_usage_mask,
                         dxil_ps_crafted_usage_mask_len, &pixel, vs.data(),
-                        vs.size(), vertices,
+                        vs.size(), kColourQuad,
                         {dxil_gs_crafted_usage_mask,
                          dxil_gs_crafted_usage_mask_len}));
   printf("[INFO] %s: with a geometry shader, pixel 0x%08x\n", T, pixel);
@@ -3863,7 +3891,7 @@ static void test_write_buffer_immediate_bounds(ID3D12Device *device) {
   buffer->Release();
 }
 
-// A rect past a buffer view clears only the view, whatever the rect.
+// A rect is relative to the view it clears, and clipped to it.
 static void test_clear_uav_rect_within_view(ID3D12Device *device) {
   const char *T = "clear_uav_rect_within_view";
   ID3D12Resource *buffer =
@@ -3876,10 +3904,13 @@ static void test_clear_uav_rect_within_view(ID3D12Device *device) {
       const char *name;
       bool raw;
       D3D12_RECT rect;
+      UINT first, last;
     } cases[] = {
-        {"typed, rect over the whole buffer", false, {0, 0, 64, 1}},
-        {"typed, rect from before the buffer", false, {-8, -8, 20, 4}},
-        {"raw, rect over the whole buffer", true, {0, 0, 64, 1}},
+        {"typed, rect over the whole buffer", false, {0, 0, 64, 1}, 16, 31},
+        {"typed, rect from before the buffer", false, {-8, -8, 20, 4}, 16, 31},
+        {"typed, rect inside the view", false, {2, 0, 6, 1}, 18, 21},
+        {"raw, rect over the whole buffer", true, {0, 0, 64, 1}, 16, 31},
+        {"raw, rect inside the view", true, {2, 0, 6, 1}, 18, 21},
     };
     for (auto &c : cases) {
       D3D12_UNORDERED_ACCESS_VIEW_DESC ud = {};
@@ -3901,17 +3932,17 @@ static void test_clear_uav_rect_within_view(ID3D12Device *device) {
       CHECK(T, ran);
       if (!ran)
         continue;
-      UINT outside = 0, inside = 0, first = 64, last = 0;
+      UINT wrong = 0, first = 64, last = 0;
       for (UINT i = 0; i < 64; i++) {
-        if (words[i] != 7)
-          continue;
-        first = std::min(first, i);
-        last = i;
-        (i >= 16 && i < 32 ? inside : outside)++;
+        const bool cleared = words[i] == 7;
+        wrong += cleared != (i >= c.first && i <= c.last);
+        if (cleared) {
+          first = std::min(first, i);
+          last = i;
+        }
       }
-      printf("[INFO] %s: %s, words %u..%u cleared, %u outside the view\n", T, c.name, first, last, outside);
-      CHECK(T, outside == 0);
-      CHECK(T, inside > 0);
+      printf("[INFO] %s: %s, words %u..%u cleared\n", T, c.name, first, last);
+      CHECK(T, wrong == 0);
     }
   }
   for (IUnknown *object : {(IUnknown *)visible, (IUnknown *)cpu, (IUnknown *)buffer})
@@ -4300,6 +4331,638 @@ static void test_resolve_refused(ID3D12Device *device) {
       object->Release();
 }
 
+// Whether `run` asked for something DXMT does not do, which it counts.
+template <typename F> static bool unsupported(uint32_t kind, F run) {
+  const uint64_t before = dxmt_unsupported_calls(kind);
+  run();
+  return dxmt_unsupported_calls(kind) > before;
+}
+
+// The first texel of each row of one subresource of `texture`, from a
+// readback buffer, after `record`. Words, so 32-bit formats only.
+template <typename F>
+static bool texels_after(ID3D12Device *device, ID3D12Resource *texture, UINT subresource, F record,
+                         std::vector<UINT> &texels) {
+  D3D12_RESOURCE_DESC desc = texture->GetDesc();
+  D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint = {};
+  UINT rows = 0;
+  UINT64 row_size = 0, total = 0;
+  device->GetCopyableFootprints(&desc, subresource, 1, 0, &footprint, &rows, &row_size, &total);
+  OneList one(device);
+  ID3D12Resource *back = make_buffer(device, D3D12_HEAP_TYPE_READBACK, total);
+  bool done = false;
+  if (one.ok() && back) {
+    record(one.list);
+    D3D12_TEXTURE_COPY_LOCATION from = {}, to = {};
+    from.pResource = texture;
+    from.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    from.SubresourceIndex = subresource;
+    to.pResource = back;
+    to.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    to.PlacedFootprint = footprint;
+    one.list->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+    void *mapped = nullptr;
+    D3D12_RANGE whole = {0, (SIZE_T)total};
+    if (one.run() && SUCCEEDED(back->Map(0, &whole, &mapped)) && mapped) {
+      const auto &f = footprint.Footprint;
+      texels.clear();
+      for (UINT z = 0; z < f.Depth; z++)
+        for (UINT y = 0; y < rows; y++)
+          for (UINT x = 0; x < f.Width; x++) {
+            UINT texel;
+            memcpy(&texel, (const char *)mapped + ((z * rows + y) * (SIZE_T)f.RowPitch) + x * 4, 4);
+            texels.push_back(texel);
+          }
+      back->Unmap(0, nullptr);
+      done = true;
+    }
+  }
+  if (back)
+    back->Release();
+  return done;
+}
+
+static const float kRed[4] = {1, 0, 0, 1}, kGreen[4] = {0, 1, 0, 1};
+static const UINT kRedTexel = 0xff0000ff, kGreenTexel = 0xff00ff00;
+
+// Calls Metal has nothing for are left out and counted, and the list they were
+// recorded in still runs.
+static void test_unsupported_calls(ID3D12Device *device) {
+  const char *T = "unsupported_calls";
+  ID3D12Resource *buffer = make_buffer(device, D3D12_HEAP_TYPE_DEFAULT, 65536);
+  ID3D12Resource *texture = make_texture(device, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+  auto *targets = make_heap(device, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, false);
+  OneList one(device);
+  ID3D12GraphicsCommandList2 *list = nullptr;
+  if (one.ok())
+    one.list->QueryInterface(__uuidof(ID3D12GraphicsCommandList2), (void **)&list);
+  CHECK(T, buffer && texture && targets && list);
+  if (buffer && texture && targets && list) {
+    CHECK(T, unsupported(DXMT_UNSUPPORTED_PREDICATION,
+                         [&] { list->SetPredication(buffer, 0, D3D12_PREDICATION_OP_EQUAL_ZERO); }));
+    CHECK(T, !unsupported(DXMT_UNSUPPORTED_ANY,
+                          [&] { list->SetPredication(nullptr, 0, D3D12_PREDICATION_OP_EQUAL_ZERO); }));
+    CHECK(T, unsupported(DXMT_UNSUPPORTED_ATOMIC_COPY,
+                         [&] { list->AtomicCopyBufferUINT(buffer, 0, buffer, 4, 0, nullptr, nullptr); }));
+    CHECK(T, unsupported(DXMT_UNSUPPORTED_ATOMIC_COPY,
+                         [&] { list->AtomicCopyBufferUINT64(buffer, 0, buffer, 8, 0, nullptr, nullptr); }));
+    CHECK(T, unsupported(DXMT_UNSUPPORTED_VIEW_INSTANCING, [&] { list->SetViewInstanceMask(3); }));
+    D3D12_SAMPLE_POSITION positions[4] = {{-4, -4}, {4, -4}, {-4, 4}, {4, 4}};
+    CHECK(T, unsupported(DXMT_UNSUPPORTED_SAMPLE_POSITIONS, [&] { list->SetSamplePositions(4, 1, positions); }));
+    CHECK(T, !unsupported(DXMT_UNSUPPORTED_ANY, [&] { list->SetSamplePositions(0, 0, nullptr); }));
+    D3D12_TILED_RESOURCE_COORDINATE tile = {};
+    D3D12_TILE_REGION_SIZE region = {1};
+    CHECK(T, unsupported(DXMT_UNSUPPORTED_TILES, [&] {
+            list->CopyTiles(texture, &tile, &region, buffer, 0, D3D12_TILE_COPY_FLAG_NONE);
+          }));
+    D3D12_TEXTURE_COPY_LOCATION from = {}, to = {};
+    from.pResource = to.pResource = buffer;
+    from.Type = to.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    from.PlacedFootprint.Footprint = to.PlacedFootprint.Footprint = {DXGI_FORMAT_R8G8B8A8_UNORM, 4, 4, 1, 256};
+    to.PlacedFootprint.Offset = 4096;
+    CHECK(T, unsupported(DXMT_UNSUPPORTED_COPY, [&] { list->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr); }));
+    CHECK(T, !unsupported(DXMT_UNSUPPORTED_ANY, [&] {
+            list->SetMarker(0, "marker", 7);
+            list->BeginEvent(0, "event", 6);
+            list->EndEvent();
+          }));
+    CHECK(T, unsupported(DXMT_UNSUPPORTED_TILES, [&] {
+            one.queue->UpdateTileMappings(texture, 1, &tile, &region, nullptr, 0, nullptr, nullptr, nullptr,
+                                          D3D12_TILE_MAPPING_FLAG_NONE);
+          }));
+    CHECK(T, unsupported(DXMT_UNSUPPORTED_TILES, [&] {
+            one.queue->CopyTileMappings(texture, &tile, texture, &tile, &region, D3D12_TILE_MAPPING_FLAG_NONE);
+          }));
+    UINT tiles = 1, subresources = 1;
+    D3D12_PACKED_MIP_INFO packed = {1, 1, 1, 1};
+    D3D12_TILE_SHAPE shape = {1, 1, 1};
+    D3D12_SUBRESOURCE_TILING tiling = {};
+    CHECK(T, unsupported(DXMT_UNSUPPORTED_TILES, [&] {
+            device->GetResourceTiling(texture, &tiles, &packed, &shape, &subresources, 0, &tiling);
+          }));
+    CHECK(T, !tiles && !subresources && !packed.NumTilesForPackedMips && !shape.WidthInTexels);
+
+    const auto target = targets->GetCPUDescriptorHandleForHeapStart();
+    D3D12_RENDER_TARGET_VIEW_DESC rtv = {};
+    rtv.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    rtv.ViewDimension = D3D12_RTV_DIMENSION_BUFFER;
+    rtv.Buffer.NumElements = 16;
+    CHECK(T, unsupported(DXMT_UNSUPPORTED_RENDER_TARGET_VIEW,
+                         [&] { device->CreateRenderTargetView(buffer, &rtv, target); }));
+    rtv.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
+    rtv.Texture2D = {0, 1};
+    CHECK(T, unsupported(DXMT_UNSUPPORTED_RENDER_TARGET_VIEW,
+                         [&] { device->CreateRenderTargetView(texture, &rtv, target); }));
+    rtv.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DARRAY;
+    rtv.Texture2DArray = {0, 0, 1, 1};
+    CHECK(T, unsupported(DXMT_UNSUPPORTED_RENDER_TARGET_VIEW,
+                         [&] { device->CreateRenderTargetView(texture, &rtv, target); }));
+    list->ClearRenderTargetView(target, kRed, 0, nullptr);
+
+    IDXGIFactory2 *factory = nullptr;
+    CreateDXGIFactory1(__uuidof(IDXGIFactory2), (void **)&factory);
+    CHECK(T, factory != nullptr);
+    if (factory) {
+      DXGI_SWAP_CHAIN_DESC1 sd = {};
+      sd.Width = sd.Height = 64;
+      sd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+      sd.SampleDesc.Count = 1;
+      sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+      sd.BufferCount = 2;
+      sd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+      for (HWND window : {(HWND)0, (HWND)kRandomHandle}) {
+        IDXGISwapChain1 *chain = nullptr;
+        HRESULT hr = factory->CreateSwapChainForHwnd(one.queue, window, &sd, nullptr, nullptr, &chain);
+        printf("[INFO] %s: swap chain for window %p, 0x%08x\n", T, (void *)window, (unsigned)hr);
+        CHECK(T, FAILED(hr) && !chain);
+      }
+      factory->Release();
+    }
+    list->Release();
+    CHECK(T, one.run());
+  }
+  for (IUnknown *object : {(IUnknown *)targets, (IUnknown *)texture, (IUnknown *)buffer})
+    if (object)
+      object->Release();
+}
+
+// A bundle's draw lands in the list that executes it. One that records a call
+// bundles cannot make, is still recording, or is no bundle is left out.
+static void test_bundle(ID3D12Device *device) {
+  const char *T = "bundle";
+  UINT pixel = 0;
+  auto vs = with_texcoord_inputs(dxil_vs_crafted_usage_mask, dxil_vs_crafted_usage_mask_len);
+  CHECK(T, draw_with_ps(device, T, dxil_ps_crafted_usage_mask, dxil_ps_crafted_usage_mask_len, &pixel, vs.data(),
+                        vs.size(), kColourQuad, {}, {}, {}, true));
+  printf("[INFO] %s: pixel 0x%08x\n", T, pixel);
+  CHECK(T, pixel == 0xff669933);
+
+  ID3D12CommandAllocator *allocator = nullptr;
+  ID3D12GraphicsCommandList *bundle = nullptr;
+  device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_BUNDLE, __uuidof(ID3D12CommandAllocator),
+                                 (void **)&allocator);
+  if (allocator)
+    device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_BUNDLE, allocator, nullptr,
+                              __uuidof(ID3D12GraphicsCommandList), (void **)&bundle);
+  ID3D12Resource *buffer = make_buffer(device, D3D12_HEAP_TYPE_DEFAULT, 256);
+  OneList one(device), other(device);
+  CHECK(T, bundle && buffer && one.ok() && other.ok());
+  if (bundle && buffer && one.ok() && other.ok()) {
+    auto declined = [&](ID3D12GraphicsCommandList *what) {
+      return unsupported(DXMT_UNSUPPORTED_BUNDLE, [&] { one.list->ExecuteBundle(what); });
+    };
+    CHECK(T, declined(bundle));
+    CHECK(T, declined(nullptr));
+    CHECK(T, declined(other.list));
+    CHECK(T, declined(one.list));
+    CHECK(T, unsupported(DXMT_UNSUPPORTED_BUNDLE, [&] { bundle->CopyBufferRegion(buffer, 0, buffer, 128, 64); }));
+    CHECK(T, FAILED(bundle->Close()));
+    CHECK(T, declined(bundle));
+    CHECK(T, SUCCEEDED(bundle->Reset(allocator, nullptr)));
+    CHECK(T, SUCCEEDED(bundle->Close()));
+    CHECK(T, FAILED(bundle->Close()));
+    CHECK(T, !declined(bundle));
+    // A queue takes no bundle.
+    ID3D12CommandList *lists[] = {bundle};
+    one.queue->ExecuteCommandLists(1, lists);
+    CHECK(T, one.run());
+  }
+  for (IUnknown *object : {(IUnknown *)buffer, (IUnknown *)bundle, (IUnknown *)allocator})
+    if (object)
+      object->Release();
+}
+
+// A region lands where the call puts it. A region past the end, a minimum and
+// integers, which Metal does not average, are left out.
+static void test_resolve_region(ID3D12Device *device) {
+  const char *T = "resolve_region";
+  const auto flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+  auto *multi = make_texture_array(device, 64, 64, 1, 1, 4, flags);
+  auto *single = make_texture_array(device, 64, 64, 1, 1, 1, flags);
+  auto *targets = make_heap(device, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 2, false);
+  CHECK(T, multi && single && targets);
+  if (multi && single && targets) {
+    const auto from = targets->GetCPUDescriptorHandleForHeapStart();
+    const auto to = at(device, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, from, 1);
+    device->CreateRenderTargetView(multi, nullptr, from);
+    device->CreateRenderTargetView(single, nullptr, to);
+    struct Case {
+      const char *name;
+      UINT x, y;
+      D3D12_RECT rect;
+      bool has_rect;
+      D3D12_RESOLVE_MODE mode;
+      DXGI_FORMAT format;
+      UINT left, top, right, bottom;
+    } cases[] = {
+        {"a region", 16, 8, {4, 4, 36, 20}, true, D3D12_RESOLVE_MODE_AVERAGE, DXGI_FORMAT_R8G8B8A8_UNORM, 16, 8, 48, 24},
+        {"the whole", 0, 0, {}, false, D3D12_RESOLVE_MODE_AVERAGE, DXGI_FORMAT_R8G8B8A8_UNORM, 0, 0, 64, 64},
+        {"past the end", 48, 0, {0, 0, 32, 32}, true, D3D12_RESOLVE_MODE_AVERAGE, DXGI_FORMAT_R8G8B8A8_UNORM, 0, 0, 0,
+         0},
+        {"the minimum", 0, 0, {}, false, D3D12_RESOLVE_MODE_MIN, DXGI_FORMAT_R8G8B8A8_UNORM, 0, 0, 0, 0},
+        {"integers", 0, 0, {}, false, D3D12_RESOLVE_MODE_AVERAGE, DXGI_FORMAT_R8G8B8A8_UINT, 0, 0, 0, 0},
+    };
+    for (auto &c : cases) {
+      std::vector<UINT> texels;
+      const uint64_t before = dxmt_unsupported_calls(DXMT_UNSUPPORTED_RESOLVE);
+      bool ran = texels_after(device, single, 0, [&](ID3D12GraphicsCommandList *list) {
+        list->ClearRenderTargetView(from, kGreen, 0, nullptr);
+        list->ClearRenderTargetView(to, kRed, 0, nullptr);
+        ID3D12GraphicsCommandList1 *list1 = nullptr;
+        if (FAILED(list->QueryInterface(__uuidof(ID3D12GraphicsCommandList1), (void **)&list1)))
+          return;
+        D3D12_RECT rect = c.rect;
+        list1->ResolveSubresourceRegion(single, 0, c.x, c.y, multi, 0, c.has_rect ? &rect : nullptr, c.format, c.mode);
+        list1->Release();
+      }, texels);
+      CHECK(T, ran && texels.size() == 64 * 64);
+      if (!ran || texels.size() != 64 * 64)
+        continue;
+      UINT wrong = 0, resolved = 0;
+      for (UINT y = 0; y < 64; y++)
+        for (UINT x = 0; x < 64; x++) {
+          const bool in = x >= c.left && x < c.right && y >= c.top && y < c.bottom;
+          wrong += texels[y * 64 + x] != (in ? kGreenTexel : kRedTexel);
+          resolved += texels[y * 64 + x] == kGreenTexel;
+        }
+      printf("[INFO] %s: %s, %u texels resolved, %u wrong\n", T, c.name, resolved, wrong);
+      CHECK(T, wrong == 0);
+      CHECK(T, (dxmt_unsupported_calls(DXMT_UNSUPPORTED_RESOLVE) > before) == !c.right);
+    }
+  }
+  for (IUnknown *object : {(IUnknown *)targets, (IUnknown *)single, (IUnknown *)multi})
+    if (object)
+      object->Release();
+}
+
+// View fields too wide for the bits a packed view key has, slices counted from
+// the first one, and formats Metal casts to nothing: a clear through each view
+// changes what D3D12 says and no more.
+static void test_texture_view_fields(ID3D12Device *device) {
+  const char *T = "texture_view_fields";
+  auto *texture = make_texture_array(device, 16, 16, 4, 3, 1,
+                                     D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET |
+                                         D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+  auto *targets = make_heap(device, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 2, false);
+  auto *cpu = make_heap(device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1, false);
+  auto *visible = make_heap(device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1, true);
+  CHECK(T, texture && targets && cpu && visible);
+  if (texture && targets && cpu && visible) {
+    const auto whole = targets->GetCPUDescriptorHandleForHeapStart();
+    const auto view = at(device, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, whole, 1);
+    struct Case {
+      const char *name;
+      DXGI_FORMAT format;
+      D3D12_TEX2D_ARRAY_RTV range;
+      // The slices of level 0 it clears.
+      UINT first, count;
+    } cases[] = {
+        {"level 16", DXGI_FORMAT_R8G8B8A8_UNORM, {16, 0, 4, 0}, 0, 0},
+        {"slice 4096", DXGI_FORMAT_R8G8B8A8_UNORM, {0, 4096, 1, 0}, 0, 0},
+        {"4097 slices", DXGI_FORMAT_R8G8B8A8_UNORM, {0, 0, 4097, 0}, 0, 0},
+        {"the rest from slice 2", DXGI_FORMAT_R8G8B8A8_UNORM, {0, 2, ~0u, 0}, 2, 2},
+        {"the rest from slice 4", DXGI_FORMAT_R8G8B8A8_UNORM, {0, 4, ~0u, 0}, 0, 0},
+        {"the rest from slice 4097", DXGI_FORMAT_R8G8B8A8_UNORM, {0, 4097, ~0u, 0}, 0, 0},
+        {"128-bit texels", DXGI_FORMAT_R32G32B32A32_FLOAT, {0, 0, 4, 0}, 0, 0},
+        {"blocks", DXGI_FORMAT_BC1_UNORM, {0, 0, 4, 0}, 0, 0},
+        {"its sRGB twin", DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, {0, 1, 1, 0}, 1, 1},
+    };
+    for (auto &c : cases) {
+      UINT wrong = 0;
+      bool ran = true;
+      for (UINT slice = 0; slice < 4; slice++) {
+        std::vector<UINT> texels;
+        ran = texels_after(device, texture, slice * 3, [&](ID3D12GraphicsCommandList *list) {
+          D3D12_RENDER_TARGET_VIEW_DESC rtv = {};
+          rtv.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+          rtv.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DARRAY;
+          rtv.Texture2DArray = {0, 0, 4, 0};
+          device->CreateRenderTargetView(texture, &rtv, whole);
+          rtv.Format = c.format;
+          rtv.Texture2DArray = c.range;
+          device->CreateRenderTargetView(texture, &rtv, view);
+          list->ClearRenderTargetView(whole, kRed, 0, nullptr);
+          list->ClearRenderTargetView(view, kGreen, 0, nullptr);
+        }, texels) && texels.size() == 256 && ran;
+        const bool cleared = slice >= c.first && slice < c.first + c.count;
+        for (UINT texel : texels)
+          wrong += texel != (cleared ? kGreenTexel : kRedTexel);
+      }
+      printf("[INFO] %s: %s, %u texels wrong\n", T, c.name, wrong);
+      CHECK(T, ran && wrong == 0);
+    }
+
+    const UINT green[4] = {0, 255, 0, 255};
+    for (D3D12_TEX2D_ARRAY_UAV range : {D3D12_TEX2D_ARRAY_UAV{16, 0, 4, 0}, D3D12_TEX2D_ARRAY_UAV{0, 4096, 1, 0},
+                                        D3D12_TEX2D_ARRAY_UAV{0, 0, ~0u, 0}}) {
+      D3D12_UNORDERED_ACCESS_VIEW_DESC uav = {};
+      uav.Format = DXGI_FORMAT_R8G8B8A8_UINT;
+      uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2DARRAY;
+      uav.Texture2DArray = range;
+      device->CreateUnorderedAccessView(texture, nullptr, &uav, cpu->GetCPUDescriptorHandleForHeapStart());
+      device->CopyDescriptorsSimple(1, visible->GetCPUDescriptorHandleForHeapStart(),
+                                    cpu->GetCPUDescriptorHandleForHeapStart(), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+      std::vector<UINT> texels;
+      bool ran = texels_after(device, texture, 0, [&](ID3D12GraphicsCommandList *list) {
+        list->ClearRenderTargetView(whole, kRed, 0, nullptr);
+        list->SetDescriptorHeaps(1, &visible);
+        list->ClearUnorderedAccessViewUint(visible->GetGPUDescriptorHandleForHeapStart(),
+                                           cpu->GetCPUDescriptorHandleForHeapStart(), texture, green, 0, nullptr);
+      }, texels);
+      const UINT expected = range.MipSlice || range.FirstArraySlice ? kRedTexel : kGreenTexel;
+      CHECK(T, ran && texels.size() == 256 &&
+                   std::all_of(texels.begin(), texels.end(), [&](UINT texel) { return texel == expected; }));
+    }
+  }
+  for (IUnknown *object : {(IUnknown *)visible, (IUnknown *)cpu, (IUnknown *)targets, (IUnknown *)texture})
+    if (object)
+      object->Release();
+}
+
+// A render target view of a 3D texture's planes: those of its level and no
+// others, which Metal does not check.
+static void test_volume_target_planes(ID3D12Device *device) {
+  const char *T = "volume_target_planes";
+  D3D12_RESOURCE_DESC td = {};
+  td.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+  td.Width = td.Height = 16;
+  td.DepthOrArraySize = 8;
+  td.MipLevels = 2;
+  td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+  td.SampleDesc.Count = 1;
+  td.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+  D3D12_HEAP_PROPERTIES defaults = {D3D12_HEAP_TYPE_DEFAULT};
+  ID3D12Resource *texture = nullptr;
+  device->CreateCommittedResource(&defaults, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                  __uuidof(ID3D12Resource), (void **)&texture);
+  auto *targets = make_heap(device, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 2, false);
+  CHECK(T, texture && targets);
+  if (texture && targets) {
+    const auto whole = targets->GetCPUDescriptorHandleForHeapStart();
+    const auto view = at(device, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, whole, 1);
+    struct Case {
+      D3D12_TEX3D_RTV range;
+      UINT first, count;
+    } cases[] = {
+        {{0, 2, 3}, 2, 3},  {{0, 6, ~0u}, 6, 2}, {{1, 1, ~0u}, 1, 3}, {{0, 6, 4}, 0, 0},        {{0, 8, 1}, 0, 0},
+        {{0, 8, ~0u}, 0, 0}, {{1, 4, 1}, 0, 0},   {{0, 0, 0}, 0, 0},   {{0, 0x7fffffff, 2}, 0, 0}, {{2, 0, 1}, 0, 0},
+    };
+    for (auto &c : cases) {
+      const UINT level = c.range.MipSlice < 2 ? c.range.MipSlice : 0;
+      std::vector<UINT> texels;
+      bool ran = texels_after(device, texture, level, [&](ID3D12GraphicsCommandList *list) {
+        D3D12_RENDER_TARGET_VIEW_DESC rtv = {};
+        rtv.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        rtv.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE3D;
+        rtv.Texture3D = {level, 0, ~0u};
+        device->CreateRenderTargetView(texture, &rtv, whole);
+        rtv.Texture3D = c.range;
+        device->CreateRenderTargetView(texture, &rtv, view);
+        list->ClearRenderTargetView(whole, kRed, 0, nullptr);
+        list->ClearRenderTargetView(view, kGreen, 0, nullptr);
+      }, texels);
+      const UINT side = 16 >> level, depth = 8 >> level;
+      UINT wrong = 0;
+      for (UINT i = 0; i < texels.size(); i++) {
+        const UINT plane = i / (side * side);
+        wrong += texels[i] != (plane >= c.first && plane < c.first + c.count ? kGreenTexel : kRedTexel);
+      }
+      printf("[INFO] %s: level %u, planes %u+%d, %u texels wrong\n", T, c.range.MipSlice, c.range.FirstWSlice,
+             (int)c.range.WSize, wrong);
+      CHECK(T, ran && texels.size() == side * side * depth && wrong == 0);
+    }
+  }
+  for (IUnknown *object : {(IUnknown *)targets, (IUnknown *)texture})
+    if (object)
+      object->Release();
+}
+
+// Every DXGI format as a view of textures and a buffer of every kind Metal
+// distinguishes, made and cleared: Metal ends the process on a view it refuses,
+// so getting to the end is the test.
+static void test_every_view_format(ID3D12Device *device) {
+  const char *T = "every_view_format";
+  const auto target = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, depth = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+             write = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+  struct Case {
+    DXGI_FORMAT format;
+    D3D12_RESOURCE_FLAGS flags;
+  } cases[] = {
+      {DXGI_FORMAT_R32G32B32A32_TYPELESS, target | write}, {DXGI_FORMAT_R16G16B16A16_TYPELESS, target | write},
+      {DXGI_FORMAT_R32G32_TYPELESS, target | write},       {DXGI_FORMAT_R10G10B10A2_TYPELESS, target | write},
+      {DXGI_FORMAT_R11G11B10_FLOAT, target | write},       {DXGI_FORMAT_R8G8B8A8_TYPELESS, target | write},
+      {DXGI_FORMAT_B8G8R8A8_TYPELESS, target | write},     {DXGI_FORMAT_B8G8R8X8_TYPELESS, target},
+      {DXGI_FORMAT_R32_TYPELESS, target | write},          {DXGI_FORMAT_R32_TYPELESS, depth},
+      {DXGI_FORMAT_R32G8X24_TYPELESS, depth},              {DXGI_FORMAT_R24G8_TYPELESS, depth},
+      {DXGI_FORMAT_R16_TYPELESS, target | write},          {DXGI_FORMAT_R16_TYPELESS, depth},
+      {DXGI_FORMAT_R8G8_TYPELESS, target | write},         {DXGI_FORMAT_R8_TYPELESS, target | write},
+      {DXGI_FORMAT_R9G9B9E5_SHAREDEXP, D3D12_RESOURCE_FLAG_NONE},
+      {DXGI_FORMAT_B5G6R5_UNORM, D3D12_RESOURCE_FLAG_NONE},
+      {DXGI_FORMAT_B5G5R5A1_UNORM, D3D12_RESOURCE_FLAG_NONE},
+      {DXGI_FORMAT_B4G4R4A4_UNORM, D3D12_RESOURCE_FLAG_NONE},
+      {DXGI_FORMAT_R8G8_B8G8_UNORM, D3D12_RESOURCE_FLAG_NONE},
+      {DXGI_FORMAT_BC1_TYPELESS, D3D12_RESOURCE_FLAG_NONE},
+      {DXGI_FORMAT_BC3_TYPELESS, D3D12_RESOURCE_FLAG_NONE},
+      {DXGI_FORMAT_BC6H_TYPELESS, D3D12_RESOURCE_FLAG_NONE},
+      {DXGI_FORMAT_BC7_TYPELESS, D3D12_RESOURCE_FLAG_NONE},
+      {DXGI_FORMAT_UNKNOWN, write},
+  };
+  auto *targets = make_heap(device, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, false);
+  auto *depths = make_heap(device, D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1, false);
+  auto *cpu = make_heap(device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 2, false);
+  auto *visible = make_heap(device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 2, true);
+  CHECK(T, targets && depths && cpu && visible);
+  UINT made = 0, ended = 0;
+  for (auto &c : cases) {
+    const bool is_buffer = c.format == DXGI_FORMAT_UNKNOWN;
+    ID3D12Resource *resource = is_buffer ? make_buffer(device, D3D12_HEAP_TYPE_DEFAULT, 65536, c.flags)
+                                         : make_texture(device, c.format, c.flags);
+    OneList one(device);
+    if (!resource || !one.ok() || !visible) {
+      printf("[INFO] %s: no resource of format %u\n", T, (unsigned)c.format);
+      if (resource)
+        resource->Release();
+      continue;
+    }
+    made++;
+    one.list->SetDescriptorHeaps(1, &visible);
+    const auto rtv_at = targets->GetCPUDescriptorHandleForHeapStart();
+    const auto dsv_at = depths->GetCPUDescriptorHandleForHeapStart();
+    const auto uav_at = cpu->GetCPUDescriptorHandleForHeapStart();
+    const auto srv_at = at(device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, uav_at, 1);
+    for (UINT f = 0; f <= 191; f++) {
+      const auto format = (DXGI_FORMAT)f;
+      D3D12_SHADER_RESOURCE_VIEW_DESC srv = {};
+      srv.Format = format;
+      srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+      srv.ViewDimension = is_buffer ? D3D12_SRV_DIMENSION_BUFFER : D3D12_SRV_DIMENSION_TEXTURE2D;
+      if (is_buffer)
+        srv.Buffer.NumElements = 16;
+      else
+        srv.Texture2D.MipLevels = 1;
+      device->CreateShaderResourceView(resource, &srv, srv_at);
+      if (c.flags & write) {
+        D3D12_UNORDERED_ACCESS_VIEW_DESC uav = {};
+        uav.Format = format;
+        uav.ViewDimension = is_buffer ? D3D12_UAV_DIMENSION_BUFFER : D3D12_UAV_DIMENSION_TEXTURE2D;
+        if (is_buffer)
+          uav.Buffer.NumElements = 16;
+        device->CreateUnorderedAccessView(resource, nullptr, &uav, uav_at);
+        device->CopyDescriptorsSimple(1, visible->GetCPUDescriptorHandleForHeapStart(), uav_at,
+                                      D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        const UINT words[4] = {1, 2, 3, 4};
+        const float floats[4] = {0.1f, 0.2f, 0.3f, 0.4f};
+        const auto gpu = visible->GetGPUDescriptorHandleForHeapStart();
+        one.list->ClearUnorderedAccessViewUint(gpu, uav_at, resource, words, 0, nullptr);
+        one.list->ClearUnorderedAccessViewFloat(gpu, uav_at, resource, floats, 0, nullptr);
+      }
+      if (c.flags & target) {
+        D3D12_RENDER_TARGET_VIEW_DESC rtv = {};
+        rtv.Format = format;
+        rtv.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
+        device->CreateRenderTargetView(resource, &rtv, rtv_at);
+        one.list->ClearRenderTargetView(rtv_at, kRed, 0, nullptr);
+      }
+      if (c.flags & depth) {
+        D3D12_DEPTH_STENCIL_VIEW_DESC dsv = {};
+        dsv.Format = format;
+        dsv.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
+        device->CreateDepthStencilView(resource, &dsv, dsv_at);
+        one.list->ClearDepthStencilView(dsv_at, D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL, 1, 0, 0, nullptr);
+      }
+    }
+    ended += one.run();
+    resource->Release();
+  }
+  printf("[INFO] %s: %u resources, %u lists ran\n", T, made, ended);
+  CHECK(T, made > 20 && ended == made);
+  for (IUnknown *object : {(IUnknown *)visible, (IUnknown *)cpu, (IUnknown *)depths, (IUnknown *)targets})
+    if (object)
+      object->Release();
+}
+
+// Clears far into a buffer: a raw one at 2 GiB, whose byte offset no LONG
+// holds, a typed one in the last of the 2^28 texels a Metal texel buffer has,
+// and one past them, which is a null view.
+static void test_large_buffer_views(ID3D12Device *device) {
+  const char *T = "large_buffer_views";
+  const UINT64 far = 1ull << 31;
+  auto *buffer = make_buffer(device, D3D12_HEAP_TYPE_DEFAULT, far + 256, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+  auto *cpu = make_heap(device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1, false);
+  auto *visible = make_heap(device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1, true);
+  CHECK(T, buffer && cpu && visible);
+  if (buffer && cpu && visible) {
+    const auto slot = cpu->GetCPUDescriptorHandleForHeapStart();
+    // All of it in one-byte texels: 2^31 of them, eight times Metal's limit.
+    D3D12_SHADER_RESOURCE_VIEW_DESC srv = {};
+    srv.Format = DXGI_FORMAT_R8_UNORM;
+    srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    srv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+    srv.Buffer.NumElements = (UINT)far;
+    device->CreateShaderResourceView(buffer, &srv, slot);
+
+    struct Case {
+      const char *name;
+      bool raw;
+      UINT first;
+      UINT value;
+    } cases[] = {
+        {"raw at 2 GiB", true, 1u << 29, 7},
+        {"typed, the last texels", false, (1u << 28) - 16, 7},
+        {"typed at 2 GiB", false, 1u << 29, 0},
+    };
+    for (auto &c : cases) {
+      const bool raw = c.raw;
+      const UINT64 offset = c.first * 4ull;
+      D3D12_UNORDERED_ACCESS_VIEW_DESC uav = {};
+      uav.Format = raw ? DXGI_FORMAT_R32_TYPELESS : DXGI_FORMAT_R32_UINT;
+      uav.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+      uav.Buffer.FirstElement = c.first;
+      uav.Buffer.NumElements = 16;
+      uav.Buffer.Flags = raw ? D3D12_BUFFER_UAV_FLAG_RAW : D3D12_BUFFER_UAV_FLAG_NONE;
+      device->CreateUnorderedAccessView(buffer, nullptr, &uav, slot);
+      device->CopyDescriptorsSimple(1, visible->GetCPUDescriptorHandleForHeapStart(), slot,
+                                    D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+      OneList one(device);
+      auto *zeros = make_buffer(device, D3D12_HEAP_TYPE_UPLOAD, 256);
+      auto *back = make_buffer(device, D3D12_HEAP_TYPE_READBACK, 256);
+      void *mapped = nullptr;
+      CHECK(T, one.ok() && zeros && back && SUCCEEDED(zeros->Map(0, nullptr, &mapped)));
+      if (one.ok() && back && mapped) {
+        memset(mapped, 0, 256);
+        const UINT value[4] = {7, 7, 7, 7};
+        one.list->CopyBufferRegion(buffer, offset, zeros, 0, 256);
+        one.list->SetDescriptorHeaps(1, &visible);
+        one.list->ClearUnorderedAccessViewUint(visible->GetGPUDescriptorHandleForHeapStart(), slot, buffer, value, 0,
+                                               nullptr);
+        one.list->CopyBufferRegion(back, 0, buffer, offset, 256);
+        D3D12_RANGE whole = {0, 256};
+        UINT wrong = 64;
+        UINT *words = nullptr;
+        if (one.run() && SUCCEEDED(back->Map(0, &whole, (void **)&words))) {
+          wrong = 0;
+          for (UINT i = 0; i < 64; i++)
+            wrong += words[i] != (i < 16 ? c.value : 0u);
+        }
+        printf("[INFO] %s: %s, %u words wrong\n", T, c.name, wrong);
+        CHECK(T, wrong == 0);
+      }
+      for (auto *object : {zeros, back})
+        if (object)
+          object->Release();
+    }
+  }
+  for (IUnknown *object : {(IUnknown *)visible, (IUnknown *)cpu, (IUnknown *)buffer})
+    if (object)
+      object->Release();
+}
+
+// What CheckFeatureSupport claims, a call then does.
+static void test_format_support(ID3D12Device *device) {
+  const char *T = "format_support";
+  CHECK(T, device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, nullptr, sizeof(D3D12_FEATURE_DATA_FORMAT_SUPPORT)) ==
+               E_INVALIDARG);
+  auto support = [&](DXGI_FORMAT format) {
+    D3D12_FEATURE_DATA_FORMAT_SUPPORT data = {format};
+    device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &data, sizeof data);
+    return data;
+  };
+  UINT targets = 0, refused_targets = 0, claims = 0;
+  for (UINT f = 1; f <= 191; f++) {
+    const auto data = support((DXGI_FORMAT)f);
+    claims += !!(data.Support2 & (D3D12_FORMAT_SUPPORT2_TILED | D3D12_FORMAT_SUPPORT2_OUTPUT_MERGER_LOGIC_OP |
+                                  D3D12_FORMAT_SUPPORT2_MULTIPLANE_OVERLAY));
+    claims += !!(data.Support1 & (D3D12_FORMAT_SUPPORT1_DECODER_OUTPUT | D3D12_FORMAT_SUPPORT1_VIDEO_PROCESSOR_OUTPUT |
+                                  D3D12_FORMAT_SUPPORT1_VIDEO_PROCESSOR_INPUT | D3D12_FORMAT_SUPPORT1_VIDEO_ENCODER));
+    if (!(data.Support1 & D3D12_FORMAT_SUPPORT1_RENDER_TARGET) || !(data.Support1 & D3D12_FORMAT_SUPPORT1_TEXTURE2D))
+      continue;
+    auto *texture = make_texture(device, (DXGI_FORMAT)f, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+    targets++;
+    refused_targets += !texture;
+    if (texture)
+      texture->Release();
+  }
+  printf("[INFO] %s: %u render target formats, %u refused as a texture\n", T, targets, refused_targets);
+  CHECK(T, claims == 0);
+  CHECK(T, targets > 20 && refused_targets == 0);
+  const UINT bc7 = support(DXGI_FORMAT_BC7_UNORM).Support1;
+  CHECK(T, (bc7 & D3D12_FORMAT_SUPPORT1_TEXTURE2D) && (bc7 & D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE));
+  CHECK(T, !(bc7 & (D3D12_FORMAT_SUPPORT1_RENDER_TARGET | D3D12_FORMAT_SUPPORT1_BLENDABLE | D3D12_FORMAT_SUPPORT1_BUFFER |
+                    D3D12_FORMAT_SUPPORT1_MULTISAMPLE_RESOLVE)));
+  CHECK(T, support(DXGI_FORMAT_R8G8B8A8_UNORM).Support1 & D3D12_FORMAT_SUPPORT1_MULTISAMPLE_RESOLVE);
+  CHECK(T, !(support(DXGI_FORMAT_R8G8B8A8_UINT).Support1 & D3D12_FORMAT_SUPPORT1_MULTISAMPLE_RESOLVE));
+
+  D3D12_FEATURE_DATA_MULTISAMPLE_QUALITY_LEVELS levels = {DXGI_FORMAT_R8G8B8A8_UNORM, 4};
+  CHECK(T, SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_MULTISAMPLE_QUALITY_LEVELS, &levels, sizeof levels)) &&
+               levels.NumQualityLevels == 1);
+  levels.Flags = D3D12_MULTISAMPLE_QUALITY_LEVELS_FLAG_TILED_RESOURCE;
+  CHECK(T, SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_MULTISAMPLE_QUALITY_LEVELS, &levels, sizeof levels)) &&
+               levels.NumQualityLevels == 0);
+  D3D12_FEATURE_DATA_D3D12_OPTIONS options = {};
+  CHECK(T, SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &options, sizeof options)) &&
+               options.TiledResourcesTier == D3D12_TILED_RESOURCES_TIER_NOT_SUPPORTED);
+}
+
 struct IsolatedTest {
   const char *name;
   void (*run)(ID3D12Device *);
@@ -4325,6 +4988,14 @@ static const IsolatedTest kIsolatedTests[] = {
     {"fence_signal_down_up", test_fence_signal_down_up},
     {"texture_view_ranges", test_texture_view_ranges},
     {"resolve_refused", test_resolve_refused},
+    {"unsupported_calls", test_unsupported_calls},
+    {"bundle", test_bundle},
+    {"resolve_region", test_resolve_region},
+    {"texture_view_fields", test_texture_view_fields},
+    {"volume_target_planes", test_volume_target_planes},
+    {"every_view_format", test_every_view_format},
+    {"large_buffer_views", test_large_buffer_views},
+    {"format_support", test_format_support},
 };
 
 // Runs `test` in a copy of this program, `--only <name>`, and takes its counts

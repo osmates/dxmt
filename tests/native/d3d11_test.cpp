@@ -35,13 +35,7 @@
 
 #include "shaders_dxbc.h"
 
-extern "C" {
-void *dxmt_event_create(int manual_reset, int initial_state);
-void dxmt_event_close(void *);
-int dxmt_event_wait(void *, uint64_t timeout_ns);
-int32_t dxmt_d3d11_buffer_bind_external_fd(void *, int fd, uint64_t backing_length, uint32_t cookie);
-int dxmt_d3d11_buffer_external_cookie(void *, void *mapped_ptr, uint32_t *out_cookie);
-}
+#include "../../src/dxmt-native/dxmt_native.h"
 #include <sys/mman.h>
 
 static FILE *g_out = nullptr;
@@ -2093,6 +2087,263 @@ test_multithread_enter(Ctx &c) {
   mt->SetMultithreadProtected(was);
 }
 
+/* Whether `run` asked for something DXMT does not do, which it counts. */
+template <typename F>
+static bool
+unsupported(uint32_t kind, F run) {
+  const uint64_t before = dxmt_unsupported_calls(kind);
+  run();
+  return dxmt_unsupported_calls(kind) > before;
+}
+
+/* Calls with nothing behind them are left out and counted, and the context
+ * goes on. */
+static void
+test_unsupported_calls(Ctx &c) {
+  const char *T = "unsupported_calls";
+  Com<ID3D11DeviceContext2> ctx2;
+  CHECK_HR(T, c.ctx->QueryInterface(__uuidof(ID3D11DeviceContext2), (void **)&ctx2));
+
+  D3D11_BUFFER_DESC bd = {256, D3D11_USAGE_DEFAULT, D3D11_BIND_UNORDERED_ACCESS, 0, 0, 0};
+  std::vector<uint8_t> init(256, 0x5a);
+  D3D11_SUBRESOURCE_DATA data = {init.data(), 0, 0};
+  Com<ID3D11Buffer> buffer, bad_usage;
+  CHECK_HR(T, c.device->CreateBuffer(&bd, &data, &buffer));
+  bd.Usage = (D3D11_USAGE)9;
+  CHECK(T, c.device->CreateBuffer(&bd, nullptr, &bad_usage) == E_INVALIDARG);
+
+  D3D11_TEXTURE2D_DESC td = {16, 16, 1, 1, DXGI_FORMAT_R8G8B8A8_UINT, {1, 0}, D3D11_USAGE_DEFAULT,
+                             D3D11_BIND_RENDER_TARGET, 0, 0};
+  Com<ID3D11Texture2D> integers, samples, texture;
+  CHECK_HR(T, c.device->CreateTexture2D(&td, nullptr, &integers));
+  td.SampleDesc.Count = 4;
+  CHECK_HR(T, c.device->CreateTexture2D(&td, nullptr, &samples));
+  td.SampleDesc.Count = 1;
+  td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+  CHECK_HR(T, c.device->CreateTexture2D(&td, nullptr, &texture));
+  CHECK(T, unsupported(DXMT_UNSUPPORTED_RESOLVE, [&] {
+          c.ctx->ResolveSubresource(integers, 0, samples, 0, DXGI_FORMAT_R8G8B8A8_UINT);
+        }));
+
+  /* Resources of two kinds share no copy. */
+  c.ctx->CopyResource(texture, buffer);
+  c.ctx->CopyResource(buffer, texture);
+
+  D3D11_FEATURE_DATA_D3D11_OPTIONS1 o1 = {};
+  D3D11_FEATURE_DATA_D3D11_OPTIONS2 o2 = {};
+  CHECK_HR(T, c.device->CheckFeatureSupport(D3D11_FEATURE_D3D11_OPTIONS1, &o1, sizeof(o1)));
+  CHECK_HR(T, c.device->CheckFeatureSupport(D3D11_FEATURE_D3D11_OPTIONS2, &o2, sizeof(o2)));
+  CHECK(T, !o1.MapOnDefaultBuffers && !o2.MapOnDefaultTextures);
+  CHECK(T, o1.TiledResourcesTier == D3D11_TILED_RESOURCES_NOT_SUPPORTED);
+
+  D3D11_TILED_RESOURCE_COORDINATE at = {};
+  D3D11_TILE_REGION_SIZE region = {1};
+  CHECK(T, unsupported(DXMT_UNSUPPORTED_TILES, [&] {
+          ctx2->UpdateTileMappings(texture, 1, &at, &region, nullptr, 0, nullptr, nullptr, nullptr, 0);
+          ctx2->CopyTileMappings(texture, &at, texture, &at, &region, 0);
+        }));
+  CHECK(T, unsupported(DXMT_UNSUPPORTED_TILES, [&] { ctx2->CopyTiles(texture, &at, &region, buffer, 0, 0); }));
+  CHECK(T, unsupported(DXMT_UNSUPPORTED_TILES, [&] { ctx2->UpdateTiles(texture, &at, &region, init.data(), 0); }));
+  CHECK(T, unsupported(DXMT_UNSUPPORTED_TILES, [&] { ctx2->ResizeTilePool(buffer, 65536); }));
+  CHECK(T, unsupported(DXMT_UNSUPPORTED_TILES, [&] { ctx2->TiledResourceBarrier(nullptr, nullptr); }));
+
+  Com<ID3D11DeviceContext> deferred, other;
+  Com<ID3D11CommandList> commands, outer;
+  CHECK_HR(T, c.device->CreateDeferredContext(0, &deferred));
+  CHECK_HR(T, c.device->CreateDeferredContext(0, &other));
+  CHECK_HR(T, deferred->FinishCommandList(FALSE, &commands));
+  CHECK(T, unsupported(DXMT_UNSUPPORTED_NESTED_COMMAND_LIST, [&] { other->ExecuteCommandList(commands, FALSE); }));
+  CHECK_HR(T, other->FinishCommandList(FALSE, &outer));
+  c.ctx->ExecuteCommandList(outer, FALSE);
+
+  Com<IDXGIDevice> dxgi;
+  CHECK_HR(T, c.device->QueryInterface(__uuidof(IDXGIDevice), (void **)&dxgi));
+  DXGI_SURFACE_DESC sd = {16, 16, DXGI_FORMAT_R8G8B8A8_UNORM, {1, 0}};
+  Com<IDXGISurface> surface;
+  CHECK(T, dxgi->CreateSurface(&sd, 1, DXGI_USAGE_RENDER_TARGET_OUTPUT, nullptr, &surface) == E_NOTIMPL && !surface);
+
+  Com<IDXGIFactory2> factory;
+  CHECK_HR(T, CreateDXGIFactory1(__uuidof(IDXGIFactory2), (void **)&factory));
+  DXGI_SWAP_CHAIN_DESC1 chain_desc = {};
+  chain_desc.Width = chain_desc.Height = 64;
+  chain_desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+  chain_desc.SampleDesc.Count = 1;
+  chain_desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+  chain_desc.BufferCount = 2;
+  chain_desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+  Com<IDXGISwapChain1> chain;
+  CHECK(T, FAILED(factory->CreateSwapChainForHwnd(
+               c.device, (HWND)0x4141414141414140ull, &chain_desc, nullptr, nullptr, &chain
+           )) && !chain);
+
+  auto kept = readback_buffer(c, buffer);
+  CHECK(T, kept == init);
+}
+
+/* Views Metal would end the process on, or that leave their resource, are
+ * refused; those cut at the resource's end are not. */
+static void
+test_view_limits(Ctx &c) {
+  const char *T = "view_limits";
+  const UINT both = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
+  D3D11_BUFFER_DESC bd = {256, D3D11_USAGE_DEFAULT, both, 0, D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS, 0};
+  Com<ID3D11Buffer> buffer;
+  CHECK_HR(T, c.device->CreateBuffer(&bd, nullptr, &buffer));
+  struct {
+    const char *name;
+    DXGI_FORMAT format;
+    UINT first, count, flags;
+    bool made;
+  } slices[] = {
+      {"whole", DXGI_FORMAT_R32_UINT, 0, 64, 0, true},
+      {"cut at the end", DXGI_FORMAT_R32_UINT, 60, 64, 0, true},
+      {"from the end", DXGI_FORMAT_R32_UINT, 64, 1, 0, false},
+      {"wrapping", DXGI_FORMAT_R32_UINT, 0x40000000, 16, 0, false},
+      {"raw, wrapping", DXGI_FORMAT_R32_TYPELESS, 0x40000000, 16, D3D11_BUFFER_UAV_FLAG_RAW, false},
+      {"blocks", DXGI_FORMAT_BC7_UNORM, 0, 4, 0, false},
+      {"depth", DXGI_FORMAT_D32_FLOAT, 0, 4, 0, false},
+  };
+  for (auto &v : slices) {
+    D3D11_SHADER_RESOURCE_VIEW_DESC sd = {};
+    sd.Format = v.format;
+    sd.ViewDimension = D3D11_SRV_DIMENSION_BUFFEREX;
+    sd.BufferEx = {v.first, v.count, v.flags ? (UINT)D3D11_BUFFEREX_SRV_FLAG_RAW : 0u};
+    D3D11_UNORDERED_ACCESS_VIEW_DESC ud = {};
+    ud.Format = v.format;
+    ud.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
+    ud.Buffer = {v.first, v.count, v.flags};
+    Com<ID3D11ShaderResourceView> srv;
+    Com<ID3D11UnorderedAccessView> uav;
+    const HRESULT srv_hr = c.device->CreateShaderResourceView(buffer, &sd, &srv);
+    const HRESULT uav_hr = c.device->CreateUnorderedAccessView(buffer, &ud, &uav);
+    emit("[INFO] %s: buffer view, %s: 0x%08x, 0x%08x", T, v.name, (unsigned)srv_hr, (unsigned)uav_hr);
+    CHECK(T, SUCCEEDED(srv_hr) == v.made && SUCCEEDED(uav_hr) == v.made);
+  }
+
+  D3D11_TEXTURE3D_DESC vd = {16, 16, 8, 2, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET,
+                             0, 0};
+  Com<ID3D11Texture3D> volume;
+  CHECK_HR(T, c.device->CreateTexture3D(&vd, nullptr, &volume));
+  struct {
+    D3D11_TEX3D_RTV range;
+    bool made;
+  } planes[] = {
+      {{0, 0, ~0u}, true}, {{0, 7, 1}, true},  {{0, 7, ~0u}, true},  {{1, 3, 1}, true},
+      {{0, 0, 9}, false},  {{1, 0, 8}, false}, {{0, 8, 1}, false},   {{1, 4, 1}, false},
+      {{0, 8, ~0u}, false}, {{0, 0, 0}, false}, {{16, 0, 1}, false},
+  };
+  for (auto &v : planes) {
+    D3D11_RENDER_TARGET_VIEW_DESC rd = {};
+    rd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    rd.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE3D;
+    rd.Texture3D = v.range;
+    Com<ID3D11RenderTargetView> rtv;
+    const HRESULT hr = c.device->CreateRenderTargetView(volume, &rd, &rtv);
+    emit("[INFO] %s: level %u, planes %u+%d: 0x%08x", T, v.range.MipSlice, v.range.FirstWSlice, (int)v.range.WSize,
+         (unsigned)hr);
+    CHECK(T, SUCCEEDED(hr) == v.made);
+  }
+
+  /* Every format as each kind of view of a colour and of a depth texture. */
+  UINT made = 0, refused = 0;
+  for (bool depth : {false, true}) {
+    D3D11_TEXTURE2D_DESC td = {16, 16, 1, 1, depth ? DXGI_FORMAT_R32G8X24_TYPELESS : DXGI_FORMAT_R8G8B8A8_TYPELESS,
+                               {1, 0}, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0, 0};
+    td.BindFlags |= depth ? D3D11_BIND_DEPTH_STENCIL : D3D11_BIND_RENDER_TARGET | D3D11_BIND_UNORDERED_ACCESS;
+    Com<ID3D11Texture2D> texture;
+    CHECK_HR(T, c.device->CreateTexture2D(&td, nullptr, &texture));
+    const float color[4] = {1, 0, 0, 1};
+    const UINT words[4] = {1, 2, 3, 4};
+    for (UINT f = 1; f <= 191; f++) {
+      Com<ID3D11ShaderResourceView> srv;
+      Com<ID3D11UnorderedAccessView> uav;
+      Com<ID3D11RenderTargetView> rtv;
+      Com<ID3D11DepthStencilView> dsv;
+      D3D11_SHADER_RESOURCE_VIEW_DESC sd = {};
+      sd.Format = (DXGI_FORMAT)f;
+      sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+      sd.Texture2D.MipLevels = 1;
+      c.device->CreateShaderResourceView(texture, &sd, &srv);
+      if (depth) {
+        D3D11_DEPTH_STENCIL_VIEW_DESC dd = {};
+        dd.Format = (DXGI_FORMAT)f;
+        dd.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2D;
+        c.device->CreateDepthStencilView(texture, &dd, &dsv);
+        if (dsv)
+          c.ctx->ClearDepthStencilView(dsv, D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 1, 0);
+      } else {
+        D3D11_UNORDERED_ACCESS_VIEW_DESC ud = {};
+        ud.Format = (DXGI_FORMAT)f;
+        ud.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
+        c.device->CreateUnorderedAccessView(texture, &ud, &uav);
+        if (uav) {
+          c.ctx->ClearUnorderedAccessViewUint(uav, words);
+          c.ctx->ClearUnorderedAccessViewFloat(uav, color);
+        }
+        D3D11_RENDER_TARGET_VIEW_DESC rd = {};
+        rd.Format = (DXGI_FORMAT)f;
+        rd.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+        c.device->CreateRenderTargetView(texture, &rd, &rtv);
+        if (rtv)
+          c.ctx->ClearRenderTargetView(rtv, color);
+      }
+      for (bool view : {(bool)srv, depth ? (bool)dsv : (bool)uav, depth ? (bool)dsv : (bool)rtv})
+        (view ? made : refused)++;
+    }
+    CHECK(T, !readback_tex2d(c, texture, 0, 4).empty() || depth);
+  }
+  emit("[INFO] %s: %u texture views made, %u refused", T, made, refused);
+  CHECK(T, made > 10 && refused > 800);
+}
+
+/* ClearView on a buffer's UAV clears the view, or the rects of it, whichever
+ * kind of view it is. */
+static void
+test_clear_view_uav(Ctx &c) {
+  const char *T = "clear_view_uav";
+  Com<ID3D11DeviceContext1> ctx1;
+  CHECK_HR(T, c.ctx->QueryInterface(__uuidof(ID3D11DeviceContext1), (void **)&ctx1));
+  struct {
+    const char *name;
+    DXGI_FORMAT format;
+    UINT misc, stride, flags;
+  } kinds[] = {
+      {"typed", DXGI_FORMAT_R32_FLOAT, 0, 0, 0},
+      {"raw", DXGI_FORMAT_R32_TYPELESS, D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS, 0, D3D11_BUFFER_UAV_FLAG_RAW},
+      {"structured", DXGI_FORMAT_UNKNOWN, D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, 4, 0},
+  };
+  for (auto &k : kinds) {
+    std::vector<uint32_t> zeros(64, 0);
+    D3D11_BUFFER_DESC bd = {256, D3D11_USAGE_DEFAULT, D3D11_BIND_UNORDERED_ACCESS, 0, k.misc, k.stride};
+    D3D11_SUBRESOURCE_DATA data = {zeros.data(), 0, 0};
+    D3D11_UNORDERED_ACCESS_VIEW_DESC ud = {};
+    ud.Format = k.format;
+    ud.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
+    ud.Buffer = {16, 16, k.flags};
+    const float one[4] = {1, 1, 1, 1};
+    for (bool with_rect : {false, true}) {
+      Com<ID3D11Buffer> buffer;
+      Com<ID3D11UnorderedAccessView> uav;
+      CHECK_HR(T, c.device->CreateBuffer(&bd, &data, &buffer));
+      CHECK_HR(T, c.device->CreateUnorderedAccessView(buffer, &ud, &uav));
+      const D3D11_RECT rect = {2, 0, 6, 1};
+      ctx1->ClearView(uav, one, with_rect ? &rect : nullptr, with_rect ? 1 : 0);
+      auto bytes = readback_buffer(c, buffer);
+      const UINT first = with_rect ? 18 : 16, last = with_rect ? 21 : 31;
+      UINT wrong = bytes.size() == 256 ? 0 : 64, cleared = 0;
+      for (UINT i = 0; i < bytes.size() / 4; i++) {
+        uint32_t word;
+        memcpy(&word, &bytes[i * 4], 4);
+        cleared += word != 0;
+        wrong += (word != 0) != (i >= first && i <= last);
+      }
+      emit("[INFO] %s: %s, %s: %u words cleared, %u wrong", T, k.name, with_rect ? "a rect" : "the view", cleared,
+           wrong);
+      CHECK(T, wrong == 0);
+    }
+  }
+}
+
 int
 main(int argc, char **argv) {
   g_out = stdout;
@@ -2161,6 +2412,9 @@ main(int argc, char **argv) {
   test_packed_422(c);
   test_private_data_threads(c);
   test_multithread_enter(c);
+  test_unsupported_calls(c);
+  test_view_limits(c);
+  test_clear_view_uav(c);
 
   emit("[SUMMARY] passed=%d failed=%d", g_passes, g_fails);
   if (g_out != stdout)
