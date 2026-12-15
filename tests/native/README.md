@@ -90,7 +90,8 @@ listed in `kIsolatedTests`; `./d3d11_test --only <name>` runs one.  They cover:
   and of more than the destination has room for
 - one immediate and one deferred context used from four threads each, with
   `SetMultithreadProtected` never called
-- four deferred contexts that need variants of one shader at once
+- three deferred contexts that need variants of one shader at once: alone, behind
+  a geometry shader and behind a hull shader
 - a command list finished with sixteen queries begun and not ended
 - a device released after a thread ended inside `ID3D11Multithread::Enter`
 

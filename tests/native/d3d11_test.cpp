@@ -93,7 +93,7 @@ crc32_of(const void *data, size_t len) {
   static uint32_t table[256];
   static bool init = false;
   if (!init) {
-    for (uint32_t i = 0; i < 256; i++) {
+    for (uint32_t i = 0; i < 4096; i++) {
       uint32_t c = i;
       for (int k = 0; k < 8; k++)
         c = (c & 1) ? 0xEDB88320u ^ (c >> 1) : c >> 1;
@@ -3628,7 +3628,8 @@ test_context_threads() {
   CHECK(T, img.size() == 16 * 16 * 4);
 }
 
-/* Deferred contexts on their own threads that each need a shader's variants. */
+/* Deferred contexts on their own threads that need variants of one pixel shader:
+ * one draws with it alone, one behind a geometry shader, one behind a hull. */
 static void
 test_variant_threads() {
   const char *T = "variant_threads";
@@ -3637,12 +3638,15 @@ test_variant_threads() {
     return;
   EditedShader coverage = pixel_program({kDeclareColor, {0x02000065, 0x0000f000}, {0x04000036, 0x0000f001, 0x00004001, 1},
                                          kMoveColor, kReturn});
-  std::atomic<int> bad{0};
+  std::atomic<int> bad{0}, ready{0};
   auto record = [&](uint32_t thread) {
     Com<ID3D11DeviceContext> ctx;
     Com<ID3D11CommandList> list;
     Com<ID3D11VertexShader> vs;
     Com<ID3D11PixelShader> ps;
+    Com<ID3D11GeometryShader> gs;
+    Com<ID3D11HullShader> hs;
+    Com<ID3D11DomainShader> ds;
     Com<ID3D11InputLayout> layout;
     Com<ID3D11Texture2D> rt;
     Com<ID3D11RenderTargetView> rtv;
@@ -3652,9 +3656,13 @@ test_variant_threads() {
         FAILED(c.device->CreateVertexShader(dxbc_vs_pass, sizeof(dxbc_vs_pass), nullptr, &vs)) ||
         FAILED(c.device->CreateInputLayout(kLayout, 3, dxbc_vs_pass, sizeof(dxbc_vs_pass), &layout)) ||
         FAILED(c.device->CreatePixelShader(coverage.bytes.data(), coverage.bytes.size(), nullptr, &ps)) ||
+        FAILED(c.device->CreateGeometryShader(dxbc_gs_green, sizeof(dxbc_gs_green), nullptr, &gs)) ||
+        FAILED(c.device->CreateHullShader(dxbc_hs_tri, sizeof(dxbc_hs_tri), nullptr, &hs)) ||
+        FAILED(c.device->CreateDomainShader(dxbc_ds_tri, sizeof(dxbc_ds_tri), nullptr, &ds)) ||
         FAILED(c.device->CreateTexture2D(&td, nullptr, &rt)) ||
         FAILED(c.device->CreateRenderTargetView(rt, nullptr, &rtv))) {
       bad++;
+      ready++;
       return;
     }
     D3D11_VIEWPORT vp = {0, 0, 16, 16, 0, 1};
@@ -3664,14 +3672,23 @@ test_variant_threads() {
     ctx->IASetInputLayout(layout);
     ctx->VSSetShader(vs, nullptr, 0);
     ctx->PSSetShader(ps, nullptr, 0);
-    for (uint32_t i = 0; i < 64; i++) {
-      ctx->OMSetBlendState(nullptr, nullptr, 0xff000000u | (i + thread % 2 * 32));
+    if (thread == 1)
+      ctx->GSSetShader(gs, nullptr, 0);
+    if (thread == 2) {
+      ctx->HSSetShader(hs, nullptr, 0);
+      ctx->DSSetShader(ds, nullptr, 0);
+      ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_3_CONTROL_POINT_PATCHLIST);
+    }
+    for (ready++; ready < 3;)
+      std::this_thread::yield();
+    for (uint32_t i = 0; i < 4096; i++) {
+      ctx->OMSetBlendState(nullptr, nullptr, 0xff000000u | (i * 3 + thread));
       ctx->Draw(3, 0);
     }
     bad += FAILED(ctx->FinishCommandList(FALSE, &list));
   };
   std::vector<std::thread> threads;
-  for (uint32_t i = 0; i < 4; i++)
+  for (uint32_t i = 0; i < 3; i++)
     threads.emplace_back(record, i);
   for (auto &thread : threads)
     thread.join();
