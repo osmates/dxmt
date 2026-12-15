@@ -3640,6 +3640,91 @@ static void test_write_inverted_box(ID3D12Device *device) {
   tex->Release();
 }
 
+// BC boxes go by 4x4 blocks, not by a block's bytes: a box on 4-texel edges
+// is written and read back, one ending at a small mip's edge too, and a box
+// off them is refused.
+static void test_bc_box_on_blocks(ID3D12Device *device) {
+  const char *T = "bc_box_on_blocks";
+  D3D12_HEAP_PROPERTIES cpu = {D3D12_HEAP_TYPE_CUSTOM, D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+                               D3D12_MEMORY_POOL_L0};
+  for (DXGI_FORMAT format : {DXGI_FORMAT_BC1_UNORM, DXGI_FORMAT_BC3_UNORM}) {
+    const UINT block = format == DXGI_FORMAT_BC1_UNORM ? 8 : 16;
+    D3D12_RESOURCE_DESC td = {};
+    td.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    td.Width = 24;
+    td.Height = 24;
+    td.DepthOrArraySize = 1;
+    td.MipLevels = 3;
+    td.Format = format;
+    td.SampleDesc.Count = 1;
+    ID3D12Resource *tex = nullptr;
+    device->CreateCommittedResource(&cpu, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                    __uuidof(ID3D12Resource), (void **)&tex);
+    CHECK(T, tex != nullptr);
+    if (!tex)
+      continue;
+    std::vector<uint8_t> blocks(4 * block), back(4 * block, 0);
+    for (size_t i = 0; i < blocks.size(); i++)
+      blocks[i] = (uint8_t)(i * 13 + block);
+    const struct {
+      UINT mip;
+      D3D12_BOX box;
+      bool taken;
+    } cases[] = {
+        {0, {4, 4, 0, 12, 12, 1}, true},  // 2x2 blocks, off 8 and 16
+        {0, {12, 20, 0, 16, 24, 1}, true}, // one block at the bottom edge
+        {1, {8, 8, 0, 12, 12, 1}, true},  // mip 1 is 12x12
+        {2, {4, 4, 0, 6, 6, 1}, true},    // mip 2 is 6x6: the last block ends at 6
+        {2, {0, 0, 0, 6, 6, 1}, true},
+        {0, {2, 0, 0, 6, 4, 1}, false},
+        {0, {0, 4, 0, 4, 6, 1}, false},
+        {2, {4, 4, 0, 5, 6, 1}, false},
+    };
+    for (auto &c : cases) {
+      const UINT wide = (c.box.right - c.box.left + 3) / 4, pitch = wide * block;
+      HRESULT written = tex->WriteToSubresource(c.mip, &c.box, blocks.data(), pitch, 0);
+      std::fill(back.begin(), back.end(), 0);
+      HRESULT read = tex->ReadFromSubresource(back.data(), pitch, 0, c.mip, &c.box);
+      const UINT high = (c.box.bottom - c.box.top + 3) / 4;
+      bool same = SUCCEEDED(read) && !memcmp(back.data(), blocks.data(), (size_t)pitch * high);
+      printf("[INFO] %s: format %d mip %u box [%u,%u)x[%u,%u): write 0x%08x, read 0x%08x%s\n", T, (int)format,
+             c.mip, c.box.left, c.box.right, c.box.top, c.box.bottom, (unsigned)written, (unsigned)read,
+             same ? ", same blocks" : "");
+      if (c.taken) {
+        CHECK(T, SUCCEEDED(written) && SUCCEEDED(read));
+        CHECK(T, same);
+      } else {
+        CHECK(T, written == E_INVALIDARG && read == E_INVALIDARG);
+      }
+    }
+    tex->Release();
+  }
+}
+
+// The two 4:2:2 formats take two bytes a texel, in pairs of four bytes.
+static void test_packed_422_footprints(ID3D12Device *device) {
+  const char *T = "packed_422_footprints";
+  for (DXGI_FORMAT format : {DXGI_FORMAT_R8G8_B8G8_UNORM, DXGI_FORMAT_G8R8_G8B8_UNORM}) {
+    D3D12_RESOURCE_DESC td = {};
+    td.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    td.Width = 6;
+    td.Height = 4;
+    td.DepthOrArraySize = 1;
+    td.MipLevels = 2;
+    td.Format = format;
+    td.SampleDesc.Count = 1;
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT layouts[2] = {};
+    UINT rows[2] = {};
+    UINT64 row_bytes[2] = {};
+    device->GetCopyableFootprints(&td, 0, 2, 0, layouts, rows, row_bytes, nullptr);
+    printf("[INFO] %s: format %d mip 0 width %u row %llu, mip 1 width %u row %llu\n", T, (int)format,
+           layouts[0].Footprint.Width, (unsigned long long)row_bytes[0], layouts[1].Footprint.Width,
+           (unsigned long long)row_bytes[1]);
+    CHECK(T, row_bytes[0] == 12 && layouts[0].Footprint.Width == 6);
+    CHECK(T, row_bytes[1] == 8 && layouts[1].Footprint.Width == 4);
+  }
+}
+
 // A queue and one list recording into its own allocator, run once.
 struct OneList {
   ID3D12CommandQueue *queue = nullptr;
@@ -4123,6 +4208,8 @@ int main(int argc, char **argv) {
   test_wave_ops_compute(device);
   test_wave_ops_pixel(device);
   test_wave_ops_vertex_gaps(device);
+  test_bc_box_on_blocks(device);
+  test_packed_422_footprints(device);
   for (auto &test : kIsolatedTests)
     run_isolated(argv[0], test);
 

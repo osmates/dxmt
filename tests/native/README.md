@@ -27,6 +27,15 @@ against hardware BC or CPU emulation, whichever the device has;
 `DXMT_FORCE_BC_EMULATION=1` forces the emulated path on capable devices and
 must produce CRC-identical images.
 
+R8G8_B8G8 and G8R8_G8B8 are checked in D3D's layout, two bytes a texel in
+pairs of four bytes: UpdateSubresource of the whole texture, of a box and
+of a 3-texel box, each from bytes that end at a guard page, reads nothing
+past its rows and reads back the same; a box into a STAGING texture lands
+at its texel; a DYNAMIC texture is made; and the textures Metal cannot make
+of them (mips, slices, an odd width, a render target, 4 samples) are
+refused instead of failing Metal's assertion. At four bytes a texel each
+update read into the guard and the STAGING box landed at the wrong byte.
+
 Shaders are compiled offline with fxc (SM 5.0), or with `D3DCompile` of
 Windows' `d3dcompiler_47.dll`, which fxc uses, and embedded as DXBC
 (`shaders_dxbc.h`, regenerate with `xxd -n dxbc_<name> -i <name>.cso`); there
@@ -225,6 +234,11 @@ to one:
   once reset onto the allocator;
 - WriteToSubresource with a box whose right or bottom edge comes before its
   left or top returns E_INVALIDARG and leaves the texture as it was;
+- BC1 and BC3 boxes on 4-texel block edges, one ending at a 6x6 mip's edge
+  too, written with WriteToSubresource and read back the same with
+  ReadFromSubresource, and boxes off the block edges refused by both;
+- the copyable footprints of R8G8_B8G8 and G8R8_G8B8: 12 bytes for a row
+  of 6 texels, and a 3-texel mip as a whole pair and a half, 8 bytes;
 - `WriteBufferImmediate` into a 256-byte buffer: the last aligned word is
   written, while destinations 3 bytes from the end, 1 byte into the last
   word and 2 bytes in from the start are skipped. Without the check the

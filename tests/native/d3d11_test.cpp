@@ -23,6 +23,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fcntl.h>
+#include <signal.h>
 #include <sys/file.h>
 #include <string>
 #include <unistd.h>
@@ -1824,6 +1825,164 @@ test_buffer_box_limits(Ctx &c) {
   c.ctx->Unmap(dst, 0);
 }
 
+/* Source bytes that end where a guard page begins. A read into the guard is
+ * counted and the page opened for reading, so the read goes on. */
+static char *g_guard = nullptr;
+static size_t g_guard_size = 0;
+static volatile sig_atomic_t g_guard_reads = 0;
+
+static void
+guard_fault(int sig, siginfo_t *info, void *) {
+  char *at = (char *)info->si_addr;
+  if (g_guard && at >= g_guard && at < g_guard + g_guard_size) {
+    g_guard_reads = g_guard_reads + 1;
+    mprotect(g_guard, g_guard_size, PROT_READ);
+    return;
+  }
+  signal(sig, SIG_DFL);
+  raise(sig);
+}
+
+struct GuardedSource {
+  char *base = nullptr;
+  size_t page = 0;
+  struct sigaction old_segv = {}, old_bus = {};
+
+  GuardedSource() {
+    page = (size_t)getpagesize();
+    void *m = mmap(nullptr, page * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (m == MAP_FAILED)
+      return;
+    base = (char *)m;
+    g_guard = base + page;
+    g_guard_size = page;
+    struct sigaction sa = {};
+    sa.sa_sigaction = guard_fault;
+    sa.sa_flags = SA_SIGINFO;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGSEGV, &sa, &old_segv);
+    sigaction(SIGBUS, &sa, &old_bus);
+  }
+
+  ~GuardedSource() {
+    if (!base)
+      return;
+    sigaction(SIGSEGV, &old_segv, nullptr);
+    sigaction(SIGBUS, &old_bus, nullptr);
+    g_guard = nullptr;
+    munmap(base, page * 2);
+  }
+
+  /* `bytes` copied to end at the guard, which is closed again. */
+  const void *
+  place(const std::vector<uint8_t> &bytes) {
+    mprotect(g_guard, page, PROT_NONE);
+    g_guard_reads = 0;
+    char *at = g_guard - bytes.size();
+    memcpy(at, bytes.data(), bytes.size());
+    return at;
+  }
+};
+
+/* R8G8_B8G8 and G8R8_G8B8 take two bytes a texel, in pairs, as D3D lays them
+ * out: an update reads no further than its rows, a 3-texel box reads a pair
+ * and a half, and a box lands at its texel in a STAGING texture. Textures
+ * Metal cannot make of them are refused, and a DYNAMIC one is made. */
+static void
+test_packed_422(Ctx &c) {
+  const char *T = "packed_422";
+  GuardedSource guarded;
+  CHECK(T, guarded.base != nullptr);
+  if (!guarded.base)
+    return;
+  for (DXGI_FORMAT format : {DXGI_FORMAT_R8G8_B8G8_UNORM, DXGI_FORMAT_G8R8_G8B8_UNORM}) {
+    UINT support = 0;
+    c.device->CheckFormatSupport(format, &support);
+    if (!(support & D3D11_FORMAT_SUPPORT_TEXTURE2D)) {
+      emit("[INFO] %s: format %d has no 2D textures here", T, (int)format);
+      continue;
+    }
+    std::vector<uint8_t> texels(8 * 4 * 2);
+    for (size_t i = 0; i < texels.size(); i++)
+      texels[i] = (uint8_t)(i * 7 + 3);
+
+    D3D11_TEXTURE2D_DESC td = {8, 4, 1, 1, format, {1, 0}, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0, 0};
+    Com<ID3D11Texture2D> tex;
+    CHECK_HR(T, c.device->CreateTexture2D(&td, nullptr, &tex));
+    c.ctx->UpdateSubresource(tex, 0, nullptr, guarded.place(texels), 8 * 2, 0);
+    emit("[INFO] %s: format %d, whole update read %d times into the guard", T, (int)format, (int)g_guard_reads);
+    CHECK(T, g_guard_reads == 0);
+    auto back = readback_tex2d(c, tex, 0, 2);
+    CHECK(T, back == texels);
+
+    std::vector<uint8_t> pairs(2 * 4 * 2);
+    for (size_t i = 0; i < pairs.size(); i++)
+      pairs[i] = (uint8_t)(0xc0 + i);
+    D3D11_BOX box = {2, 1, 0, 6, 3, 1};
+    c.ctx->UpdateSubresource(tex, 0, &box, guarded.place(pairs), 4 * 2, 0);
+    emit("[INFO] %s: format %d, box update read %d times into the guard", T, (int)format, (int)g_guard_reads);
+    CHECK(T, g_guard_reads == 0);
+    back = readback_tex2d(c, tex, 0, 2);
+    bool boxed = back.size() == texels.size();
+    for (UINT y = 0; boxed && y < 4; y++)
+      for (UINT x = 0; x < 16; x++) {
+        bool inside = y >= 1 && y < 3 && x >= 4 && x < 12;
+        uint8_t want = inside ? pairs[(y - 1) * 8 + (x - 4)] : texels[y * 16 + x];
+        boxed = boxed && back[y * 16 + x] == want;
+      }
+    CHECK(T, boxed);
+
+    D3D11_TEXTURE2D_DESC sd = {8, 1, 1, 1, format, {1, 0}, D3D11_USAGE_STAGING, 0,
+                               D3D11_CPU_ACCESS_READ | D3D11_CPU_ACCESS_WRITE, 0};
+    std::vector<uint8_t> zeros(16, 0);
+    D3D11_SUBRESOURCE_DATA init = {zeros.data(), 16, 0};
+    Com<ID3D11Texture2D> staging;
+    CHECK_HR(T, c.device->CreateTexture2D(&sd, &init, &staging));
+    D3D11_BOX row = {2, 0, 0, 6, 1, 1};
+    c.ctx->UpdateSubresource(staging, 0, &row, pairs.data(), 8, 0);
+    D3D11_MAPPED_SUBRESOURCE m = {};
+    CHECK_HR(T, c.ctx->Map(staging, 0, D3D11_MAP_READ, 0, &m));
+    const uint8_t *got = (const uint8_t *)m.pData;
+    emit("[INFO] %s: format %d, staging row pitch %u, texel 2 at byte 4: %s", T, (int)format, m.RowPitch,
+         !memcmp(got + 4, pairs.data(), 8) ? "yes" : "no");
+    CHECK(T, !memcmp(got + 4, pairs.data(), 8) && got[3] == 0 && got[12] == 0);
+    c.ctx->Unmap(staging, 0);
+
+    std::vector<uint8_t> pair_and_half = {0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88};
+    D3D11_BOX odd = {4, 3, 0, 7, 4, 1};
+    c.ctx->UpdateSubresource(tex, 0, &odd, guarded.place(pair_and_half), 8, 0);
+    emit("[INFO] %s: format %d, 3-texel box read %d times into the guard", T, (int)format, (int)g_guard_reads);
+    CHECK(T, g_guard_reads == 0);
+    back = readback_tex2d(c, tex, 0, 2);
+    CHECK(T, back.size() == texels.size() && !memcmp(&back[3 * 16 + 8], pair_and_half.data(), 6));
+
+    const struct {
+      const char *name;
+      D3D11_TEXTURE2D_DESC desc;
+    } refused_descs[] = {
+        {"two mips", {8, 4, 2, 1, format, {1, 0}, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0, 0}},
+        {"full mip chain", {8, 4, 0, 1, format, {1, 0}, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0, 0}},
+        {"two slices", {8, 4, 1, 2, format, {1, 0}, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0, 0}},
+        {"odd width", {7, 4, 1, 1, format, {1, 0}, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0, 0}},
+        {"render target", {8, 4, 1, 1, format, {1, 0}, D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET, 0, 0}},
+        {"4 samples", {8, 4, 1, 1, format, {4, 0}, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0, 0}},
+        {"dynamic, two mips",
+         {8, 4, 2, 1, format, {1, 0}, D3D11_USAGE_DYNAMIC, D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_WRITE, 0}},
+    };
+    for (auto &r : refused_descs) {
+      Com<ID3D11Texture2D> refused;
+      HRESULT hr = c.device->CreateTexture2D(&r.desc, nullptr, &refused);
+      if (SUCCEEDED(hr))
+        emit("[INFO] %s: format %d, %s made a texture", T, (int)format, r.name);
+      CHECK(T, FAILED(hr));
+    }
+    D3D11_TEXTURE2D_DESC dd = {8, 4, 1, 1, format, {1, 0}, D3D11_USAGE_DYNAMIC, D3D11_BIND_SHADER_RESOURCE,
+                               D3D11_CPU_ACCESS_WRITE, 0};
+    Com<ID3D11Texture2D> dynamic;
+    CHECK_HR(T, c.device->CreateTexture2D(&dd, nullptr, &dynamic));
+  }
+}
+
 int
 main(int argc, char **argv) {
   g_out = stdout;
@@ -1889,6 +2048,7 @@ main(int argc, char **argv) {
   test_bc1_texture(c);
   test_buffer_box_limits(c);
   test_bytecode_limits(c);
+  test_packed_422(c);
 
   emit("[SUMMARY] passed=%d failed=%d", g_passes, g_fails);
   if (g_out != stdout)
