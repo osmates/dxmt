@@ -1,6 +1,7 @@
 #include "DXBCParser/ShaderBinary.h"
 #include "dxbc_converter.hpp"
 #include "dxbc_instructions.hpp"
+#include <algorithm>
 #include <deque>
 #include <memory>
 #include <stack>
@@ -64,6 +65,34 @@ to_shader_scaler_type(microsoft::D3D10_SB_RESOURCE_RETURN_TYPE type) {
   assert(0 && "invalid D3D10_SB_RESOURCE_RETURN_TYPE");
   return ScalerDataType::Float;
 };
+
+// D3D11 has 32 registers of each kind between stages, and a pixel shader 8 render targets.
+static bool
+declares_valid_register(const D3D10ShaderBinary::COperandBase &op, D3D10_SB_TOKENIZED_PROGRAM_TYPE shader_type) {
+  switch (op.m_Type) {
+  case D3D10_SB_OPERAND_TYPE_INPUT:
+  case D3D10_SB_OPERAND_TYPE_OUTPUT:
+  case D3D11_SB_OPERAND_TYPE_INPUT_CONTROL_POINT:
+  case D3D11_SB_OPERAND_TYPE_OUTPUT_CONTROL_POINT:
+  case D3D11_SB_OPERAND_TYPE_INPUT_PATCH_CONSTANT:
+    break;
+  default:
+    return true;
+  }
+  const bool render_target = shader_type == D3D10_SB_PIXEL_SHADER && op.m_Type == D3D10_SB_OPERAND_TYPE_OUTPUT;
+  const uint32_t limit = render_target ? 8 : 32;
+  const uint32_t dimensions = op.m_IndexDimension;
+  if (!dimensions || dimensions > 2)
+    return false;
+  for (uint32_t i = 0; i < dimensions; i++) {
+    if (op.m_IndexType[i] != D3D10_SB_OPERAND_INDEX_IMMEDIATE32)
+      return false;
+    // The first of two is a control point count.
+    if (op.m_Index[i].m_RegIndex >= limit + (i + 1 < dimensions))
+      return false;
+  }
+  return true;
+}
 
 // What copying functions into their callers may add, in bytes.
 constexpr size_t kMaxInlinedSize = 16 << 20;
@@ -689,6 +718,8 @@ read_control_flow(
     case D3D10_SB_OPCODE_DCL_OUTPUT_SGV:
     case D3D10_SB_OPCODE_DCL_OUTPUT_SIV:
     case D3D10_SB_OPCODE_DCL_OUTPUT: {
+      if (!declares_valid_register(Inst.m_Operands[0], sm50_shader->shader_type))
+        return {};
       handle_signature(inputParser, outputParser, Inst, sm50_shader, phase);
       break;
     }
@@ -752,7 +783,8 @@ read_control_flow(
       break;
     }
     case D3D11_SB_OPCODE_DCL_HS_MAX_TESSFACTOR: {
-      sm50_shader->max_tesselation_factor = Inst.m_HSMaxTessFactorDecl.MaxTessFactor;
+      auto factor = Inst.m_HSMaxTessFactorDecl.MaxTessFactor;
+      sm50_shader->max_tesselation_factor = factor > 1.0f ? std::min(factor, 64.0f) : 1.0f;
       break;
     }
     case D3D10_SB_OPCODE_EMIT: {

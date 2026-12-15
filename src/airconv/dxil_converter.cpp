@@ -1261,12 +1261,11 @@ initialize(
       pRefl->GeometryShader.Primitive = shader->gs_input_primitive;
       break;
     case microsoft::D3D11_SB_HULL_SHADER: {
-      auto threads_per_patch = next_pow2(shader->hull_maximum_threads_per_patch);
-      if (threads_per_patch > 32) {
+      if (!shader->hull_maximum_threads_per_patch || shader->hull_maximum_threads_per_patch > 32) {
         errorOut << "Threadgroup size of tessellation pipeline is too large.";
         SM50_RETURN_ERROR(errorObj, ppError, 1);
       }
-      auto patch_per_group = 32 / threads_per_patch;
+      auto patch_per_group = 32 / next_pow2(shader->hull_maximum_threads_per_patch);
       float max_tesselation_factor = shader->max_tesselation_factor;
 
       while (estimate_payload_size(shader.get(), max_tesselation_factor, patch_per_group) > 16384) {

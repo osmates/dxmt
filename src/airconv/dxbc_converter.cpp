@@ -3,6 +3,7 @@
 #include "DXBCParser/ShaderBinary.h"
 #include "airconv_error.hpp"
 #include "airconv_metal_target.hpp"
+#include <algorithm>
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/Constants.h"
@@ -994,6 +995,22 @@ AIRCONV_API int SM50Initialize(
     SM50_RETURN_ERROR(errorObj, ppError, 1);
   }
 
+  // What has no register, such as a depth output, has ~0.
+  auto has_valid_registers = [](const CSignatureParser &signature) {
+    const D3D11_SIGNATURE_PARAMETER *parameters;
+    signature.GetParameters(&parameters);
+    return std::all_of(parameters, parameters + signature.GetNumParameters(), [](auto &parameter) {
+      return parameter.Register < 32 || parameter.Register == ~0u;
+    });
+  };
+  bool valid_registers = has_valid_registers(inputParser);
+  for (unsigned i = 0; i < D3D11_SO_STREAM_COUNT; i++)
+    valid_registers = valid_registers && has_valid_registers(*outputParser.Signature(i));
+  if (!valid_registers) {
+    errorOut << "Invalid DXBC bytecode: a signature has a register past the last one\0";
+    SM50_RETURN_ERROR(errorObj, ppError, 1);
+  }
+
   auto sm50_shader = std::make_unique<SM50ShaderInternal>();
   sm50_shader->shader_type = CodeParser.ShaderType();
   auto shader_info = &(sm50_shader->shader_info);
@@ -1212,12 +1229,11 @@ AIRCONV_API int SM50Initialize(
       pRefl->ThreadgroupSize[2] = sm50_shader->threadgroup_size[2];
     }
     if (sm50_shader->shader_type == microsoft::D3D11_SB_HULL_SHADER) {
-      auto threads_per_patch = next_pow2(sm50_shader->hull_maximum_threads_per_patch);
-      if (threads_per_patch > 32) {
+      if (!sm50_shader->hull_maximum_threads_per_patch || sm50_shader->hull_maximum_threads_per_patch > 32) {
         errorOut << "Threadgroup size of tessellation pipeline is too large.";
         SM50_RETURN_ERROR(errorObj, ppError, 1);
       }
-      auto patch_per_group = 32 / threads_per_patch;
+      auto patch_per_group = 32 / next_pow2(sm50_shader->hull_maximum_threads_per_patch);
       float max_tesselation_factor = sm50_shader->max_tesselation_factor;
 
       while (estimate_payload_size(sm50_shader.get(), max_tesselation_factor, patch_per_group) > 16384) {

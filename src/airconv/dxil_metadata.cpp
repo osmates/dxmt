@@ -68,6 +68,8 @@ parse_signature_element(MetadataReader r) {
   // A register has four columns; an element without a place has no start column, -1.
   if (element->cols < 1 || element->cols > 4 || element->start_col > 4 - (int32_t)element->cols)
     return metadata_error("signature element columns out of a register's range");
+  if (element->rows < 1 || element->rows > 32 || element->start_row > 32 - (int32_t)element->rows)
+    return metadata_error("signature element rows out of the registers' range");
   return std::move(*element);
 }
 
