@@ -3908,28 +3908,31 @@ test_declared_counts() {
       CHECK(name.c_str(), draw(input, gs).empty());
     }
 
-  auto geometry = [&](std::vector<uint32_t> declaration) {
-    auto shader = EditedShader(gs).declare(declaration);
+  auto geometry_made = [&](const EditedShader &shader) {
     Com<ID3D11GeometryShader> made;
     return SUCCEEDED(c.device->CreateGeometryShader(shader.bytes.data(), shader.bytes.size(), nullptr, &made));
   };
+  auto geometry = [&](std::vector<uint32_t> declaration) { return geometry_made(EditedShader(gs).declare(declaration)); };
   for (auto [vertices, made] : {std::pair(1024u, true), {1025u, false}, {0x80000000u, false}, {~0u, false}})
     CHECK("declared_counts.vertices", geometry({0x0200005e, vertices}) == made);
   for (auto [instances, made] : {std::pair(1u, true), {32u, true}, {0u, false}, {33u, false}, {~0u, false}})
     CHECK("declared_counts.instances", geometry({0x020000ce, instances}) == made);
 
-  /* The program up to its first instruction, 300000 emit_stream m0, ret. */
+  /* The program up to its first instruction, with o2 declared 9 times, 60000 emit_stream m0, ret. */
   std::vector<uint32_t> emits;
   for (size_t i = gs.chunk + 16; (EditedShader(gs).at(i) & 0x7ff) != 0x36;) {
     const uint32_t length = EditedShader(gs).at(i) >> 24 & 0x7f;
     for (uint32_t j = 0; j < length; j++, i += 4)
       emits.push_back(EditedShader(gs).at(i));
   }
-  for (uint32_t i = 0; i < 300000; i++)
+  for (uint32_t i = 0; i < 8; i++)
+    emits.insert(emits.end(), {0x03000065, 0x001020f2, 2});
+  for (uint32_t i = 0; i < 60000; i++)
     emits.insert(emits.end(), {0x03000075, 0x00110000, 0});
   emits.push_back(0x0100003e);
+  CHECK("declared_counts.emits_made", geometry_made(EditedShader(gs).program(emits)));
   auto img = draw(vs, EditedShader(gs).program(emits));
-  CHECK("declared_counts.emits", img.empty() || px_eq(img, 16, 8, 8, 0, 0, 0, 255, 1));
+  CHECK("declared_counts.emits", img.size() == 16 * 16 * 4 && px_eq(img, 16, 8, 8, 0, 0, 0, 255, 1));
 
   const std::vector<uint32_t> temps = {0x02000068, 1}, use_x0 = {0x06000036, 0x00100012, 0, 0x0020300a, 0, 0};
   struct {
