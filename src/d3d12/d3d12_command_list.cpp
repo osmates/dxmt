@@ -192,6 +192,47 @@ get_gs_vertex_count(D3D12_PRIMITIVE_TOPOLOGY primitive) {
   return {}; // unreachable
 }
 
+struct CopySize {
+  uint64_t width, height, depth;
+};
+
+static uint32_t
+BlockSize(const MTL_DXGI_FORMAT_DESC &Format) {
+  return Format.Flag & MTL_DXGI_FORMAT_BC ? 4 : 1;
+}
+
+// The size of a box in the texels of a format whose blocks stand for the source's, as a BC block does for a texel.
+static CopySize
+ConvertCopySize(const D3D12_BOX &Box, uint32_t FromBlock, uint32_t ToBlock) {
+  const uint64_t width = Box.right - Box.left, height = Box.bottom - Box.top;
+  return {
+      align(width, FromBlock) / FromBlock * ToBlock, align(height, FromBlock) / FromBlock * ToBlock, Box.back - Box.front
+  };
+}
+
+static bool
+CopyInSubresource(uint64_t X, uint64_t Y, uint64_t Z, const CopySize &Size, const D3D12_BOX &Extent, uint32_t Block) {
+  return X + Size.width <= align(Extent.right, Block) && Y + Size.height <= align(Extent.bottom, Block) &&
+         Z + Size.depth <= Extent.back;
+}
+
+static bool
+CopyInFootprint(
+    uint64_t X, uint64_t Y, uint64_t Z, const CopySize &Size, const D3D12_PLACED_SUBRESOURCE_FOOTPRINT &At,
+    const MTL_DXGI_FORMAT_DESC &Format, uint64_t DepthPitch, uint64_t BufferLength
+) {
+  constexpr uint64_t kMaxExtent = D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION;
+  // Keeps the sums below within 64 bits.
+  if (At.Offset > BufferLength || At.Footprint.Height > kMaxExtent || X + Size.width > kMaxExtent ||
+      Y + Size.height > kMaxExtent || Z + Size.depth > kMaxExtent)
+    return false;
+  const uint64_t block = BlockSize(Format);
+  const uint64_t columns = X / block + align(Size.width, block) / block;
+  const uint64_t rows = Y / block + align(Size.height, block) / block;
+  return columns * Format.BytesPerTexel + (rows - 1) * At.Footprint.RowPitch + (Z + Size.depth - 1) * DepthPitch <=
+         BufferLength - At.Offset;
+}
+
 // `Graphics`CommandList is a really confusing name
 class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12GraphicsCommandList> {
 
@@ -948,7 +989,8 @@ public:
       return;
     auto &src = static_cast<MTLD3D12Resource *>(pSrcBuffer)->buffer;
     auto &dst = static_cast<MTLD3D12Resource *>(pDstBuffer)->buffer;
-    if (!src || !dst)
+    if (!src || !dst || !ByteCount || SrcOffset > src->length() || ByteCount > src->length() - SrcOffset ||
+        DstOffset > dst->length() || ByteCount > dst->length() - DstOffset)
       return;
     if (!PreBlit())
       return;
@@ -1031,10 +1073,19 @@ public:
           return;
         }
 
-        auto block_width = src_format.Flag & MTL_DXGI_FORMAT_BC ? 4 : 1;
-        auto src_depth_pitch = dst->textureType() == WMTTextureType3D
+        const uint64_t block_width = BlockSize(src_format);
+        const uint64_t src_depth_pitch = dst->textureType() == WMTTextureType3D
                                    ? (pSrc->PlacedFootprint.Footprint.Height / block_width) * pSrc->PlacedFootprint.Footprint.RowPitch
                                    : 0;
+        if (!CopyInFootprint(
+                src_box.left, src_box.top, src_box.front, ConvertCopySize(src_box, 1, 1), pSrc->PlacedFootprint, src_format,
+                src_depth_pitch, src->length()
+            ) ||
+            !CopyInSubresource(
+                DstX, DstY, DstZ, ConvertCopySize(src_box, block_width, BlockSize(dst_format)),
+                GetResourceExtent(dst_desc, dst_level), BlockSize(dst_format)
+            ))
+          return;
 
         auto &cmd_cp = allocator_->EncodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_texture_withblitoption>();
         cmd_cp.type = WMTBlitCommandCopyFromBufferToTextureWithBlitOption;
@@ -1062,6 +1113,15 @@ public:
           return;
         }
         auto src_planar_count = src_format.PlanarCount;
+        if (!CopyInSubresource(
+                src_box.left, src_box.top, src_box.front, ConvertCopySize(src_box, 1, 1), full_src_box,
+                BlockSize(src_format)
+            ) ||
+            !CopyInSubresource(
+                DstX, DstY, DstZ, ConvertCopySize(src_box, BlockSize(src_format), BlockSize(dst_format)),
+                GetResourceExtent(dst_desc, dst_level), BlockSize(dst_format)
+            ))
+          return;
 
         // copy between depth-stencil texture is tricky
         if (dst_planar_count > 1 || src_planar_count > 1) {
@@ -1147,10 +1207,19 @@ public:
         }
         auto src_planar_count = src_format.PlanarCount;
 
-        auto block_width = dst_format.Flag & MTL_DXGI_FORMAT_BC ? 4 : 1;
-        auto dst_depth_pitch = src->textureType() == WMTTextureType3D
+        const uint64_t block_width = BlockSize(dst_format);
+        const uint64_t dst_depth_pitch = src->textureType() == WMTTextureType3D
                                    ? (pDst->PlacedFootprint.Footprint.Height / block_width) * pDst->PlacedFootprint.Footprint.RowPitch
                                    : 0;
+        if (!CopyInSubresource(
+                src_box.left, src_box.top, src_box.front, ConvertCopySize(src_box, 1, 1), full_src_box,
+                BlockSize(src_format)
+            ) ||
+            !CopyInFootprint(
+                DstX, DstY, DstZ, ConvertCopySize(src_box, BlockSize(src_format), block_width), pDst->PlacedFootprint,
+                dst_format, dst_depth_pitch, dst->length()
+            ))
+          return;
 
         auto &cmd_cp = allocator_->EncodeBlitCommand<wmtcmd_blit_copy_from_texture_to_buffer_withblitoption>();
         cmd_cp.type = WMTBlitCommandCopyFromTextureToBufferWithBlitOption;
@@ -1199,7 +1268,7 @@ public:
     if (DstDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
       auto &cmd_cp = allocator_->EncodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_buffer>();
       cmd_cp.type = WMTBlitCommandCopyFromBufferToBuffer;
-      cmd_cp.copy_length = SrcDesc.Width;
+      cmd_cp.copy_length = std::min(SrcDesc.Width, DstDesc.Width);
       cmd_cp.src = pSrc->buffer->current()->buffer();
       cmd_cp.src_offset = 0;
       cmd_cp.dst = pDst->buffer->current()->buffer();
@@ -1897,6 +1966,9 @@ public:
       auto Dst = static_cast<MTLD3D12Resource *>(pDstBuffer);
       if (!heap || !Dst || !Dst->buffer || StartIndex > heap->query_count ||
           QueryCount > heap->query_count - StartIndex)
+        return;
+      const uint64_t length = Dst->buffer->length(), size = QueryCount * sizeof(uint64_t);
+      if (AlignedDstBufferOffset > length || size > length - AlignedDstBufferOffset)
         return;
       allocator_->Retain(heap->query_heap);
       allocator_->Retain(Dst->buffer);

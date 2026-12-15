@@ -32,9 +32,10 @@ public:
     /**
     Two uint64_t are allocated for each occlusion query slot, one for binary occlusion.
     We need to store both numerical and binary value because we implement `ResolveQueryData` as a blit, where
-    `D3D12_QUERY_TYPE` actually matters
+    `D3D12_QUERY_TYPE` actually matters.
+    Every heap has them, as an application may begin an occlusion query on a heap of another type.
     */
-    auto query_size = pDesc->Type == D3D12_QUERY_HEAP_TYPE_OCCLUSION ? sizeof(uint64_t) * 2 : sizeof(uint64_t);
+    auto query_size = sizeof(uint64_t) * 2;
 
     WMTBufferInfo info;
     info.memory.set(nullptr);
