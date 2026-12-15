@@ -186,6 +186,10 @@ public:
 
   TextureViewKey createView(TextureViewDescriptor const &descriptor);
 
+  // Whether Metal can make this view of the texture: a type the texture's
+  // casts to, with its levels and slices inside the texture.
+  bool canView(TextureViewDescriptor const &descriptor) const;
+
   constexpr TextureAllocation *
   current() {
     return current_.ptr();

@@ -109,6 +109,40 @@ Texture::prepareAllocationViews(TextureAllocation *allocation) {
   allocation->version_ = version_;
 }
 
+bool
+Texture::canView(TextureViewDescriptor const &descriptor) const {
+  if (!descriptor.miplevelCount || descriptor.firstMiplevel + descriptor.miplevelCount > info_.mipmap_level_count)
+    return false;
+  if (!descriptor.arraySize || descriptor.firstArraySlice + descriptor.arraySize > arrayLength())
+    return false;
+  const auto from = info_.type;
+  const bool layered_2d = from == WMTTextureType2DArray || from == WMTTextureTypeCube || from == WMTTextureTypeCubeArray;
+  switch (descriptor.type) {
+  case WMTTextureType1D:
+    return descriptor.arraySize == 1 && (from == WMTTextureType1D || from == WMTTextureType1DArray);
+  case WMTTextureType1DArray:
+    return from == WMTTextureType1D || from == WMTTextureType1DArray;
+  case WMTTextureType2D:
+    return descriptor.arraySize == 1 && (from == WMTTextureType2D || layered_2d);
+  case WMTTextureType2DArray:
+    return from == WMTTextureType2D || layered_2d;
+  case WMTTextureTypeCube:
+  case WMTTextureTypeCubeArray:
+    if (!layered_2d || info_.width != info_.height || descriptor.arraySize % 6)
+      return false;
+    return descriptor.type == WMTTextureTypeCubeArray || descriptor.arraySize == 6;
+  case WMTTextureType3D:
+    return from == WMTTextureType3D;
+  case WMTTextureType2DMultisample:
+    return descriptor.arraySize == 1 &&
+           (from == WMTTextureType2DMultisample || from == WMTTextureType2DMultisampleArray);
+  case WMTTextureType2DMultisampleArray:
+    return from == WMTTextureType2DMultisample || from == WMTTextureType2DMultisampleArray;
+  default:
+    return false;
+  }
+}
+
 TextureViewKey
 Texture::createView(TextureViewDescriptor const &descriptor) {
   std::unique_lock<dxmt::shared_mutex> lock(mutex_);

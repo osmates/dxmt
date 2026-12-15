@@ -178,6 +178,8 @@ MTLD3D12CommandAllocatorImpl::EncodeIndirectComputeCommand(MTLD3D12CommandSignat
   info.gpu_resource_id = 0;
 
   auto icb = device_->GetMTLDevice().newIndirectCommandBuffer(info, MaxCount, WMTResourceStorageModeShared);
+  if (!icb)
+    return nullptr;
 
   auto [Ptr, Offset] = AllocateGPUHeap(sizeof(IndirectComputeCommandData), 16);
 
@@ -301,6 +303,8 @@ MTLD3D12CommandAllocatorImpl::EncodeIndirectRenderCommand(
     info.max_object_threadgroup_memory_binding = 0;
     info.gpu_resource_id = 0;
     auto icb = device_->GetMTLDevice().newIndirectCommandBuffer(info, MaxCount, WMTResourceStorageModePrivate | WMTResourceHazardTrackingModeUntracked);
+    if (!icb)
+      return nullptr;
 
     data->cmd_buf = info.gpu_resource_id;
 

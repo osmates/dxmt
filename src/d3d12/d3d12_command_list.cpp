@@ -523,7 +523,8 @@ public:
       dirty_state_.set(DirtyState::GraphicsPipelineState);
     }
 
-    if (!pso_graphics_)
+    // Without a root signature the pipeline reads root arguments nobody bound.
+    if (!pso_graphics_ || !rootsig_graphics_)
       return DrawCallStatus::Invalid;
 
     if (pso_graphics_->is_geometry && dirty_state_.test(DirtyState::Topology)) {
@@ -891,8 +892,8 @@ public:
       dirty_state_.set(DirtyState::ComputePipelineState);
     }
 
-    if (!pso_compute_)
-        return false;
+    if (!pso_compute_ || !rootsig_compute_)
+      return false;
 
     if (dirty_state_.test(DirtyState::ComputePipelineState)) {
       auto &cmd_setpso = allocator_->EncodeComputeCommand<wmtcmd_compute_setpso>();
@@ -1253,33 +1254,42 @@ public:
     auto DstLevel = DstSubresource % DstMips;
     auto DstSlice = DstSubresource / DstMips;
 
-    auto resolve = StartCommandListPass<ResolveEncoderData>();
-
     MTL_DXGI_FORMAT_DESC format_desc;
     if (FAILED(MTLQueryDXGIFormat(device_->GetMTLDevice(), Format, format_desc))) {
       ERR("ResolveSubresource: invalid format ", Format);
       return;
     }
+    auto &src = pSrc->texture;
+    auto &dst = pDst->texture;
+    auto format = format_desc.PixelFormat;
+    TextureViewDescriptor src_desc;
+    src_desc.format = format;
+    src_desc.type = src->textureType();
+    src_desc.arraySize = 1;
+    src_desc.firstArraySlice = SrcSubresource; // src must be a MS(Array) texture which has exactly 1 mipmap level
+    src_desc.miplevelCount = 1;
+    src_desc.firstMiplevel = 0;
+
+    TextureViewDescriptor dst_desc;
+    dst_desc.format = format;
+    dst_desc.type = WMTTextureType2D;
+    dst_desc.arraySize = 1;
+    dst_desc.firstArraySlice = DstSlice;
+    dst_desc.miplevelCount = 1;
+    dst_desc.firstMiplevel = DstLevel;
+
+    // Metal aborts on a resolve from a single-sampled texture, into a
+    // multisampled one or one of another size, and on a view it cannot make.
+    const bool same_size = std::max(dst->width() >> DstLevel, 1u) == src->width() &&
+                           std::max(dst->height() >> DstLevel, 1u) == src->height();
+    if (src->sampleCount() < 2 || dst->sampleCount() != 1 || !same_size || !src->canView(src_desc) ||
+        !dst->canView(dst_desc)) {
+      ERR("ResolveSubresource: cannot resolve subresource ", SrcSubresource, " into ", DstSubresource);
+      return;
+    }
+
+    auto resolve = StartCommandListPass<ResolveEncoderData>();
     {
-      auto format = format_desc.PixelFormat;
-      TextureViewDescriptor src_desc;
-      auto &src = pSrc->texture;
-      auto &dst = pDst->texture;
-      src_desc.format = format;
-      src_desc.type = src->textureType();
-      src_desc.arraySize = 1;
-      src_desc.firstArraySlice = SrcSubresource; // src must be a MS(Array) texture which has exactly 1 mipmap level
-      src_desc.miplevelCount = 1;
-      src_desc.firstMiplevel = 0;
-
-      TextureViewDescriptor dst_desc;
-      dst_desc.format = format;
-      dst_desc.type = WMTTextureType2D;
-      dst_desc.arraySize = 1;
-      dst_desc.firstArraySlice = DstSlice;
-      dst_desc.miplevelCount = 1;
-      dst_desc.firstMiplevel = DstLevel;
-
       auto src_view = src->createView(src_desc);
       auto dst_view = dst->createView(dst_desc);
 
@@ -2028,6 +2038,10 @@ public:
         return;
 
       auto cmd = allocator_->EncodeIndirectComputeCommand(sig, pso_compute_.ptr(), MaxCommandCount);
+      if (!cmd) {
+        ERR("ExecuteIndirect: no indirect command buffer for ", MaxCommandCount, " dispatches, refused");
+        return;
+      }
       cmd->max_count_buffer = CountBufferAddress;
       cmd->argument_buffer = ArgBufferAddress;
 
@@ -2053,6 +2067,10 @@ public:
 
     BumpVisibilityResultOffset();
     auto cmd = allocator_->EncodeIndirectRenderCommand(sig, pso_graphics_.ptr(), MaxCommandCount, topology_);
+    if (!cmd) {
+      ERR("ExecuteIndirect: no indirect command buffer for ", MaxCommandCount, " draws, refused");
+      return;
+    }
     cmd->max_count_buffer = CountBufferAddress;
     cmd->argument_buffer = ArgBufferAddress;
     cmd->primitive_type = primitive_type;
