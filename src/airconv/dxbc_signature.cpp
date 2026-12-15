@@ -710,6 +710,10 @@ void handle_signature_hs(
     unsigned reg = Inst.m_Operands[0].m_Index[0].m_RegIndex;
     auto mask = Inst.m_Operands[0].m_WriteMask >> 4;
     auto siv = Inst.m_OutputDeclSIV.Name;
+    if (phase == ~0u) {
+      max_output_register = std::max(reg + 1, max_output_register);
+      break;
+    }
     switch (siv) {
     case D3D11_SB_NAME_FINAL_QUAD_U_EQ_0_EDGE_TESSFACTOR:
     case D3D11_SB_NAME_FINAL_QUAD_V_EQ_0_EDGE_TESSFACTOR:
@@ -760,12 +764,8 @@ void handle_signature_hs(
       assert(0 && "Unexpected/unhandled hull shader output siv");
       break;
     }
-    if (phase != ~0u) {
-      max_patch_constant_output_register =
-        std::max(reg + 1, max_patch_constant_output_register);
-    } else {
-      max_output_register = std::max(reg + 1, max_output_register);
-    }
+    max_patch_constant_output_register =
+      std::max(reg + 1, max_patch_constant_output_register);
     break;
   }
   case D3D10_SB_OPCODE_DCL_OUTPUT: {
