@@ -65,22 +65,9 @@ parse_signature_element(MetadataReader r) {
   if (!element)
     return element.takeError();
 
-  MetadataReader tags = r.operand(10);
-  if (!tags.isNull()) {
-    auto pair_count = tags.operandCount();
-    if (!pair_count)
-      return pair_count.takeError();
-    for (unsigned i = 0; i + 1 < *pair_count; i += 2) {
-      auto tag = tags.operand(i).asUint();
-      if (!tag)
-        return tag.takeError();
-      auto value = tags.operand(i + 1).asUint();
-      if (!value)
-        return value.takeError();
-      if (static_cast<SignatureElementTag>(*tag) == SignatureElementTag::UsageCompMask)
-        element->usage_mask = *value;
-    }
-  }
+  // A register has four columns; an element without a place has no start column, -1.
+  if (element->cols < 1 || element->cols > 4 || element->start_col > 4 - (int32_t)element->cols)
+    return metadata_error("signature element columns out of a register's range");
   return std::move(*element);
 }
 
