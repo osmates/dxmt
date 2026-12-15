@@ -804,6 +804,10 @@ public:
     }
 
     if (status == DrawCallStatus::Tessellation) {
+      auto PatchCountPerInstance = cp_count ? VertexCountPerInstance / cp_count : 0;
+      if (!PatchCountPerInstance)
+        return;
+
       auto [Ptr, Offset] = allocator_->AllocateGPUHeap(sizeof(DXMT_DRAW_DYNAMIC_IB_ARGUMENTS), 32);
       DXMT_DRAW_DYNAMIC_IB_ARGUMENTS *draw_argument = reinterpret_cast<DXMT_DRAW_DYNAMIC_IB_ARGUMENTS *>(Ptr);
       draw_argument->StartVertexOrIndexLocation = StartVertexLocation;
@@ -814,7 +818,6 @@ public:
       draw_argument->IndexFormat = DXGI_FORMAT_UNKNOWN;
       draw_argument->IndexBuffer = 0;
 
-      auto PatchCountPerInstance = VertexCountPerInstance / cp_count;
       auto PatchPerGroup = 32 / pso_graphics_->tess_threads_per_patch;
       auto ThreadsPerPatch = pso_graphics_->tess_threads_per_patch;
       auto PatchPerObjectInstance = (PatchCountPerInstance - 1) / PatchPerGroup + 1;
@@ -889,6 +892,10 @@ public:
     }
 
     if (status == DrawCallStatus::Tessellation) {
+      auto PatchCountPerInstance = cp_count ? IndexCountPerInstance / cp_count : 0;
+      if (!PatchCountPerInstance)
+        return;
+
       auto [Ptr, Offset] = allocator_->AllocateGPUHeap(sizeof(DXMT_DRAW_DYNAMIC_IB_ARGUMENTS), 64);
       DXMT_DRAW_DYNAMIC_IB_ARGUMENTS *draw_argument = reinterpret_cast<DXMT_DRAW_DYNAMIC_IB_ARGUMENTS *>(Ptr);
       draw_argument->VertexOrIndexCountPerInstance = IndexCountPerInstance;
@@ -899,7 +906,6 @@ public:
       draw_argument->IndexFormat = index_type == WMTIndexTypeUInt16 ? DXGI_FORMAT_R16_UINT : DXGI_FORMAT_R32_UINT;
       draw_argument->IndexBuffer = index_buffer_address;
 
-      auto PatchCountPerInstance = IndexCountPerInstance / cp_count;
       auto PatchPerGroup = 32 / pso_graphics_->tess_threads_per_patch;
       auto ThreadsPerPatch = pso_graphics_->tess_threads_per_patch;
       auto PatchPerObjectInstance = (PatchCountPerInstance - 1) / PatchPerGroup + 1;
@@ -2277,6 +2283,8 @@ public:
       return;
     bool encode_binding = sig->UpdateRootArguments || sig->UpdateIndexBuffer || sig->UpdateVertexBuffers ||
                           pso_graphics_->is_geometry || pso_graphics_->is_tess;
+    if (pso_graphics_->is_tess && !cp_count)
+      return;
     DrawCallStatus status = PreDraw(encode_binding);
     if (status == DrawCallStatus::Invalid)
       return;
