@@ -220,8 +220,12 @@ ConvertCopySize(const D3D12_BOX &Box, uint32_t FromBlock, uint32_t ToBlock) {
 
 static bool
 CopyInSubresource(uint64_t X, uint64_t Y, uint64_t Z, const CopySize &Size, const D3D12_BOX &Extent, uint32_t Block) {
-  return X + Size.width <= align(Extent.right, Block) && Y + Size.height <= align(Extent.bottom, Block) &&
-         Z + Size.depth <= Extent.back;
+  // Whole blocks, but for what a level's last one covers.
+  auto fits = [Block](uint64_t offset, uint64_t size, uint64_t extent) {
+    return offset % Block == 0 && offset + size <= align(extent, Block) &&
+           ((offset + size) % Block == 0 || offset + size == extent);
+  };
+  return fits(X, Size.width, Extent.right) && fits(Y, Size.height, Extent.bottom) && Z + Size.depth <= Extent.back;
 }
 
 static bool
@@ -236,6 +240,10 @@ CopyInFootprint(
     return false;
   const uint64_t columns = X / Block + align(Size.width, Block) / Block;
   const uint64_t rows = Y / Block + align(Size.height, Block) / Block;
+  // Metal packs rows and images itself when a pitch is zero.
+  if (columns * TexelSize > At.Footprint.RowPitch ||
+      (Z + Size.depth > 1 && rows * At.Footprint.RowPitch > DepthPitch))
+    return false;
   return columns * TexelSize + (rows - 1) * At.Footprint.RowPitch + (Z + Size.depth - 1) * DepthPitch <=
          BufferLength - At.Offset;
 }
@@ -1035,6 +1043,108 @@ public:
     cmd_cp.copy_length = ByteCount;
   };
 
+  // Between textures, in a blit pass already begun.
+  void
+  CopySubresource(
+      MTLD3D12Resource *pDst, UINT DstSubresource, UINT DstX, UINT DstY, UINT DstZ, MTLD3D12Resource *pSrc,
+      UINT SrcSubresource, const D3D12_BOX &SrcBox
+  ) {
+    auto &dst = pDst->texture;
+    auto &src = pSrc->texture;
+    if (!dst || !src)
+      return;
+    const auto dst_desc = pDst->GetDesc(), src_desc = pSrc->GetDesc();
+    MTL_DXGI_FORMAT_DESC dst_format, src_format;
+    if (FAILED(MTLQueryDXGIFormat(device_->GetMTLDevice(), dst_desc.Format, dst_format)) ||
+        FAILED(MTLQueryDXGIFormat(device_->GetMTLDevice(), src_desc.Format, src_format))) {
+      WARN("CopySubresource: unsupported format ", src_desc.Format, " to ", dst_desc.Format);
+      return;
+    }
+    uint32_t dst_level = 0, dst_slice = 0, dst_planar = 0;
+    uint32_t src_level = 0, src_slice = 0, src_planar = 0;
+    DecomposeSubresource(dst_desc, DstSubresource, &dst_level, &dst_slice, &dst_planar);
+    DecomposeSubresource(src_desc, SrcSubresource, &src_level, &src_slice, &src_planar);
+
+    const uint32_t texel_size = PlaneTexelSize(src_format, src_planar);
+    if (texel_size != PlaneTexelSize(dst_format, dst_planar))
+      return;
+    const uint32_t src_block = BlockSize(src_format), dst_block = BlockSize(dst_format);
+    const auto dst_extent = GetResourceExtent(dst_desc, dst_level);
+    const auto dst_size = ConvertCopySize(SrcBox, src_block, dst_block);
+    if (!CopyInSubresource(
+            SrcBox.left, SrcBox.top, SrcBox.front, ConvertCopySize(SrcBox, 1, 1), GetResourceExtent(src_desc, src_level),
+            src_block
+        ) ||
+        !CopyInSubresource(DstX, DstY, DstZ, dst_size, dst_extent, dst_block))
+      return;
+
+    const uint64_t width = SrcBox.right - SrcBox.left, height = SrcBox.bottom - SrcBox.top,
+                   depth = SrcBox.back - SrcBox.front;
+    const bool planar = dst_format.PlanarCount > 1 || src_format.PlanarCount > 1;
+    if (!planar && src_block == dst_block) {
+      auto &cmd_cp = allocator_->EncodeBlitCommand<wmtcmd_blit_copy_from_texture_to_texture>();
+      cmd_cp.type = WMTBlitCommandCopyFromTextureToTexture;
+      cmd_cp.src = src->current()->texture();
+      cmd_cp.src_level = src_level;
+      cmd_cp.src_slice = src_slice;
+      cmd_cp.src_origin = {SrcBox.left, SrcBox.top, SrcBox.front};
+      cmd_cp.src_size = {width, height, depth};
+      cmd_cp.dst = dst->current()->texture();
+      cmd_cp.dst_level = dst_level;
+      cmd_cp.dst_slice = dst_slice;
+      cmd_cp.dst_origin = {DstX, DstY, DstZ};
+      return;
+    }
+
+    // Metal copies between texels and blocks, and one plane alone, only through a buffer.
+    if (dst_format.PlanarCount > 1 && src_format.PlanarCount > 1 && dst_planar != src_planar) {
+      WARN("CopySubresource: unmatched planar"); // just in case
+      return;
+    }
+    if (src_desc.SampleDesc.Count > 1)
+      return RefuseUnsupported(UnsupportedCall::Copy, "a multisampled copy through a buffer");
+
+    auto plane_option = [](const MTL_DXGI_FORMAT_DESC &format, uint32_t plane) {
+      return format.PlanarCount > 1 ? (plane ? WMTBlitOptionStencilFromDepthStencil : WMTBlitOptionDepthFromDepthStencil)
+                                    : WMTBlitOptionNone;
+    };
+    const uint64_t bytes_per_row = align(align(width, src_block) / src_block * texel_size, 256);
+    const uint64_t bytes_per_image = align(height, src_block) / src_block * bytes_per_row;
+    auto [temp_buffer, temp_buffer_offset] = allocator_->AllocateTempBuffer(bytes_per_image * depth, 256);
+    if (!temp_buffer)
+      return;
+
+    auto &cmd_to_tmp = allocator_->EncodeBlitCommand<wmtcmd_blit_copy_from_texture_to_buffer_withblitoption>();
+    cmd_to_tmp.type = WMTBlitCommandCopyFromTextureToBufferWithBlitOption;
+    cmd_to_tmp.src = src->current()->texture();
+    cmd_to_tmp.level = src_level;
+    cmd_to_tmp.slice = src_slice;
+    cmd_to_tmp.origin = {SrcBox.left, SrcBox.top, SrcBox.front};
+    cmd_to_tmp.size = {width, height, depth};
+    cmd_to_tmp.dst = temp_buffer;
+    cmd_to_tmp.offset = temp_buffer_offset;
+    cmd_to_tmp.bytes_per_image = depth > 1 ? bytes_per_image : 0;
+    cmd_to_tmp.bytes_per_row = bytes_per_row;
+    cmd_to_tmp.options = plane_option(src_format, src_planar);
+
+    auto &cmd_to_tex = allocator_->EncodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_texture_withblitoption>();
+    cmd_to_tex.type = WMTBlitCommandCopyFromBufferToTextureWithBlitOption;
+    cmd_to_tex.src = temp_buffer;
+    cmd_to_tex.src_offset = temp_buffer_offset;
+    cmd_to_tex.bytes_per_image = depth > 1 ? bytes_per_image : 0;
+    cmd_to_tex.bytes_per_row = bytes_per_row;
+    cmd_to_tex.dst = dst->current()->texture();
+    cmd_to_tex.level = dst_level;
+    cmd_to_tex.slice = dst_slice;
+    cmd_to_tex.origin = {DstX, DstY, DstZ};
+    // The last block of a level may reach past it.
+    cmd_to_tex.size = {
+        std::min<uint64_t>(dst_size.width, dst_extent.right - DstX),
+        std::min<uint64_t>(dst_size.height, dst_extent.bottom - DstY), depth
+    };
+    cmd_to_tex.options = plane_option(dst_format, dst_planar);
+  }
+
   void STDMETHODCALLTYPE
   CopyTextureRegion(
       const D3D12_TEXTURE_COPY_LOCATION *pDst, UINT DstX, UINT DstY, UINT DstZ, const D3D12_TEXTURE_COPY_LOCATION *pSrc,
@@ -1047,10 +1157,12 @@ public:
 
     auto src_desc = pSrc->pResource->GetDesc();
     auto dst_desc = pDst->pResource->GetDesc();
-    if ((pSrc->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX &&
-         pSrc->SubresourceIndex >= GetSubresourceCount(src_desc)) ||
-        (pDst->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX &&
-         pDst->SubresourceIndex >= GetSubresourceCount(dst_desc)))
+    auto valid = [](const D3D12_TEXTURE_COPY_LOCATION &location, const D3D12_RESOURCE_DESC &desc) {
+      return location.Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX
+                 ? location.SubresourceIndex < GetSubresourceCount(desc)
+                 : location.Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    };
+    if (!valid(*pSrc, src_desc) || !valid(*pDst, dst_desc))
       return;
     // Metal moves every sample, which a buffer or a texture with fewer has no room for.
     if (src_desc.SampleDesc.Count != dst_desc.SampleDesc.Count)
@@ -1141,92 +1253,10 @@ public:
                              : WMTBlitOptionNone;
         cmd_cp.origin = {DstX, DstY, DstZ};
       } else {
-        auto &src = static_cast<MTLD3D12Resource *>(pSrc->pResource)->texture;
-        if (!src)
-          return;
-
-        MTL_DXGI_FORMAT_DESC src_format;
-        if (FAILED(MTLQueryDXGIFormat(device_->GetMTLDevice(), src_desc.Format, src_format))) {
-          WARN("CopyTextureRegion: unsupported format ", src_desc.Format);
-          return;
-        }
-        auto src_planar_count = src_format.PlanarCount;
-        const uint32_t texel_size = PlaneTexelSize(src_format, src_planar);
-        if (texel_size != PlaneTexelSize(dst_format, dst_planar))
-          return;
-        if (!CopyInSubresource(
-                src_box.left, src_box.top, src_box.front, ConvertCopySize(src_box, 1, 1), full_src_box,
-                BlockSize(src_format)
-            ) ||
-            !CopyInSubresource(
-                DstX, DstY, DstZ, ConvertCopySize(src_box, BlockSize(src_format), BlockSize(dst_format)),
-                GetResourceExtent(dst_desc, dst_level), BlockSize(dst_format)
-            ))
-          return;
-
-        // copy between depth-stencil texture is tricky
-        if (dst_planar_count > 1 || src_planar_count > 1) {
-          // in this path, one/both of dst/src would be depth-stencil texture
-
-          if (dst_planar_count > 1 && src_planar_count > 1 && dst_planar != src_planar) {
-            WARN("CopyTextureRegion: unmatched planar"); // just in case
-            return;
-          }
-          if (src_desc.SampleDesc.Count > 1)
-            return RefuseUnsupported(UnsupportedCall::Copy, "CopyTextureRegion of multisampled depth");
-
-          auto width = src_box.right - src_box.left;
-          auto height = src_box.bottom - src_box.top;
-          auto bytes_per_row = align(width * texel_size, 256);
-          auto bytes_per_image = bytes_per_row * height;
-
-          auto [temp_buffer, temp_buffer_offset] = allocator_->AllocateTempBuffer(bytes_per_image, 256);
-          if (!temp_buffer)
-            return;
-
-          auto &cmd_to_tmp = allocator_->EncodeBlitCommand<wmtcmd_blit_copy_from_texture_to_buffer_withblitoption>();
-          cmd_to_tmp.type = WMTBlitCommandCopyFromTextureToBufferWithBlitOption;
-          cmd_to_tmp.src = src->current()->texture();
-          cmd_to_tmp.level = src_level;
-          cmd_to_tmp.slice = src_slice;
-          cmd_to_tmp.origin = {src_box.left, src_box.top, src_box.front};
-          cmd_to_tmp.size = {width, height, src_box.back - src_box.front};
-          cmd_to_tmp.dst = temp_buffer;
-          cmd_to_tmp.offset = temp_buffer_offset;
-          cmd_to_tmp.bytes_per_image = 0; // DSV cannot be 3D
-          cmd_to_tmp.bytes_per_row = bytes_per_row;
-          cmd_to_tmp.options = (src_planar_count > 1) ? (src_planar ? WMTBlitOptionStencilFromDepthStencil
-                                                                    : WMTBlitOptionDepthFromDepthStencil)
-                                                      : WMTBlitOptionNone;
-
-          auto &cmd_to_tex = allocator_->EncodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_texture_withblitoption>();
-          cmd_to_tex.type = WMTBlitCommandCopyFromBufferToTextureWithBlitOption;
-          cmd_to_tex.src = temp_buffer;
-          cmd_to_tex.src_offset = temp_buffer_offset;
-          cmd_to_tex.bytes_per_image = 0; // DSV cannot be 3D
-          cmd_to_tex.bytes_per_row = bytes_per_row;
-          cmd_to_tex.dst = dst->current()->texture();
-          cmd_to_tex.level = dst_level;
-          cmd_to_tex.slice = dst_slice;
-          cmd_to_tex.origin = {DstX, DstY, DstZ};
-          cmd_to_tex.size = {src_box.right - src_box.left, src_box.bottom - src_box.top, src_box.back - src_box.front};
-          cmd_to_tex.options = (dst_planar_count > 1) ? (dst_planar ? WMTBlitOptionStencilFromDepthStencil
-                                                                    : WMTBlitOptionDepthFromDepthStencil)
-                                                      : WMTBlitOptionNone;
-          return;
-        }
-
-        auto &cmd_cp = allocator_->EncodeBlitCommand<wmtcmd_blit_copy_from_texture_to_texture>();
-        cmd_cp.type = WMTBlitCommandCopyFromTextureToTexture;
-        cmd_cp.src = src->current()->texture();
-        cmd_cp.src_level = src_level;
-        cmd_cp.src_slice = src_slice;
-        cmd_cp.src_origin = {src_box.left, src_box.top, src_box.front};
-        cmd_cp.src_size = {src_box.right - src_box.left, src_box.bottom - src_box.top, src_box.back - src_box.front};
-        cmd_cp.dst = dst->current()->texture();
-        cmd_cp.dst_level = dst_level;
-        cmd_cp.dst_slice = dst_slice;
-        cmd_cp.dst_origin = {DstX, DstY, DstZ};
+        CopySubresource(
+            static_cast<MTLD3D12Resource *>(pDst->pResource), pDst->SubresourceIndex, DstX, DstY, DstZ,
+            static_cast<MTLD3D12Resource *>(pSrc->pResource), pSrc->SubresourceIndex, src_box
+        );
       }
     } else if (pDst->Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT) {
       auto &dst = static_cast<MTLD3D12Resource *>(pDst->pResource)->buffer;
@@ -1326,11 +1356,20 @@ public:
       return;
     }
 
-    // TODO: handle reinterpret copy
+    const UINT count = GetSubresourceCount(SrcDesc);
+    if (SrcDesc.MipLevels != DstDesc.MipLevels || SrcDesc.DepthOrArraySize != DstDesc.DepthOrArraySize ||
+        count != GetSubresourceCount(DstDesc))
+      return;
     if (pDst->texture->pixelFormat() != pSrc->texture->pixelFormat()) {
-      WARN("CopyResource: TODO: reinterpret copy");
+      for (UINT i = 0; i < count; i++) {
+        UINT level = 0, slice = 0, plane = 0;
+        DecomposeSubresource(SrcDesc, i, &level, &slice, &plane);
+        CopySubresource(pDst, i, 0, 0, 0, pSrc, i, GetResourceExtent(SrcDesc, level));
+      }
       return;
     }
+    if (SrcDesc.Width != DstDesc.Width || SrcDesc.Height != DstDesc.Height)
+      return;
 
     auto &cmd_cp = allocator_->EncodeBlitCommand<wmtcmd_blit_copy_texture>();
     cmd_cp.type = WMTBlitCommandCopyTexture;
