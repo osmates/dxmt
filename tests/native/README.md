@@ -261,6 +261,25 @@ hands it to one:
   `CreateRootSignature`;
 - a list executed after its allocator was reset is skipped, and runs again
   once reset onto the allocator;
+- a list records only between a `Reset` that succeeds and its `Close`. A
+  `Reset` onto an allocator another list is recording into, or one of another
+  type, fails and leaves the list closed with what it recorded before. One
+  call of every kind on a closed list, between another list's draws on the
+  same allocator, changes nothing, and the draws give their pixel;
+- 200 and 1000 occlusion queries in one list, each with a draw of its own
+  sample count or none, resolved in the list and as it closes, and one whose
+  heap is released before the list closes;
+- a list that records more than 256 MB, with a bundle executed 1024 times or
+  one `ResolveQueryData` of 2^23 queries, fails to close, the process grows
+  by no more than that, and the allocator takes the next list after a reset;
+- descriptor heaps of D3D12's most descriptors are made, 1,000,000 views or
+  2,048 samplers for shaders and 0xFFFFF otherwise, and one more is refused.
+  A heap that gets no memory returns E_OUTOFMEMORY;
+- a command signature that sets 64 root values, 32 vertex buffers and an
+  index buffer is made. More root values, constants past their parameter, a
+  33rd slot, over 98 arguments, and one without a draw or with an argument
+  after it are refused;
+- a queue's `Signal` and `Wait` without a fence return E_INVALIDARG;
 - WriteToSubresource with a box whose right or bottom edge comes before its
   left or top returns E_INVALIDARG and leaves the texture as it was;
 - BC1 and BC3 boxes on 4-texel block edges, one ending at a 6x6 mip's edge
@@ -332,10 +351,9 @@ hands it to one:
   one, reads as zero. Freed memory holds another buffer's address first, and
   the heaps have 65536 descriptors, as macOS zeroes smaller blocks itself.
 
-The handle, heap, root signature, allocator, box, `WriteBufferImmediate`,
-clear, queue, fence, view, resolve, bundle, unsupported call, feature,
-pipeline field, copy and unwritten descriptor cases run each in a process of their own (`d3d12_test --only <name>`), so one that
-crashes the library counts as a failure and the rest still run.
+The cases in `kIsolatedTests` run each in a process of their own
+(`d3d12_test --only <name>`), so one that crashes the library counts as a
+failure and the rest still run.
 
 Its DXIL shaders are compiled offline with dxc and embedded (`shaders_dxil.h`,
 regenerate with `xxd -n dxil_<name> -i <name>.cso`, the command line is at the
