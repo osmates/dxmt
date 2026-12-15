@@ -327,11 +327,14 @@ hands it to one:
 - `CopyBufferRegion`, `CopyTextureRegion` and `ResolveQueryData` up to the last
   byte of a buffer, footprint or subresource are made, and past it, with
   offsets and pitches up to 2^64 and 2^32, change nothing. Occlusion queries
-  on a heap of timestamps stay inside it.
+  on a heap of timestamps stay inside it;
+- a descriptor never written in a CPU-only heap, copied to a shader-visible
+  one, reads as zero. Freed memory holds another buffer's address first, and
+  the heaps have 65536 descriptors, as macOS zeroes smaller blocks itself.
 
 The handle, heap, root signature, allocator, box, `WriteBufferImmediate`,
 clear, queue, fence, view, resolve, bundle, unsupported call, feature,
-pipeline field and copy cases run each in a process of their own (`d3d12_test --only <name>`), so one that
+pipeline field, copy and unwritten descriptor cases run each in a process of their own (`d3d12_test --only <name>`), so one that
 crashes the library counts as a failure and the rest still run.
 
 Its DXIL shaders are compiled offline with dxc and embedded (`shaders_dxil.h`,

@@ -5332,6 +5332,89 @@ static void test_copy_bounds(ID3D12Device *device) {
       object->Release();
 }
 
+// A descriptor never written in a CPU-only heap reads as none once copied where a shader can use it, not as what the
+// process had in that memory before: here, the address of a buffer the heap never saw.
+static void test_descriptors_never_written(ID3D12Device *device) {
+  const char *T = "descriptors_never_written";
+  const auto kType = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+  // macOS zeroes smaller blocks as they are freed, so only a heap this large could show the old contents.
+  constexpr UINT kDescriptors = 65536, kHeaps = 16, kWords = 64;
+  const UINT indices[] = {0, kDescriptors / 2, kDescriptors - 1};
+  constexpr UINT kReads = kHeaps * 3;
+  auto *secret = make_buffer(device, D3D12_HEAP_TYPE_UPLOAD, 65536);
+  auto *out = make_buffer(device, D3D12_HEAP_TYPE_DEFAULT, kReads * kWords * 4, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+  auto *back = make_buffer(device, D3D12_HEAP_TYPE_READBACK, kReads * kWords * 4);
+  auto *visible = make_heap(device, kType, kReads * 2, true);
+  ID3D12RootSignature *rs = nullptr;
+  device->CreateRootSignature(0, dxil_cs_bounds_raw_sm62, dxil_cs_bounds_raw_sm62_len, __uuidof(ID3D12RootSignature),
+                              (void **)&rs);
+  ID3D12PipelineState *pso = nullptr;
+  D3D12_COMPUTE_PIPELINE_STATE_DESC pd = {};
+  pd.pRootSignature = rs;
+  pd.CS = {dxil_cs_bounds_raw_sm62, dxil_cs_bounds_raw_sm62_len};
+  if (rs)
+    device->CreateComputePipelineState(&pd, __uuidof(ID3D12PipelineState), (void **)&pso);
+  OneList one(device);
+  UINT *words = nullptr;
+  CHECK(T, secret && out && back && visible && pso && one.ok() && SUCCEEDED(secret->Map(0, nullptr, (void **)&words)));
+  if (!words || !pso || !one.ok())
+    return;
+  std::fill_n(words, 65536 / 4, 0xc0deu);
+
+  std::vector<std::vector<UINT64>> before(64);
+  for (auto &block : before)
+    block.assign(kDescriptors * 4, secret->GetGPUVirtualAddress());
+  before.clear();
+
+  const UINT step = device->GetDescriptorHandleIncrementSize(kType);
+  std::vector<ID3D12DescriptorHeap *> heaps;
+  one.list->SetDescriptorHeaps(1, &visible);
+  one.list->SetComputeRootSignature(rs);
+  one.list->SetPipelineState(pso);
+  for (UINT read = 0; read < kReads; read++) {
+    if (read % 3 == 0)
+      heaps.push_back(make_heap(device, kType, kDescriptors, false));
+    if (!heaps.back())
+      break;
+    auto cpu = at(device, kType, visible->GetCPUDescriptorHandleForHeapStart(), read * 2);
+    device->CopyDescriptorsSimple(
+        1, cpu, at(device, kType, heaps.back()->GetCPUDescriptorHandleForHeapStart(), indices[read % 3]), kType);
+    D3D12_UNORDERED_ACCESS_VIEW_DESC ud = {};
+    ud.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+    ud.Format = DXGI_FORMAT_R32_TYPELESS;
+    ud.Buffer.FirstElement = read * kWords;
+    ud.Buffer.NumElements = kWords;
+    ud.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
+    cpu.ptr += step;
+    device->CreateUnorderedAccessView(out, nullptr, &ud, cpu);
+    auto gpu = visible->GetGPUDescriptorHandleForHeapStart();
+    gpu.ptr += (UINT64)read * 2 * step;
+    one.list->SetComputeRootDescriptorTable(0, gpu);
+    one.list->Dispatch(1, 1, 1);
+  }
+  D3D12_RESOURCE_BARRIER barrier = {};
+  barrier.Transition.pResource = out;
+  barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+  barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+  one.list->ResourceBarrier(1, &barrier);
+  one.list->CopyBufferRegion(back, 0, out, 0, kReads * kWords * 4);
+  CHECK(T, one.run());
+  UINT *got = nullptr, leaked = 0, wrong = 0;
+  CHECK(T, SUCCEEDED(back->Map(0, nullptr, (void **)&got)));
+  for (UINT i = 0; got && i < kReads * kWords; i++) {
+    leaked += got[i] == 0xc0de + 1000;
+    wrong += got[i] != 1000;
+  }
+  printf("[INFO] %s: %u of %u words not zero, %u of them the buffer's\n", T, wrong, kReads * kWords, leaked);
+  CHECK(T, got && !wrong);
+  for (auto *heap : heaps)
+    if (heap)
+      heap->Release();
+  for (IUnknown *object : {(IUnknown *)pso, (IUnknown *)rs, (IUnknown *)visible, (IUnknown *)back, (IUnknown *)out,
+                           (IUnknown *)secret})
+    object->Release();
+}
+
 struct IsolatedTest {
   const char *name;
   void (*run)(ID3D12Device *);
@@ -5368,6 +5451,7 @@ static const IsolatedTest kIsolatedTests[] = {
     {"feature_support", test_feature_support},
     {"pipeline_fields", test_pipeline_fields},
     {"copy_bounds", test_copy_bounds},
+    {"descriptors_never_written", test_descriptors_never_written},
 };
 
 // Runs `test` in a copy of this program, `--only <name>`, and takes its counts
