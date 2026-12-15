@@ -1916,7 +1916,7 @@ public:
     auto CheckedFlags = Flags & DepthStencilPlanarFlags(AttachmentDesc.Texture->pixelFormat(AttachmentDesc.View));
     if (!CheckedFlags)
       return;
-    if (Rects) {
+    if (RectCount) {
       EndCommandListPass();
       allocator_->Retain(AttachmentDesc.Texture);
       allocator_->clear_rtv_.begin(AttachmentDesc.Texture, AttachmentDesc.View, 0, CheckedFlags);
@@ -1960,7 +1960,7 @@ public:
     }
     if (!AttachmentDesc.Texture || !Color || (RectCount && !Rects))
       return;
-    if (Rects) {
+    if (RectCount) {
       EndCommandListPass();
       allocator_->Retain(AttachmentDesc.Texture);
       allocator_->clear_rtv_.begin(AttachmentDesc.Texture, AttachmentDesc.View, AttachmentDesc.DepthPlane);
