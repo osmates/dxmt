@@ -103,7 +103,8 @@ template <> struct MetadataValue<std::vector<uint32_t>> {
   get(const llvm::Metadata *md) {
     std::vector<uint32_t> out;
     if (const auto *m = llvm::dyn_cast_or_null<llvm::ConstantAsMetadata>(md)) {
-      if (const auto *seq = llvm::dyn_cast<llvm::ConstantDataSequential>(m->getValue())) {
+      const auto *seq = llvm::dyn_cast<llvm::ConstantDataSequential>(m->getValue());
+      if (seq && seq->getElementType()->isIntegerTy()) {
         out.reserve(seq->getNumElements());
         for (unsigned i = 0; i < seq->getNumElements(); ++i)
           out.push_back(static_cast<uint32_t>(seq->getElementAsInteger(i)));

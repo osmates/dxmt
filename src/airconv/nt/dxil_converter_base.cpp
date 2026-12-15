@@ -866,6 +866,20 @@ Converter::MakeVec(ArrayRef<Value *> Components) {
 }
 
 Value *
+Converter::ClampArrayIndex(const dxmt::dxbc::TextureDescirptor &Descriptor, Value *Coordinate) {
+  auto *Index = air.CreateConvertToSigned(air.CreateFPUnOp(AIRBuilder::rint, Coordinate));
+  Value *Length = ir.CreateTrunc(ir.CreateLShr(Descriptor.Metadata, 32), ir.getInt32Ty());
+  // A cube array's length counts its faces.
+  if (Descriptor.ResourceKindLogical == Texture::texturecube_array ||
+      Descriptor.ResourceKindLogical == Texture::depthcube_array)
+    Length = ir.CreateUDiv(Length, ir.getInt32(6));
+  return air.CreateIntBinOp(
+      AIRBuilder::min, air.CreateIntBinOp(AIRBuilder::max, Index, ir.getInt32(0), true),
+      ir.CreateSub(Length, ir.getInt32(1)), true
+  );
+}
+
+Value *
 Converter::AddOffsetIfNeeded(Value *Coord, int32_t Offset) {
   if (Offset == 0)
     return Coord;
@@ -2040,17 +2054,14 @@ Converter::EmitSample(const CallInst &Call, uint32_t OpId) {
   Value *Coord = nullptr;
   Value *Array = nullptr;
 
-  auto ConvertArrayIndexFromFloat = [this](Value *Value) {
-    return air.CreateConvertToSigned(air.CreateFPUnOp(AIRBuilder::rint, Value));
-  };
-
   switch (TextureDescriptor->ResourceKindLogical) {
+  // A 1D texture is Metal's 2D texture of one row, whose middle is the row itself.
   case Texture::texture1d:
-    Coord = MakeVec({*C0, air.getFloat(0)});
+    Coord = MakeVec({*C0, air.getFloat(0.5f)});
     break;
   case Texture::texture1d_array:
-    Coord = MakeVec({*C0, air.getFloat(0)});
-    Array = ConvertArrayIndexFromFloat(*C1);
+    Coord = MakeVec({*C0, air.getFloat(0.5f)});
+    Array = ClampArrayIndex(*TextureDescriptor, *C1);
     break;
   case Texture::texture2d:
   case Texture::depth2d:
@@ -2059,7 +2070,7 @@ Converter::EmitSample(const CallInst &Call, uint32_t OpId) {
   case Texture::texture2d_array:
   case Texture::depth2d_array:
     Coord = MakeVec({*C0, *C1});
-    Array = ConvertArrayIndexFromFloat(*C2);
+    Array = ClampArrayIndex(*TextureDescriptor, *C2);
     break;
   case Texture::texture3d:
     Coord = MakeVec({*C0, *C1, *C2});
@@ -2071,7 +2082,7 @@ Converter::EmitSample(const CallInst &Call, uint32_t OpId) {
   case Texture::texturecube_array:
   case Texture::depthcube_array:
     Coord = MakeVec({*C0, *C1, *C2});
-    Array = ConvertArrayIndexFromFloat(*C3);
+    Array = ClampArrayIndex(*TextureDescriptor, *C3);
     break;
   default:
     return unsupported(
@@ -2136,8 +2147,8 @@ Converter::EmitSample(const CallInst &Call, uint32_t OpId) {
     case Texture::texture1d:
     case Texture::texture1d_array:
       std::tie(Value, Residency) = air.CreateSampleGrad(
-          Texture, TextureDescriptor->ResourceHandle, Sampler, Coord, Array, MakeVec({*DDX0, *DDX0}),
-          MakeVec({*DDY0, *DDY0}), Offset
+          Texture, TextureDescriptor->ResourceHandle, Sampler, Coord, Array, MakeVec({*DDX0, air.getFloat(0)}),
+          MakeVec({*DDY0, air.getFloat(0)}), Offset
       );
       break;
     case Texture::texture2d:
@@ -2213,10 +2224,6 @@ Converter::EmitGather(const CallInst &Call, uint32_t OpId) {
   Value *Coord = nullptr;
   Value *Array = nullptr;
 
-  auto ConvertArrayIndexFromFloat = [this](Value *Value) {
-    return air.CreateConvertToSigned(air.CreateFPUnOp(AIRBuilder::rint, Value));
-  };
-
   switch (TextureDescriptor->ResourceKindLogical) {
   case Texture::texture2d:
   case Texture::depth2d:
@@ -2226,7 +2233,7 @@ Converter::EmitGather(const CallInst &Call, uint32_t OpId) {
   case Texture::texture2d_array:
   case Texture::depth2d_array:
     Coord = MakeVec({*C0, *C1});
-    Array = ConvertArrayIndexFromFloat(*C2);
+    Array = ClampArrayIndex(*TextureDescriptor, *C2);
     Offset = MakeVec({*O0, *O1});
     break;
   case Texture::texturecube:
@@ -2237,7 +2244,7 @@ Converter::EmitGather(const CallInst &Call, uint32_t OpId) {
   case Texture::texturecube_array:
   case Texture::depthcube_array:
     Coord = MakeVec({*C0, *C1, *C2});
-    Array = ConvertArrayIndexFromFloat(*C3);
+    Array = ClampArrayIndex(*TextureDescriptor, *C3);
     Offset = air.getInt2(0, 0);
     break;
   default:
@@ -2696,7 +2703,7 @@ Converter::EmitCalculateLOD(const CallInst &Call) {
   switch (TextureDescriptor->ResourceKindLogical) {
   case Texture::texture1d:
   case Texture::texture1d_array:
-    Coord = MakeVec({*C0, air.getFloat(0)});
+    Coord = MakeVec({*C0, air.getFloat(0.5f)});
     break;
   case Texture::texture2d:
   case Texture::depth2d:
@@ -3013,14 +3020,15 @@ Converter::EmitEval(const CallInst &Call, uint32_t OpId) {
   const auto &signature = entry.inputs[*Element];
   if (signature.start_row < 0 || signature.start_col < 0)
     return unsupported("dxil: eval signature element is not mapped");
+  if (*Row >= signature.rows)
+    return unsupported("dxil: eval row out of range");
 
   auto *Type = Call.getType();
-  uint32_t Reg = (uint32_t)signature.start_row + *Row;
   uint32_t Lane = (uint32_t)signature.start_col + *Component;
   if (Lane > 3)
     return unsupported("dxil: eval component out of range");
 
-  auto iter = ctx.resource.interpolant_map.find(Reg);
+  auto iter = ctx.resource.interpolant_map.find(interpolant_key(*Element, *Row));
   if (iter == ctx.resource.interpolant_map.end())
     return unsupported("dxil: no eval interpolant");
 

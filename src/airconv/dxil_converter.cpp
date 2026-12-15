@@ -476,14 +476,15 @@ initialize_pixel_signature(dxmt::dxbc::SM50ShaderInternal *shader) {
           return err;
         shader->signature_handlers.push_back([=, user = *user, reg = reg + row,
                                               interpolation = *interpolation](SignatureContext &ctx) {
-          bool pull_mode = bool(ctx.pull_mode_reg_mask & (1 << i)) && interpolation != air::Interpolation::flat;
+          bool pull_mode =
+              i < 32 && (ctx.pull_mode_reg_mask & (1u << i)) && interpolation != air::Interpolation::flat;
           uint32_t arg = ctx.func_signature.DefineInput(
               air::InputFragmentStageIn{
                   .user = user, .type = *msl_type, .interpolation = interpolation, .pull_mode = pull_mode
               }
           );
           if (pull_mode) {
-            ctx.resource.interpolant_map[reg] = interpolant_descriptor{
+            ctx.resource.interpolant_map[interpolant_key(i, row)] = interpolant_descriptor{
                 arg, (interpolation == air::Interpolation::sample_perspective ||
                       interpolation == air::Interpolation::center_perspective ||
                       interpolation == air::Interpolation::centroid_perspective)
@@ -567,12 +568,12 @@ initialize_pixel_signature(dxmt::dxbc::SM50ShaderInternal *shader) {
     const auto &element = entry.outputs[i];
     if (element.rows != 1)
       return unsupported("dxil: unsupported pixel shader output layout");
-    uint32_t reg = (uint32_t)element.start_row;
-    uint32_t mask = element_register_mask(element);
     switch (element.semantic_kind) {
     case SemanticKind::Target: {
-      if (element.start_row < 0 || element.start_col < 0 || reg >= 8)
+      if (element.start_row < 0 || element.start_col < 0 || element.start_row >= 8)
         return unsupported("dxil: unsupported pixel shader output layout");
+      uint32_t reg = (uint32_t)element.start_row;
+      uint32_t mask = element_register_mask(element);
       auto msl_type = to_signature_msl_type(element.component_type);
       if (!msl_type)
         return unsupported("dxil: unsupported pixel shader output component type");
@@ -704,7 +705,7 @@ initialize_geometry_signature(dxmt::dxbc::SM50ShaderInternal *shader) {
         shader->func_signature.DefineMeshVertexOutput(
             air::OutputMeshData{.user = *user, .type = *msl_type, .index = mesh_vertex_data_index}
         );
-        mesh_output_handlers.push_back([=, type = *msl_type](MeshOutputContext &output, IOHelper &io) {
+        mesh_output_handlers.push_back([=, reg = reg + row, type = *msl_type](MeshOutputContext &output, IOHelper &io) {
           io.PopulateMeshOutputVertexData(reg, mask, mesh_vertex_data_index, output.vertex_id, type);
         });
       }
@@ -880,7 +881,7 @@ initialize_domain_signature(dxmt::dxbc::SM50ShaderInternal *shader) {
         shader->func_signature.DefineMeshVertexOutput(
             air::OutputMeshData{.user = *user, .type = *msl_type, .index = mesh_vertex_data_index}
         );
-        mesh_output_handlers.push_back([=, type = *msl_type](MeshOutputContext &output, IOHelper &io) {
+        mesh_output_handlers.push_back([=, reg = reg + row, type = *msl_type](MeshOutputContext &output, IOHelper &io) {
           io.PopulateMeshOutputVertexData(reg, mask, mesh_vertex_data_index, output.vertex_id, type);
         });
       }
@@ -1022,7 +1023,7 @@ initialize_shader(dxmt::dxbc::SM50ShaderInternal *shader, const Info &info) {
       shader->input_control_point_count = property.hs_state.input_control_point_count;
       shader->output_control_point_count = property.hs_state.output_control_point_count;
       shader->hull_maximum_threads_per_patch =
-          std::max(shader->input_control_point_count, shader->output_control_point_count);
+          std::max({1u, shader->input_control_point_count, shader->output_control_point_count});
       shader->tessellation_partition = (microsoft::D3D11_SB_TESSELLATOR_PARTITIONING)property.hs_state.partitioning;
       shader->tessellator_output_primitive =
           (microsoft::D3D11_SB_TESSELLATOR_OUTPUT_PRIMITIVE)property.hs_state.output_primitive;

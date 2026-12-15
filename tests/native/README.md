@@ -263,6 +263,26 @@ hands it to one:
   a quad from a vertex buffer, with and without the geometry shader, and a patch
   through the hull and domain shaders draw the colour their vertices give, and
   `ps_crafted_vertex_index.ll`, which reads an input by vertex, is refused;
+- the programs `craft_metadata.py` makes, with `dxil_assemble`, of the ones
+  above and one edit each to the metadata that sizes the converter's arrays
+  and loops: a signature element with 2^24, 2^20 or no rows, past the 32nd
+  register, before the first column, with fewer semantic indices than rows,
+  with half ones, or null; 2^31 control points, 33 instances, 2^32 threads, a
+  fourth domain; a hull shader without its state or its patch constant
+  function, its state in a vertex shader, and an entry point without a body.
+  Each is refused for its reason;
+- the programs of `signatures.hlsl`: an element of three rows out of a
+  geometry and out of a domain shader reaches the pixel shader row by row, 31
+  rows beside SV_Position fill the 32 registers, and `EvaluateAttribute` at a
+  sample, the centroid and an offset reads each of two inputs DXC packs into
+  one register;
+- the programs of `layers.hlsl`: 1D, 2D, cube and depth arrays sampled,
+  gathered and compared at layers -1, -0.4, 1, 2, 3 and 1000 of a view that
+  starts past the texture's first layer read layer 0 for the first two and
+  the view's last from there on;
+- a 1D texture and array under a linear filter with a border, from DXC's DXIL
+  and fxc's DXBC, read their one row with none of the border, and a
+  derivative along it alone picks the level;
 - CPU descriptor handles as a guest hands them back, on every heap type and
   on CPU-only and shader-visible heaps: a random value and 0, a handle into a
   released heap and into the heap made after it (whose start must differ), a

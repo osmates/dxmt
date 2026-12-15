@@ -16,6 +16,7 @@
 #include "llvm/Support/raw_ostream.h"
 
 #include <algorithm>
+#include <cmath>
 #include <iterator>
 #include <optional>
 
@@ -82,11 +83,15 @@ parse_signature_element(MetadataReader r) {
   if (!element)
     return element.takeError();
 
-  // A register has four columns; an element without a place has no start column, -1.
-  if (element->cols < 1 || element->cols > 4 || element->start_col > 4 - (int32_t)element->cols)
+  // A signature has 32 registers of four columns; an element without a place starts at row and column -1.
+  if (element->rows < 1 || element->rows > 32 || element->start_row < -1 ||
+      element->start_row > 32 - (int32_t)element->rows)
+    return metadata_error("signature element rows out of a signature's range");
+  if (element->cols < 1 || element->cols > 4 || element->start_col < -1 ||
+      element->start_col > 4 - (int32_t)element->cols)
     return metadata_error("signature element columns out of a register's range");
-  if (element->rows < 1 || element->rows > 32 || element->start_row > 32 - (int32_t)element->rows)
-    return metadata_error("signature element rows out of the registers' range");
+  if (element->semantic_indices.size() < element->rows)
+    return metadata_error("signature element with fewer semantic indices than rows");
   return std::move(*element);
 }
 
@@ -236,6 +241,9 @@ parse_num_threads(MetadataReader r) {
   });
   if (!num_threads)
     return num_threads.takeError();
+  auto [x, y, z] = *num_threads;
+  if (x < 1 || x > 1024 || y < 1 || y > 1024 || z < 1 || z > 64 || x * y * z > 1024)
+    return metadata_error("thread group size out of Direct3D's range");
   return *num_threads;
 }
 
@@ -267,6 +275,8 @@ parse_property(EntryPropertyTag tag, MetadataReader r) {
     );
     if (!state)
       return state.takeError();
+    if (state->max_vertex_count > 1024 || state->instance_count < 1 || state->instance_count > 32)
+      return metadata_error("geometry shader vertex or instance count out of Direct3D's range");
     property.gs_state = *state;
     break;
   }
@@ -284,6 +294,13 @@ parse_property(EntryPropertyTag tag, MetadataReader r) {
         );
     if (!state)
       return state.takeError();
+    if (!state->patch_constant_function || state->patch_constant_function->isDeclaration())
+      return metadata_error("hull shader without a patch constant function");
+    if (state->input_control_point_count > 32 || state->output_control_point_count > 32)
+      return metadata_error("hull shader control point count out of Direct3D's range");
+    if (state->domain > 3 || state->partitioning > 4 || state->output_primitive > 4 ||
+        std::isnan(state->max_tessellation_factor))
+      return metadata_error("hull shader tessellator state out of Direct3D's range");
     property.hs_state = *state;
     break;
   }
@@ -294,6 +311,8 @@ parse_property(EntryPropertyTag tag, MetadataReader r) {
         });
     if (!state)
       return state.takeError();
+    if (state->domain > 3)
+      return metadata_error("domain shader domain out of Direct3D's range");
     property.ds_state = *state;
     break;
   }

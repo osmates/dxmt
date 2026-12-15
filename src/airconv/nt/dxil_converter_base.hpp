@@ -33,6 +33,12 @@ llvm::Error unsupported(llvm::StringRef what);
 // The opcode of a dx.op call whose callee's type is DXIL's for that operation, from DXC's op table.
 llvm::Expected<uint32_t> CheckDxilOpCall(const llvm::CallInst &Call);
 
+// EvaluateAttribute names an element and its row, as elements may share a register.
+inline uint32_t
+interpolant_key(uint32_t element, uint32_t row) {
+  return element * 32 + row;
+}
+
 class Converter {
 public:
   Converter(const EntryPoint &entry, dxmt::dxbc::context &ctx);
@@ -68,6 +74,7 @@ private:
   llvm::Value *BitcastIfNeeded(llvm::Value *Value, llvm::Type *Type);
   llvm::Value *BuildResRet(const llvm::CallInst &Call, llvm::Value *VecOrScalar, llvm::Value *Residency);
   llvm::Value *MakeVec(llvm::ArrayRef<llvm::Value *> Components);
+  llvm::Value *ClampArrayIndex(const dxmt::dxbc::TextureDescirptor &Descriptor, llvm::Value *Coordinate);
   llvm::Value *AddOffsetIfNeeded(llvm::Value *Coord, int32_t Offset);
   llvm::Expected<std::tuple<llvm::Value *, llvm::Value *, llvm::Value *>> BuildRwAddress(
       llvm::air::Texture::ResourceKind LogicalKind, llvm::Value *C0, llvm::Value *C1, llvm::Value *C2,
