@@ -280,7 +280,8 @@ public:
     return length_;
   };
 
-  WMTPixelFormat pixelFormat(BufferViewKey view) const {
+  WMTPixelFormat pixelFormat(BufferViewKey view) {
+    std::lock_guard<dxmt::mutex> lock(mutex_);
     return viewDescriptors_[view.index].format;
   }
 
