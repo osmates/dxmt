@@ -300,6 +300,10 @@ public:
 
   CallInst *CreateSIMDBroadcastFirst(Value *Operand);
 
+  CallInst *CreateSIMDBroadcast(Value *Operand, Value *LaneId);
+
+  CallInst *CreateSIMDIsHelperThread();
+
   /* Math */
 
   Value *CreateFMA(Value *X, Value *Y, Value *Z);

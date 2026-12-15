@@ -60,9 +60,21 @@ directx-native's headers, which Meson's setup fetches.  It checks what a
 Windows guest's driver needs from DXMT's Direct3D 12 when an embedder hands it
 to one:
 
-- the wave lane counts of `D3D12_FEATURE_D3D12_OPTIONS1`, which Windows'
-  runtime refuses below 4 lanes or out of order whether or not wave operations
-  are offered;
+- `D3D12_FEATURE_D3D12_OPTIONS1`: wave operations offered at Apple GPUs' 32
+  lanes, and lane counts that Windows' runtime takes, which it refuses below 4
+  lanes or out of order whether or not wave operations are offered;
+- shader model 6.0's wave operations from `cs_wave_sm60.hlsl`, each group of
+  them a program of its own (`vote`, `read`, `reduce`, `prefix`, `quad` and
+  `small`, the last on minimum precision types, which DXIL gives as 16-bit),
+  with 32 and 64-bit integer, float and bool values: run over 256 threads with
+  all lanes active, with the odd and even lanes apart in an if and else, and
+  with a third of them returned first, and checked against the test's own
+  reckoning over the same lanes;
+- wave operations in a pixel shader from `ps_wave_sm60.hlsl`: a triangle whose
+  edge leaves quads with helper lanes, and pixels that discard before the
+  wave operations, which makes them helper lanes too. Helper lanes take no
+  part in the wave operations and take part in the quad ones, whose layout is
+  D3D's; its vertex shader checks a few wave operations of its own;
 - no feature claimed below the shader model it arrived with: barycentrics and
   view instancing at 6.1, 16-bit shader ops at 6.2, mesh shaders and sampler
   feedback at 6.5, which the runtime refuses too;

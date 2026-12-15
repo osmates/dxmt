@@ -117,14 +117,20 @@ private:
   llvm::Expected<llvm::Value *> EmitDiscard(const llvm::CallInst &Call);
   llvm::Expected<llvm::Value *> EmitCalculateLOD(const llvm::CallInst &Call);
   llvm::Expected<llvm::Value *> EmitGetTextureSamplePos(const llvm::CallInst &Call);
-  llvm::Expected<llvm::Value *> EmitReadLaneAt(const llvm::CallInst &Call, bool Quad);
-  llvm::Expected<llvm::Value *> EmitQuadOp(const llvm::CallInst &Call);
   llvm::Expected<llvm::Value *> EmitBinaryWithTwoOutputs(const llvm::CallInst &Call, uint32_t OpId);
   llvm::Expected<llvm::Value *> EmitStorePatchConstant(const llvm::CallInst &Call);
   llvm::Expected<llvm::Value *> EmitLoadOutputControlPoint(const llvm::CallInst &Call);
   llvm::Expected<llvm::Value *> EmitLoadPatchConstant(const llvm::CallInst &Call);
   llvm::Expected<llvm::Value *> EmitEval(const llvm::CallInst &Call, uint32_t OpId);
-  llvm::Expected<llvm::Value *> EmitWaveActiveAllEqual(const llvm::CallInst &Call);
+  llvm::Value *WaveLaneTakesPart();
+  llvm::Value *WaveMove(llvm::Value *Value, llvm::function_ref<llvm::Value *(llvm::Value *)> Move);
+  llvm::Value *WaveLaneIndex();
+  llvm::Value *WaveFirstLane(llvm::Value *TakesPart);
+  llvm::Value *WaveReadFirst(llvm::Value *Value);
+  llvm::Value *WaveBallot(llvm::Value *Cond);
+  llvm::Expected<llvm::Value *> WaveReduce(llvm::Value *Value, llvm::air::AIRBuilder::SIMDOp Op, bool Signed,
+                                           bool Prefix);
+  llvm::Expected<llvm::Value *> EmitWaveOp(const llvm::CallInst &Call, uint32_t OpId);
   llvm::Expected<llvm::Value *> EmitMSAD(const llvm::CallInst &Call);
   llvm::Expected<llvm::Value *> EmitBitfieldInsert(const llvm::CallInst &Call);
   llvm::Expected<llvm::Value *> EmitCbufferLoad(const llvm::CallInst &Call);

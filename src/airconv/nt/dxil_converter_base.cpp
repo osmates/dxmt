@@ -1068,16 +1068,23 @@ Converter::EmitDxilOp(CallInst &Call) {
     return EmitCalculateLOD(Call);
   case kOpTexture2DMSGetSamplePosition:
     return EmitGetTextureSamplePos(Call);
+  case kOpWaveIsFirstLane:
   case kOpWaveGetLaneIndex:
-    return air.CreateGetBuiltinID("get_thread_index_in_simdgroup");
   case kOpWaveGetLaneCount:
-    return air.CreateGetBuiltinID("get_simdgroup_size");
-  case kOpQuadReadLaneAt:
-    return EmitReadLaneAt(Call, true);
+  case kOpWaveAnyTrue:
+  case kOpWaveAllTrue:
+  case kOpWaveActiveAllEqual:
+  case kOpWaveActiveBallot:
   case kOpWaveReadLaneAt:
-    return EmitReadLaneAt(Call, false);
+  case kOpWaveReadLaneFirst:
+  case kOpWaveActiveOp:
+  case kOpWaveActiveBit:
+  case kOpWavePrefixOp:
+  case kOpQuadReadLaneAt:
   case kOpQuadOp:
-    return EmitQuadOp(Call);
+  case kOpWaveAllBitCount:
+  case kOpWavePrefixBitCount:
+    return EmitWaveOp(Call, OpId);
   case kOpSampleIndex:
     return ctx.resource.sample_index_arg;
   case kOpCoverage:
@@ -1149,74 +1156,6 @@ Converter::EmitDxilOp(CallInst &Call) {
   case kOpEvalSampleIndex:
   case kOpEvalSnapped:
     return EmitEval(Call, OpId);
-  case kOpWaveAllTrue:
-  case kOpWaveAnyTrue: {
-    auto Expr = Get(Call.getOperand(1));
-    if (!Expr)
-      return Expr.takeError();
-    return air.CreateSIMDAllAny(*Expr, OpId == kOpWaveAnyTrue);
-  }
-  case kOpWaveIsFirstLane:
-    return air.CreateSIMDIsFirst();
-  case kOpWaveActiveOp:
-  case kOpWavePrefixOp: {
-    auto Operand = Get(Call.getOperand(1));
-    if (!Operand)
-      return Operand.takeError();
-    if (Operand.get()->getType()->getScalarType()->isIntOrIntVectorTy(64))
-      return unsupported("dxil: 64-bit wave ops not supported");
-    auto Op = asU32(Call.getOperand(2));
-    if (!Op || *Op > 4)
-      return unsupported("dxil: invalid waveActiveOp op");
-    auto Sign = asU32(Call.getOperand(3));
-    if (!Sign || *Sign > 1)
-      return unsupported("dxil: invalid waveActiveOp sign");
-    return air.CreateSIMDOp(
-        (AIRBuilder::SIMDOp)(AIRBuilder::simd_sum + *Op), *Operand, !*Sign, OpId == kOpWavePrefixOp
-    );
-  }
-  case kOpWaveAllBitCount:
-  case kOpWavePrefixBitCount: {
-    auto Expr = Get(Call.getOperand(1));
-    if (!Expr)
-      return Expr.takeError();
-    return air.CreateSIMDOp(
-        AIRBuilder::simd_sum, ir.CreateZExt(*Expr, ir.getInt32Ty()), false, OpId == kOpWavePrefixBitCount
-    );
-  }
-  case kOpWaveActiveBit: {
-    auto Operand = Get(Call.getOperand(1));
-    if (!Operand)
-      return Operand.takeError();
-    if (Operand.get()->getType()->getScalarType()->isIntOrIntVectorTy(64))
-      return unsupported("dxil: 64-bit wave ops not supported");
-    auto Op = asU32(Call.getOperand(2));
-    if (!Op || *Op > 2)
-      return unsupported("dxil: invalid waveActiveBit op");
-    return air.CreateSIMDOp((AIRBuilder::SIMDOp)(AIRBuilder::simd_and + *Op), *Operand, false);
-  }
-  case kOpWaveActiveBallot: {
-    auto Cond = Get(Call.getOperand(1));
-    if (!Cond)
-      return Cond.takeError();
-    auto Result = ir.CreateBitCast(air.CreateSIMDBallot(*Cond), air.getIntTy(2));
-    return ir.CreateInsertValue(
-        ir.CreateInsertValue(
-            llvm::ConstantAggregateZero::get(MapType(Call.getType())), ir.CreateExtractElement(Result, 0ull), {0ull}
-        ),
-        ir.CreateExtractElement(Result, 1ull), {1ull}
-    );
-  }
-  case kOpWaveReadLaneFirst: {
-    auto Operand = Get(Call.getOperand(1));
-    if (!Operand)
-      return Operand.takeError();
-    if (Operand.get()->getType()->getScalarType()->isIntOrIntVectorTy(64))
-      return unsupported("dxil: 64-bit wave ops not supported");
-    return air.CreateSIMDBroadcastFirst(*Operand);
-  }
-  case kOpWaveActiveAllEqual:
-    return EmitWaveActiveAllEqual(Call);
   case kOpMsad:
     return EmitMSAD(Call);
   case kOpBfi:
@@ -2771,32 +2710,6 @@ Converter::EmitGetTextureSamplePos(const CallInst &Call) {
 }
 
 llvm::Expected<llvm::Value *>
-Converter::EmitReadLaneAt(const CallInst &Call, bool Quad) {
-  auto Value = Get(Call.getArgOperand(1));
-  if (!Value)
-    return Value.takeError();
-
-  auto LaneId = Get(Call.getArgOperand(2));
-  if (!LaneId)
-    return LaneId.takeError();
-
-  return air.CreateShuffle(*Value, ir.CreateTrunc(*LaneId, ir.getInt16Ty()), Quad);
-}
-
-llvm::Expected<llvm::Value *>
-Converter::EmitQuadOp(const CallInst &Call) {
-  auto Value = Get(Call.getArgOperand(1));
-  if (!Value)
-    return Value.takeError();
-
-  auto Kind = asU32(Call.getArgOperand(2));
-  if (!Kind)
-    return unsupported("dxil: non-constant quadOp kind");
-
-  return air.CreateQuadShuffleXor(*Value, *Kind + 1);
-}
-
-llvm::Expected<llvm::Value *>
 Converter::EmitBinaryWithTwoOutputs(const CallInst &Call, uint32_t OpId) {
   if (Call.arg_size() != 3)
     return unsupported("dxil: unexpected binary signature");
@@ -3104,49 +3017,6 @@ Converter::EmitEval(const CallInst &Call, uint32_t OpId) {
 }
 
 llvm::Expected<llvm::Value *>
-Converter::EmitWaveActiveAllEqual(const CallInst &Call) {
-  auto Operand = Get(Call.getArgOperand(1));
-  if (!Operand)
-    return Operand.takeError();
-
-  if (Operand.get()->getType()->getScalarType()->isIntOrIntVectorTy(64))
-    return unsupported("dxil: 64-bit wave ops not supported");
-
-  auto *Value = *Operand;
-
-  if (Value->getType()->isFPOrFPVectorTy()) {
-    if (auto TyVec = dyn_cast<FixedVectorType>(Value->getType())) {
-      if (TyVec->getElementType()->isFloatTy()) {
-        Value = ir.CreateBitCast(Value, FixedVectorType::get(ir.getInt32Ty(), TyVec->getNumElements()));
-      } else if (TyVec->getElementType()->isHalfTy()) {
-        Value = ir.CreateBitCast(Value, FixedVectorType::get(ir.getInt16Ty(), TyVec->getNumElements()));
-      } else {
-        return unsupported("dxil: unhandled floating point type");
-      }
-    } else if (Value->getType()->isFloatTy()) {
-      Value = ir.CreateBitCast(Value, ir.getInt32Ty());
-    } else if (Value->getType()->isHalfTy()) {
-      Value = ir.CreateBitCast(Value, ir.getInt16Ty());
-    } else {
-      return unsupported("dxil: unhandled floating point type");
-    }
-  }
-
-  llvm::Value *ValueFirst = air.CreateSIMDBroadcastFirst(Value);
-
-  auto *Result = ir.CreateICmpEQ(Value, ValueFirst);
-  if (auto TyVec = dyn_cast<FixedVectorType>(Result->getType())) {
-    llvm::Value *Ret = Constant::getNullValue(Result->getType());
-    for (unsigned i = 0; i < TyVec->getNumElements(); i++) {
-      Ret = ir.CreateInsertElement(Ret, air.CreateSIMDAllAny(ir.CreateExtractElement(Result, i), false), i);
-    }
-    return Ret;
-  } else {
-    return air.CreateSIMDAllAny(Result, false);
-  }
-}
-
-llvm::Expected<llvm::Value *>
 Converter::EmitMSAD(const CallInst &Call) {
   auto Ref = Get(Call.getArgOperand(1));
   if (!Ref)
@@ -3235,6 +3105,290 @@ Converter::EmitCbufferLoad(const CallInst &Call) {
   return dxbc::ConstantBufferValue(
       ir, Within, ir.CreateAlignedLoad(TyResult, PtrCast, *Alignment ? Align(*Alignment) : Align())
   );
+}
+
+
+// Lanes of the device's waves, which Metal's SIMD-groups are on Apple GPUs; the device offers wave operations at
+// this width alone.
+constexpr unsigned kWaveLanes = 32;
+
+// D3D leaves a pixel shader's helper lanes out of its wave operations, but not out of its quad operations; Metal's
+// SIMD-group functions take helper threads in, and discard_fragment makes a thread one as D3D's discard makes a lane a
+// helper. Null where no lane is a helper.
+llvm::Value *
+Converter::WaveLaneTakesPart() {
+  if (ctx.shader_type != microsoft::D3D10_SB_PIXEL_SHADER)
+    return nullptr;
+  return ir.CreateNot(air.CreateSIMDIsHelperThread());
+}
+
+// Metal's SIMD-group and quad-group functions take no bool and no 64-bit type: a bool moves as a char and a 64-bit
+// integer as its two halves.
+llvm::Value *
+Converter::WaveMove(llvm::Value *Value, llvm::function_ref<llvm::Value *(llvm::Value *)> Move) {
+  auto *Type = Value->getType();
+  if (Type->isIntegerTy(1))
+    return ir.CreateTrunc(Move(ir.CreateZExt(Value, ir.getInt8Ty())), Type);
+  if (Type->isIntegerTy(64))
+    return ir.CreateBitCast(Move(ir.CreateBitCast(Value, FixedVectorType::get(ir.getInt32Ty(), 2))), Type);
+  return Move(Value);
+}
+
+// A vertex function cannot read its SIMD lane or width. Its lane is the bit of the active lanes' ballot with as many
+// set bits below it as active lanes come before this one.
+llvm::Value *
+Converter::WaveLaneIndex() {
+  if (ctx.shader_type != microsoft::D3D10_SB_VERTEX_SHADER)
+    return air.CreateGetBuiltinID("get_thread_index_in_simdgroup");
+  auto *I64 = ir.getInt64Ty();
+  llvm::Value *Bits = air.CreateSIMDBallot(ir.getTrue());
+  llvm::Value *Rank = ir.CreateZExt(air.CreateSIMDOp(AIRBuilder::simd_sum, ir.getInt32(1), false, true), I64);
+  llvm::Value *Lane = ir.getInt64(0);
+  for (unsigned Width = 32; Width; Width /= 2) {
+    auto *Low = air.CreateIntUnOp(AIRBuilder::popcount, ir.CreateAnd(Bits, (1ull << Width) - 1));
+    auto *Above = ir.CreateICmpUGE(Rank, Low);
+    Rank = ir.CreateSelect(Above, ir.CreateSub(Rank, Low), Rank);
+    Lane = ir.CreateSelect(Above, ir.CreateAdd(Lane, ConstantInt::get(I64, Width)), Lane);
+    Bits = ir.CreateSelect(Above, ir.CreateLShr(Bits, Width), Bits);
+  }
+  return ir.CreateTrunc(Lane, ir.getInt32Ty());
+}
+
+// The first lane that takes part, 0 when none does.
+llvm::Value *
+Converter::WaveFirstLane(llvm::Value *TakesPart) {
+  auto *Votes = air.CreateSIMDBallot(TakesPart);
+  return ir.CreateTrunc(
+      ir.CreateSelect(ir.CreateIsNull(Votes), ir.getInt64(0), air.CreateCountZero(Votes, true)), ir.getInt16Ty()
+  );
+}
+
+llvm::Value *
+Converter::WaveReadFirst(llvm::Value *Value) {
+  if (auto *TakesPart = WaveLaneTakesPart()) {
+    auto *Lane = WaveFirstLane(TakesPart);
+    return WaveMove(Value, [&](llvm::Value *V) { return air.CreateSIMDBroadcast(V, Lane); });
+  }
+  return WaveMove(Value, [&](llvm::Value *V) { return air.CreateSIMDBroadcastFirst(V); });
+}
+
+llvm::Value *
+Converter::WaveBallot(llvm::Value *Cond) {
+  if (auto *TakesPart = WaveLaneTakesPart())
+    Cond = ir.CreateAnd(Cond, TakesPart);
+  return air.CreateSIMDBallot(Cond);
+}
+
+static llvm::Constant *
+WaveIdentity(llvm::Type *Type, AIRBuilder::SIMDOp Op, bool Signed) {
+  if (Type->isFloatingPointTy()) {
+    auto &Semantics = Type->getFltSemantics();
+    switch (Op) {
+    case AIRBuilder::simd_product:
+      return ConstantFP::get(Type, 1.0);
+    case AIRBuilder::simd_min:
+      return ConstantFP::get(Type->getContext(), APFloat::getInf(Semantics, false));
+    case AIRBuilder::simd_max:
+      return ConstantFP::get(Type->getContext(), APFloat::getInf(Semantics, true));
+    default:
+      return ConstantFP::getNegativeZero(Type);
+    }
+  }
+  unsigned Bits = Type->getIntegerBitWidth();
+  switch (Op) {
+  case AIRBuilder::simd_product:
+    return ConstantInt::get(Type, 1);
+  case AIRBuilder::simd_min:
+    return ConstantInt::get(Type, Signed ? APInt::getSignedMaxValue(Bits) : APInt::getMaxValue(Bits));
+  case AIRBuilder::simd_max:
+    return ConstantInt::get(Type, Signed ? APInt::getSignedMinValue(Bits) : APInt::getMinValue(Bits));
+  case AIRBuilder::simd_and:
+    return ConstantInt::get(Type, APInt::getAllOnes(Bits));
+  default:
+    return ConstantInt::get(Type, 0);
+  }
+}
+
+// A wave reduction, or the exclusive prefix of one, over the lanes that take part, a helper lane giving the
+// operation's identity.
+llvm::Expected<llvm::Value *>
+Converter::WaveReduce(llvm::Value *Value, AIRBuilder::SIMDOp Op, bool Signed, bool Prefix) {
+  auto *Type = Value->getType();
+  if (Type->isDoubleTy())
+    return unsupported("dxil: 64-bit float wave operation, which the device does not offer");
+  if (auto *TakesPart = WaveLaneTakesPart())
+    Value = ir.CreateSelect(TakesPart, Value, WaveIdentity(Type, Op, Signed));
+  if (Type->isIntegerTy(1)) {
+    auto *Wide = Signed ? ir.CreateSExt(Value, ir.getInt8Ty()) : ir.CreateZExt(Value, ir.getInt8Ty());
+    return ir.CreateTrunc(air.CreateSIMDOp(Op, Wide, Signed, Prefix), Type);
+  }
+  if (Type->isFloatingPointTy() && Op == AIRBuilder::simd_sum) {
+    // A sum from +0, as D3D's, is never -0; Metal gives -0 for the first lane's exclusive prefix.
+    auto *Result = air.CreateSIMDOp(Op, Value, Signed, Prefix);
+    auto *Int = ir.getIntNTy(Type->getPrimitiveSizeInBits());
+    auto *NegativeZero = ConstantInt::get(Int, APInt::getSignMask(Int->getBitWidth()));
+    return ir.CreateSelect(
+        ir.CreateICmpEQ(ir.CreateBitCast(Result, Int), NegativeZero), ConstantFP::get(Type, 0.0), Result
+    );
+  }
+  if (!Type->isIntegerTy(64))
+    return air.CreateSIMDOp(Op, Value, Signed, Prefix);
+
+  auto *I32 = ir.getInt32Ty();
+  auto *I64 = ir.getInt64Ty();
+  auto *Lo = ir.CreateTrunc(Value, I32);
+  auto *Hi = ir.CreateTrunc(ir.CreateLShr(Value, 32), I32);
+  auto Join = [&](llvm::Value *L, llvm::Value *H) {
+    return ir.CreateOr(ir.CreateZExt(L, I64), ir.CreateShl(ir.CreateZExt(H, I64), 32));
+  };
+  switch (Op) {
+  case AIRBuilder::simd_and:
+  case AIRBuilder::simd_or:
+  case AIRBuilder::simd_xor:
+    return Join(air.CreateSIMDOp(Op, Lo, false, Prefix), air.CreateSIMDOp(Op, Hi, false, Prefix));
+  case AIRBuilder::simd_sum: {
+    // Four 16-bit parts, whose sums fit 32 bits, carried back together in 64.
+    llvm::Value *Parts = PoisonValue::get(FixedVectorType::get(I32, 4));
+    for (unsigned I = 0; I < 4; I++)
+      Parts = ir.CreateInsertElement(Parts, ir.CreateAnd(ir.CreateTrunc(ir.CreateLShr(Value, 16 * I), I32), 0xffff), I);
+    auto *Sums = air.CreateSIMDOp(Op, Parts, false, Prefix);
+    llvm::Value *Sum = ir.getInt64(0);
+    for (unsigned I = 0; I < 4; I++)
+      Sum = ir.CreateAdd(Sum, ir.CreateShl(ir.CreateZExt(ir.CreateExtractElement(Sums, I), I64), 16 * I));
+    return Sum;
+  }
+  case AIRBuilder::simd_min:
+  case AIRBuilder::simd_max: {
+    if (Prefix)
+      return unsupported("dxil: wave prefix min or max");
+    // The high half first, then the low half of the lanes holding that high half.
+    auto *TopHi = air.CreateSIMDOp(Op, Hi, Signed, false);
+    auto *Lo2 = ir.CreateSelect(ir.CreateICmpEQ(Hi, TopHi), Lo, WaveIdentity(I32, Op, false));
+    return Join(air.CreateSIMDOp(Op, Lo2, false, false), TopHi);
+  }
+  case AIRBuilder::simd_product: {
+    // Each active lane's value in turn: Metal has no 64-bit SIMD-group product.
+    auto *Active = air.CreateSIMDBallot(ir.getTrue());
+    auto *Lane = ir.CreateZExt(WaveLaneIndex(), I64);
+    auto *Halves = ir.CreateBitCast(Value, FixedVectorType::get(I32, 2));
+    llvm::Value *Product = ir.getInt64(1);
+    for (unsigned L = 0; L < kWaveLanes; L++) {
+      auto *Other = ir.CreateBitCast(air.CreateSIMDBroadcast(Halves, ir.getInt16(L)), I64);
+      auto *Takes = ir.CreateIsNotNull(ir.CreateAnd(Active, ir.getInt64(1ull << L)));
+      if (Prefix)
+        Takes = ir.CreateAnd(Takes, ir.CreateICmpULT(ir.getInt64(L), Lane));
+      Product = ir.CreateSelect(Takes, ir.CreateMul(Product, Other), Product);
+    }
+    return Product;
+  }
+  default:
+    return unsupported("dxil: unknown wave reduction");
+  }
+}
+
+llvm::Expected<llvm::Value *>
+Converter::EmitWaveOp(const CallInst &Call, uint32_t OpId) {
+  switch (OpId) {
+  case kOpWaveGetLaneIndex:
+    return WaveLaneIndex();
+  case kOpWaveGetLaneCount:
+    if (ctx.shader_type == microsoft::D3D10_SB_VERTEX_SHADER)
+      return ir.getInt32(kWaveLanes);
+    return air.CreateGetBuiltinID("get_simdgroup_size");
+  case kOpWaveIsFirstLane:
+    if (auto *TakesPart = WaveLaneTakesPart())
+      return ir.CreateICmpEQ(WaveLaneIndex(), ir.CreateZExt(WaveFirstLane(TakesPart), ir.getInt32Ty()));
+    return air.CreateSIMDIsFirst();
+  default:
+    break;
+  }
+
+  auto Operand = Get(Call.getArgOperand(1));
+  if (!Operand)
+    return Operand.takeError();
+  auto *Value = *Operand;
+  if (Value->getType()->isDoubleTy())
+    return unsupported("dxil: 64-bit float wave operation, which the device does not offer");
+  auto KindAt = [&](unsigned Index, uint32_t Max) -> std::optional<uint32_t> {
+    auto Kind = asU32(Call.getArgOperand(Index));
+    if (!Kind || *Kind > Max)
+      return std::nullopt;
+    return Kind;
+  };
+
+  switch (OpId) {
+  case kOpWaveAnyTrue:
+    if (auto *TakesPart = WaveLaneTakesPart())
+      Value = ir.CreateAnd(Value, TakesPart);
+    return air.CreateSIMDAllAny(Value, true);
+  case kOpWaveAllTrue:
+    if (auto *TakesPart = WaveLaneTakesPart())
+      Value = ir.CreateOr(Value, ir.CreateNot(TakesPart));
+    return air.CreateSIMDAllAny(Value, false);
+  case kOpWaveActiveBallot: {
+    // Metal's vote is 64 lanes wide: D3D's first two words.
+    auto *Votes = ir.CreateBitCast(WaveBallot(Value), FixedVectorType::get(ir.getInt32Ty(), 2));
+    return ir.CreateInsertValue(
+        ir.CreateInsertValue(
+            ConstantAggregateZero::get(MapType(Call.getType())), ir.CreateExtractElement(Votes, 0ull), {0ull}
+        ),
+        ir.CreateExtractElement(Votes, 1ull), {1ull}
+    );
+  }
+  case kOpWaveAllBitCount:
+    return ir.CreateTrunc(air.CreateIntUnOp(AIRBuilder::popcount, WaveBallot(Value)), ir.getInt32Ty());
+  case kOpWavePrefixBitCount:
+    if (auto *TakesPart = WaveLaneTakesPart())
+      Value = ir.CreateAnd(Value, TakesPart);
+    return air.CreateSIMDOp(AIRBuilder::simd_sum, ir.CreateZExt(Value, ir.getInt32Ty()), false, true);
+  case kOpWaveReadLaneFirst:
+    return WaveReadFirst(Value);
+  case kOpWaveActiveAllEqual: {
+    auto *First = WaveReadFirst(Value);
+    llvm::Value *Same =
+        Value->getType()->isFloatingPointTy() ? ir.CreateFCmpOEQ(Value, First) : ir.CreateICmpEQ(Value, First);
+    if (auto *TakesPart = WaveLaneTakesPart())
+      Same = ir.CreateOr(Same, ir.CreateNot(TakesPart));
+    return air.CreateSIMDAllAny(Same, false);
+  }
+  case kOpWaveReadLaneAt:
+  case kOpQuadReadLaneAt: {
+    auto LaneId = Get(Call.getArgOperand(2));
+    if (!LaneId)
+      return LaneId.takeError();
+    auto *Lane = ir.CreateTrunc(*LaneId, ir.getInt16Ty());
+    return WaveMove(Value, [&](llvm::Value *V) { return air.CreateShuffle(V, Lane, OpId == kOpQuadReadLaneAt); });
+  }
+  case kOpQuadOp: {
+    // ReadAcrossX, Y and Diagonal: D3D's quad lanes 0 to 3 run left to right then top to bottom, as Metal's do.
+    auto Kind = KindAt(2, 2);
+    if (!Kind)
+      return unsupported("dxil: invalid quadOp kind");
+    return WaveMove(Value, [&](llvm::Value *V) { return air.CreateQuadShuffleXor(V, *Kind + 1); });
+  }
+  case kOpWaveActiveOp:
+  case kOpWavePrefixOp: {
+    // Sum, Product, Min and Max; a prefix is a sum or a product.
+    auto Kind = KindAt(2, OpId == kOpWavePrefixOp ? 1 : 3);
+    if (!Kind)
+      return unsupported("dxil: invalid wave operation kind");
+    auto Unsigned = KindAt(3, 1);
+    if (!Unsigned)
+      return unsupported("dxil: invalid wave operation sign");
+    return WaveReduce(
+        Value, (AIRBuilder::SIMDOp)(AIRBuilder::simd_sum + *Kind), !*Unsigned, OpId == kOpWavePrefixOp
+    );
+  }
+  case kOpWaveActiveBit: {
+    // And, Or and Xor.
+    auto Kind = KindAt(2, 2);
+    if (!Kind)
+      return unsupported("dxil: invalid waveActiveBit kind");
+    return WaveReduce(Value, (AIRBuilder::SIMDOp)(AIRBuilder::simd_and + *Kind), false, false);
+  }
+  default:
+    return unsupported("dxil: unknown wave operation " + std::to_string(OpId));
+  }
 }
 
 } // namespace dxmt::dxil

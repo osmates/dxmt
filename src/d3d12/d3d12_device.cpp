@@ -358,7 +358,8 @@ public:
       if (DataSize != sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS1))
         return E_INVALIDARG;
       auto *out = reinterpret_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS1 *>(pFeatureData);
-      out->WaveOps = 0;
+      // airconv lays its wave operations out for 32-lane SIMD-groups, Apple GPUs' width.
+      out->WaveOps = simd_width_ == 32;
       out->WaveLaneCountMin = simd_width_;
       out->WaveLaneCountMax = simd_width_;
       // Metal has no public core count: vkd3d-proton's fallback when Vulkan gives none, 32 waves.

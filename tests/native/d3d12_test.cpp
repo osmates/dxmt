@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -50,7 +51,10 @@ static void test_wave_lane_counts(ID3D12Device *device) {
   CHECK(T, o1.WaveLaneCountMin <= o1.WaveLaneCountMax);
   CHECK(T, o1.TotalLaneCount >= o1.WaveLaneCountMax);
   CHECK(T, (o1.WaveLaneCountMin & (o1.WaveLaneCountMin - 1)) == 0);
-  CHECK(T, !o1.WaveOps);
+  // Wave operations at Apple GPUs' 32 lanes, which test_wave_ops_compute
+  // checks WaveGetLaneCount against.
+  CHECK(T, o1.WaveOps);
+  CHECK(T, o1.WaveLaneCountMin == 32 && o1.WaveLaneCountMax == 32);
 }
 
 // Windows' D3D12 runtime refuses a driver's device that claims a feature
@@ -377,12 +381,12 @@ static void test_dxil_program_alone(ID3D12Device *device) {
   rs->Release();
 }
 
-// Runs a compute program with one root UAV over `words`, one group of 64
-// threads per 64 words, and reads the words back. False when it makes no
-// pipeline, which a program the converter refuses gives.
+// Runs a compute program with one root UAV over `words`, `groups` groups of
+// 64 threads or one per 64 words, and reads the words back. False when it
+// makes no pipeline, which a program the converter refuses gives.
 static bool run_raw_buffer_cs(ID3D12Device *device, const char *T,
                               const unsigned char *code, unsigned length,
-                              std::vector<UINT> &words) {
+                              std::vector<UINT> &words, UINT groups = 0) {
   const UINT bytes = (UINT)words.size() * 4;
   D3D12_ROOT_PARAMETER param = {};
   param.ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
@@ -460,7 +464,7 @@ static bool run_raw_buffer_cs(ID3D12Device *device, const char *T,
     list->SetComputeRootSignature(rs);
     list->SetPipelineState(pso);
     list->SetComputeRootUnorderedAccessView(0, buf->GetGPUVirtualAddress());
-    list->Dispatch(((UINT)words.size() + 63) / 64, 1, 1);
+    list->Dispatch(groups ? groups : ((UINT)words.size() + 63) / 64, 1, 1);
     barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
     barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
     list->ResourceBarrier(1, &barrier);
@@ -1189,6 +1193,304 @@ static void test_denorm_modes(ID3D12Device *device) {
     CHECK(T, results[2] == 0);
 }
 
+// What a thread of cs_wave_sm60.hlsl writes, reckoned on the CPU over the
+// lanes of its 32-lane wave that run the same call as it: slot and word, with
+// no word for a lane read that the lanes left inactive.
+struct WaveSlot {
+  UINT slot;
+  UINT word;
+};
+
+static UINT wave_wide_lo(UINT a) { return a * 2654435761u; }
+
+static uint64_t wave_wide(UINT a) {
+  return ((uint64_t)a << 32) | wave_wide_lo(a);
+}
+
+static UINT wave_f32(float f) {
+  UINT u;
+  memcpy(&u, &f, 4);
+  return u;
+}
+
+static float wave_pow2(UINT a) {
+  return (a & 3) == 0 ? 0.5f : (a & 3) == 2 ? 2.0f : 1.0f;
+}
+
+static std::vector<WaveSlot> wave_expected(const char *program, UINT i,
+                                           const UINT (&lane_a)[32],
+                                           UINT active) {
+  std::vector<WaveSlot> out;
+  auto put = [&](UINT slot, UINT word) { out.push_back({slot, word}); };
+  auto put64 = [&](UINT slot, uint64_t value) {
+    put(slot, (UINT)value);
+    put(slot + 1, (UINT)(value >> 32));
+  };
+  const UINT lane = i % 32;
+  const UINT first = __builtin_ctz(active);
+  const UINT highest = 31 - __builtin_clz(active);
+  const UINT below = active & ((1u << lane) - 1);
+  const bool even_wave = (i / 32) % 2 == 0;
+  auto lanes = [&](auto f) {
+    for (UINT l = 0; l < 32; l++)
+      if (active & (1u << l))
+        f(l, lane_a[l]);
+  };
+  auto count = [&](UINT mask, auto pred) {
+    UINT n = 0;
+    for (UINT l = 0; l < 32; l++)
+      n += (mask & (1u << l)) && pred(lane_a[l]);
+    return n;
+  };
+  auto ballot = [&](auto pred) {
+    UINT bits = 0;
+    lanes([&](UINT l, UINT v) { bits |= pred(v) ? 1u << l : 0; });
+    return bits;
+  };
+  auto equal = [&](auto value) {
+    bool same = true;
+    lanes([&](UINT, UINT v) { same &= value(v) == value(lane_a[first]); });
+    return same ? 1u : 0u;
+  };
+  auto even_equal = [&](UINT v) { return even_wave ? 5u : v & 1; };
+
+  if (!strcmp(program, "vote")) {
+    put(0, lane);
+    put(1, 32);
+    put(2, lane == first);
+    put(3, ballot([](UINT v) { return (v & 2) != 0; }) != 0);
+    put(4, ballot([](UINT v) { return (v & 4) != 0; }) == active);
+    put(5, ballot([](UINT v) { return (v & 8) != 0; }));
+    put(6, 0);
+    put(7, 0);
+    put(8, 0);
+    put(9, count(active, [](UINT v) { return (v & 16) != 0; }));
+    put(10, count(below, [](UINT v) { return (v & 32) != 0; }));
+  } else if (!strcmp(program, "read")) {
+    UINT f = lane_a[first], h = lane_a[highest];
+    put(0, f);
+    put(1, wave_f32(float(f & 0xffff)));
+    put(2, h);
+    put(3, wave_f32(float(h >> 16)));
+    put(4, (f & 64) != 0);
+    put64(5, wave_wide(f));
+    put64(7, wave_wide(h));
+    put(9, (h & 128) != 0);
+  } else if (!strcmp(program, "reduce")) {
+    UINT sum = 0, sum_s = 0, sum_low = 0, product = 1, and_ = ~0u, or_ = 0,
+         xor_ = 0;
+    float product_f = 1;
+    int min_s = INT32_MAX, max_s = INT32_MIN;
+    UINT min_u = UINT32_MAX, max_u = 0;
+    float min_f = INFINITY, max_f = -INFINITY;
+    uint64_t sum64 = 0, product64 = 1, and64 = ~0ull, or64 = 0, xor64 = 0,
+             min64 = UINT64_MAX, max64 = 0;
+    int64_t min64s = INT64_MAX, max64s = INT64_MIN;
+    lanes([&](UINT, UINT v) {
+      int s = (int)v;
+      sum += v;
+      sum_s += (UINT)(s >> 8);
+      sum_low += v & 0xff;
+      product *= v | 1;
+      product_f *= wave_pow2(v);
+      min_s = std::min(min_s, s);
+      max_s = std::max(max_s, s);
+      min_u = std::min(min_u, v);
+      max_u = std::max(max_u, v);
+      min_f = std::min(min_f, float(s >> 8));
+      max_f = std::max(max_f, float(s >> 8));
+      and_ &= v;
+      or_ |= v;
+      xor_ ^= v;
+      uint64_t w = wave_wide(v);
+      sum64 += w;
+      product64 *= w | 1;
+      and64 &= w;
+      or64 |= w;
+      xor64 ^= w;
+      min64 = std::min(min64, w);
+      max64 = std::max(max64, w);
+      min64s = std::min(min64s, (int64_t)w);
+      max64s = std::max(max64s, (int64_t)w);
+    });
+    put(0, sum);
+    put(1, sum_s);
+    put(2, wave_f32(float(sum_low)));
+    put(3, product);
+    put(4, wave_f32(product_f));
+    put(5, (UINT)min_s);
+    put(6, min_u);
+    put(7, (UINT)max_s);
+    put(8, max_u);
+    put(9, wave_f32(min_f));
+    put(10, wave_f32(max_f));
+    put(11, and_);
+    put(12, or_);
+    put(13, xor_);
+    put(14, count(active, [](UINT v) { return (v & 1) != 0; }));
+    put(15, equal(even_equal));
+    put(16, equal(even_equal));
+    put64(17, sum64);
+    put64(19, (uint64_t)min64s);
+    put64(21, max64);
+    put64(23, and64);
+    put64(25, or64);
+    put64(27, xor64);
+    put64(29, product64);
+    put(31, equal([&](UINT v) { return wave_wide(even_equal(v)); }));
+    put64(32, min64);
+    put64(34, (uint64_t)max64s);
+    put(36, equal([](UINT v) { return (v & 0xff) == 0; }));
+  } else if (!strcmp(program, "prefix")) {
+    UINT sum = 0, sum_low = 0, product = 1, sum_s = 0;
+    float product_f = 1;
+    uint64_t sum64 = 0, product64 = 1;
+    for (UINT l = 0; l < lane; l++) {
+      if (!(active & (1u << l)))
+        continue;
+      UINT v = lane_a[l];
+      sum += v;
+      sum_low += v & 0xff;
+      product *= v | 1;
+      product_f *= wave_pow2(v);
+      sum64 += wave_wide(v);
+      product64 *= wave_wide(v) | 1;
+      sum_s += (UINT)((int)v >> 4);
+    }
+    put(0, sum);
+    put(1, wave_f32(float(sum_low)));
+    put(2, product);
+    put(3, wave_f32(product_f));
+    put(4, count(below, [](UINT v) { return (v & 1) != 0; }));
+    put64(5, sum64);
+    put64(7, product64);
+    put(9, sum_s);
+  } else if (!strcmp(program, "quad")) {
+    auto from = [&](UINT l) { return (active & (1u << l)) != 0; };
+    UINT base = lane & ~3u;
+    if (from(lane ^ 1)) {
+      put(0, lane_a[lane ^ 1]);
+      put64(5, wave_wide(lane_a[lane ^ 1]));
+    }
+    if (from(lane ^ 2)) {
+      put(1, lane_a[lane ^ 2]);
+      put(7, wave_f32(float(lane_a[lane ^ 2] & 0xffff)));
+    }
+    if (from(lane ^ 3))
+      put(2, lane_a[lane ^ 3]);
+    if (from(base))
+      put(3, lane_a[base]);
+    if (from(base + 3))
+      put(4, lane_a[base + 3]);
+    if (from(base + 2))
+      put(8, lane_a[base + 2] & 1);
+  } else if (!strcmp(program, "small")) {
+    UINT sum = 0, prefix = 0, max_h = 0;
+    int max_s = INT32_MIN, min_s = INT32_MAX;
+    lanes([&](UINT l, UINT v) {
+      int s = (int)(v & 0xff) - 128;
+      sum += v & 0xff;
+      max_s = std::max(max_s, s);
+      min_s = std::min(min_s, s);
+      max_h = std::max(max_h, v & 0xff);
+      if (l < lane)
+        prefix += v & 7;
+    });
+    put(0, sum);
+    put(1, (UINT)max_s);
+    put(2, (UINT)min_s);
+    put(3, lane_a[first] & 0xff);
+    put(4, prefix);
+    if (active & (1u << (lane ^ 1)))
+      put(5, lane_a[lane ^ 1] & 0xff);
+    put(6, equal(even_equal));
+    put(7, max_h);
+    if (active & 2)
+      put(8, lane_a[1] & 0xff);
+  }
+  return out;
+}
+
+// Each wave program of cs_wave_sm60.hlsl over 256 threads, with all lanes
+// active, with the odd and even lanes apart in an if and else, and with a
+// third of them returned, against the CPU's reckoning over the same lanes.
+static void test_wave_ops_compute(ID3D12Device *device) {
+  const char *T = "wave_ops_compute";
+  struct {
+    const char *name;
+    const unsigned char *code;
+    unsigned length;
+  } programs[] = {
+      {"vote", dxil_cs_wave_vote_sm60, dxil_cs_wave_vote_sm60_len},
+      {"read", dxil_cs_wave_read_sm60, dxil_cs_wave_read_sm60_len},
+      {"reduce", dxil_cs_wave_reduce_sm60, dxil_cs_wave_reduce_sm60_len},
+      {"prefix", dxil_cs_wave_prefix_sm60, dxil_cs_wave_prefix_sm60_len},
+      {"quad", dxil_cs_wave_quad_sm60, dxil_cs_wave_quad_sm60_len},
+      {"small", dxil_cs_wave_small_sm60, dxil_cs_wave_small_sm60_len},
+  };
+  const UINT kThreads = 256, kMode = 256, kOut = 512, kSlots = 40;
+  std::vector<UINT> input(kThreads);
+  UINT seed = 0x2545f491;
+  for (UINT i = 0; i < kThreads; i++) {
+    seed = seed * 1664525 + 1013904223;
+    input[i] = seed ^ (seed >> 13);
+    // Waves where every lane agrees, for AllTrue and AnyTrue to give both
+    // answers.
+    if ((i / 32) % 2 == 0)
+      input[i] |= 4;
+    if (i / 32 == 3)
+      input[i] &= ~2u;
+  }
+  for (auto &program : programs) {
+    for (UINT mode = 0; mode < 3; mode++) {
+      std::vector<UINT> words(kOut + kThreads * kSlots, 0xdeadbeef);
+      std::copy(input.begin(), input.end(), words.begin());
+      words[kMode] = mode;
+      bool made = run_raw_buffer_cs(device, T, program.code, program.length,
+                                    words, kThreads / 64);
+      CHECK(T, made);
+      if (!made) {
+        printf("[INFO] %s: %s makes no pipeline\n", T, program.name);
+        break;
+      }
+      UINT wrong = 0, checked = 0;
+      for (UINT i = 0; i < kThreads; i++) {
+        auto exited = [&](UINT t) { return mode == 2 && input[t] % 3 == 0; };
+        auto site = [&](UINT t) { return mode == 1 ? input[t] & 1 : 0; };
+        auto operand = [&](UINT t) {
+          return mode == 1 && !(input[t] & 1) ? input[t] * 7 + 3 : input[t];
+        };
+        const UINT *result = &words[kOut + i * kSlots];
+        if (exited(i)) {
+          for (UINT s = 0; s < kSlots; s++)
+            wrong += result[s] != 0xdeadbeef;
+          continue;
+        }
+        UINT wave = i / 32 * 32, active = 0, lane_a[32];
+        for (UINT l = 0; l < 32; l++) {
+          lane_a[l] = operand(wave + l);
+          if (!exited(wave + l) && site(wave + l) == site(i))
+            active |= 1u << l;
+        }
+        for (auto &e : wave_expected(program.name, i, lane_a, active)) {
+          checked++;
+          if (result[e.slot] != e.word) {
+            if (wrong < 8)
+              printf("[INFO] %s: %s mode %u thread %u slot %u: 0x%08x, "
+                     "not 0x%08x\n",
+                     T, program.name, mode, i, e.slot, result[e.slot],
+                     e.word);
+            wrong++;
+          }
+        }
+      }
+      printf("[INFO] %s: %s mode %u: %u of %u words wrong\n", T, program.name,
+             mode, wrong, checked);
+      CHECK(T, checked > 0 && wrong == 0);
+    }
+  }
+}
+
 // Draws a quad of `vs` (dxil_vs_vertex_id when null) with `ps` into a 4 by 4
 // R8G8B8A8 target and gives its pixel at (1, 1). False when it makes no
 // pipeline.
@@ -1322,6 +1624,213 @@ static bool draw_with_ps(ID3D12Device *device, const char *T,
   return true;
 }
 
+// Draws ps_wave_sm60.hlsl's triangle into an 8 by 8 target with u0 a root UAV
+// over `words`, which it reads back. False when it makes no pipeline.
+static bool draw_wave_ps(ID3D12Device *device, const char *T,
+                         std::vector<UINT> &words) {
+  const UINT bytes = (UINT)words.size() * 4;
+  D3D12_ROOT_PARAMETER param = {};
+  param.ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+  param.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+  D3D12_ROOT_SIGNATURE_DESC rsd = {1, &param};
+  ID3DBlob *blob = nullptr;
+  ID3D12RootSignature *rs = nullptr;
+  if (FAILED(D3D12SerializeRootSignature(&rsd, D3D_ROOT_SIGNATURE_VERSION_1,
+                                         &blob, nullptr)))
+    return false;
+  device->CreateRootSignature(0, blob->GetBufferPointer(),
+                              blob->GetBufferSize(),
+                              __uuidof(ID3D12RootSignature), (void **)&rs);
+  blob->Release();
+  D3D12_GRAPHICS_PIPELINE_STATE_DESC desc = {};
+  desc.pRootSignature = rs;
+  desc.VS = {dxil_vs_wave_sm60, dxil_vs_wave_sm60_len};
+  desc.PS = {dxil_ps_wave_sm60, dxil_ps_wave_sm60_len};
+  desc.BlendState.RenderTarget[0].RenderTargetWriteMask =
+      D3D12_COLOR_WRITE_ENABLE_ALL;
+  desc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+  desc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+  desc.RasterizerState.DepthClipEnable = TRUE;
+  desc.SampleMask = UINT_MAX;
+  desc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+  desc.NumRenderTargets = 1;
+  desc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+  desc.SampleDesc.Count = 1;
+  ID3D12PipelineState *pso = nullptr;
+  if (!rs || FAILED(device->CreateGraphicsPipelineState(
+                 &desc, __uuidof(ID3D12PipelineState), (void **)&pso))) {
+    if (rs)
+      rs->Release();
+    return false;
+  }
+  D3D12_RESOURCE_DESC td = {};
+  td.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+  td.Width = 8;
+  td.Height = 8;
+  td.DepthOrArraySize = 1;
+  td.MipLevels = 1;
+  td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+  td.SampleDesc.Count = 1;
+  td.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+  D3D12_RESOURCE_DESC bd = {};
+  bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+  bd.Width = bytes;
+  bd.Height = 1;
+  bd.DepthOrArraySize = 1;
+  bd.MipLevels = 1;
+  bd.SampleDesc.Count = 1;
+  bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+  D3D12_HEAP_PROPERTIES upload = {D3D12_HEAP_TYPE_UPLOAD},
+                        defaults = {D3D12_HEAP_TYPE_DEFAULT},
+                        readback = {D3D12_HEAP_TYPE_READBACK};
+  ID3D12Resource *target = nullptr, *src = nullptr, *buf = nullptr,
+                 *dst = nullptr;
+  device->CreateCommittedResource(&defaults, D3D12_HEAP_FLAG_NONE, &td,
+                                  D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr,
+                                  __uuidof(ID3D12Resource), (void **)&target);
+  device->CreateCommittedResource(&upload, D3D12_HEAP_FLAG_NONE, &bd,
+                                  D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                  __uuidof(ID3D12Resource), (void **)&src);
+  device->CreateCommittedResource(&readback, D3D12_HEAP_FLAG_NONE, &bd,
+                                  D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                  __uuidof(ID3D12Resource), (void **)&dst);
+  bd.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+  device->CreateCommittedResource(&defaults, D3D12_HEAP_FLAG_NONE, &bd,
+                                  D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                  __uuidof(ID3D12Resource), (void **)&buf);
+  ID3D12DescriptorHeap *heap = nullptr;
+  D3D12_DESCRIPTOR_HEAP_DESC hd = {D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1};
+  device->CreateDescriptorHeap(&hd, __uuidof(ID3D12DescriptorHeap),
+                               (void **)&heap);
+  ID3D12CommandQueue *queue = nullptr;
+  ID3D12CommandAllocator *allocator = nullptr;
+  ID3D12GraphicsCommandList *list = nullptr;
+  ID3D12Fence *fence = nullptr;
+  D3D12_COMMAND_QUEUE_DESC qd = {D3D12_COMMAND_LIST_TYPE_DIRECT};
+  device->CreateCommandQueue(&qd, __uuidof(ID3D12CommandQueue), (void **)&queue);
+  device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
+                                 __uuidof(ID3D12CommandAllocator),
+                                 (void **)&allocator);
+  if (allocator)
+    device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator,
+                              nullptr, __uuidof(ID3D12GraphicsCommandList),
+                              (void **)&list);
+  device->CreateFence(0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence),
+                      (void **)&fence);
+  CHECK(T, target && src && buf && dst && heap && queue && list && fence);
+  if (target && src && buf && dst && heap && queue && list && fence) {
+    UINT *mapped = nullptr;
+    src->Map(0, nullptr, (void **)&mapped);
+    memcpy(mapped, words.data(), bytes);
+    src->Unmap(0, nullptr);
+    list->CopyBufferRegion(buf, 0, src, 0, bytes);
+    D3D12_RESOURCE_BARRIER barrier = {};
+    barrier.Transition.pResource = buf;
+    barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+    barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    list->ResourceBarrier(1, &barrier);
+    D3D12_CPU_DESCRIPTOR_HANDLE rtv = heap->GetCPUDescriptorHandleForHeapStart();
+    device->CreateRenderTargetView(target, nullptr, rtv);
+    const float black[4] = {0, 0, 0, 1};
+    list->ClearRenderTargetView(rtv, black, 0, nullptr);
+    list->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+    D3D12_VIEWPORT viewport = {0, 0, 8, 8, 0, 1};
+    D3D12_RECT scissor = {0, 0, 8, 8};
+    list->RSSetViewports(1, &viewport);
+    list->RSSetScissorRects(1, &scissor);
+    list->SetGraphicsRootSignature(rs);
+    list->SetPipelineState(pso);
+    list->SetGraphicsRootUnorderedAccessView(0, buf->GetGPUVirtualAddress());
+    list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    list->DrawInstanced(3, 1, 0, 0);
+    barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    list->ResourceBarrier(1, &barrier);
+    list->CopyBufferRegion(dst, 0, buf, 0, bytes);
+    CHECK(T, SUCCEEDED(list->Close()));
+    ID3D12CommandList *lists[] = {list};
+    queue->ExecuteCommandLists(1, lists);
+    queue->Signal(fence, 1);
+    for (int i = 0; i < 500 && fence->GetCompletedValue() < 1; i++)
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    CHECK(T, fence->GetCompletedValue() >= 1);
+    D3D12_RANGE all = {0, bytes};
+    dst->Map(0, &all, (void **)&mapped);
+    memcpy(words.data(), mapped, bytes);
+    dst->Unmap(0, nullptr);
+  }
+  for (IUnknown *object :
+       {(IUnknown *)fence, (IUnknown *)list, (IUnknown *)allocator,
+        (IUnknown *)queue, (IUnknown *)heap, (IUnknown *)dst, (IUnknown *)buf,
+        (IUnknown *)src, (IUnknown *)target, (IUnknown *)pso, (IUnknown *)rs})
+    if (object)
+      object->Release();
+  return true;
+}
+
+// Wave operations in a pixel shader, against what the pixels written say of
+// their waves: the pixels with the same first lane share a wave, and only they
+// take part in its wave operations, not the helper lanes of the quads on the
+// triangle's edge or of the pixels that discarded. The quad operations read
+// the helper lanes too.
+static void test_wave_ops_pixel(ID3D12Device *device) {
+  const char *T = "wave_ops_pixel";
+  std::vector<UINT> words(64 * 16, 0);
+  CHECK(T, draw_wave_ps(device, T, words));
+  auto at = [&](UINT pixel, UINT slot) { return words[pixel * 16 + slot]; };
+  UINT written = 0, wrong = 0, helpers_beside = 0;
+  for (UINT y = 0; y < 8; y++) {
+    for (UINT x = 0; x < 8; x++) {
+      UINT id = y * 8 + x;
+      bool drawn = x + y <= 7 && (3 * x + y) % 7 != 0;
+      if (!drawn) {
+        wrong += at(id, 0) != 0;
+        continue;
+      }
+      written += at(id, 0) == 1;
+      UINT first = at(id, 8), lane = at(id, 1);
+      UINT ballot = 0, count = 0, sum = 0, min = UINT32_MAX, below = 0,
+           prefix = 0, lowest = 32, lowest_id = UINT32_MAX;
+      for (UINT other = 0; other < 64; other++) {
+        if (at(other, 0) != 1 || at(other, 8) != first)
+          continue;
+        UINT l = at(other, 1);
+        ballot |= 1u << l;
+        count++;
+        sum += other;
+        min = std::min(min, other);
+        if (l < lowest) {
+          lowest = l;
+          lowest_id = other;
+        }
+        if (l < lane) {
+          below++;
+          prefix += other;
+        }
+      }
+      UINT qx = id ^ 1, qy = id ^ 8, qd = id ^ 9, q0 = id & ~9u;
+      helpers_beside += (qx % 8) + qx / 8 > 7 || (qy % 8) + qy / 8 > 7;
+      UINT expected[16] = {1,  lane, count, ballot, 0,  sum, below,
+                           lane == lowest, lowest_id, min, 1, qx, qy,
+                           qd, q0, prefix};
+      for (UINT s = 0; s < 16; s++) {
+        if (at(id, s) != expected[s]) {
+          if (wrong < 8)
+            printf("[INFO] %s: pixel (%u, %u) slot %u: %u, not %u\n", T, x, y,
+                   s, at(id, s), expected[s]);
+          wrong++;
+        }
+      }
+    }
+  }
+  printf("[INFO] %s: %u pixels written, %u beside a helper lane, %u words "
+         "wrong\n",
+         T, written, helpers_beside, wrong);
+  CHECK(T, written == 30);
+  CHECK(T, helpers_beside > 0);
+  CHECK(T, wrong == 0);
+}
+
 // A pixel shader input that the vertex shader writes and the pixel shader
 // leaves unread, as D3D9On12's texture coordinates without a texture are,
 // draws the colour the vertex shader gives.
@@ -1379,6 +1888,8 @@ int main() {
   test_unread_ps_input(device);
   test_denorm_modes(device);
   test_shader_model_61_inputs(device);
+  test_wave_ops_compute(device);
+  test_wave_ops_pixel(device);
 
   device->Release();
   printf("[SUMMARY] passed=%d failed=%d\n", g_passes, g_fails);

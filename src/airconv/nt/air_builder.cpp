@@ -1225,92 +1225,67 @@ AIRBuilder::CreateAtomicFence(MemFlags Flags, ThreadScope Scope, bool Relaxed) {
   return builder.CreateCall(Fn, Ops);
 }
 
-CallInst *
-AIRBuilder::CreateShuffle(Value *ShuffleValue, Value *LaneId, bool Quad) {
-  auto &Context = getContext();
-  auto Attrs = AttributeList::get(
+// The attributes and type suffix of Metal's SIMD-group and quad-group functions as Apple's compiler emits them: signed
+// or unsigned for an integer, the bare type for a float.
+static AttributeList
+SIMDAttributes(LLVMContext &Context) {
+  return AttributeList::get(
       Context, {{~0U, Attribute::get(Context, Attribute::AttrKind::Convergent)},
                 {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
                 {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)}}
   );
-  auto TyValue = ShuffleValue->getType();
+}
 
-  SmallVector<Value *> Ops;
-  SmallVector<Type *> Tys;
+static Signedness
+SIMDSign(Type *Ty, bool Signed) {
+  if (Ty->getScalarType()->isFloatingPointTy())
+    return Signedness::DontCare;
+  return Signed ? Signedness::Signed : Signedness::Unsigned;
+}
 
-  Tys.push_back(TyValue);
-  Ops.push_back(ShuffleValue);
-  Tys.push_back(builder.getInt16Ty());
-  Ops.push_back(LaneId);
-
+CallInst *
+AIRBuilder::CreateShuffle(Value *ShuffleValue, Value *LaneId, bool Quad) {
+  auto *TyValue = ShuffleValue->getType();
   std::string FnName = Quad ? "air.quad_shuffle" : "air.simd_shuffle";
-  FnName += getTypeOverloadSuffix(ShuffleValue->getType(), Signedness::Unsigned);
-
-  auto Fn = getModule()->getOrInsertFunction(FnName, FunctionType::get(TyValue, Tys, false), Attrs);
-
-  return builder.CreateCall(Fn, Ops);
+  FnName += getTypeOverloadSuffix(TyValue, SIMDSign(TyValue, false));
+  auto Fn = getModule()->getOrInsertFunction(
+      FnName, FunctionType::get(TyValue, {TyValue, builder.getInt16Ty()}, false), SIMDAttributes(getContext())
+  );
+  return builder.CreateCall(Fn, {ShuffleValue, LaneId});
 }
 
 CallInst *
 AIRBuilder::CreateQuadShuffleXor(Value *ShuffleValue, uint16_t Mask) {
-  auto &Context = getContext();
-  auto Attrs = AttributeList::get(
-      Context, {{~0U, Attribute::get(Context, Attribute::AttrKind::Convergent)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)}}
-  );
-  auto TyValue = ShuffleValue->getType();
-
-  SmallVector<Value *> Ops;
-  SmallVector<Type *> Tys;
-
-  Tys.push_back(TyValue);
-  Ops.push_back(ShuffleValue);
-  Tys.push_back(builder.getInt16Ty());
-  Ops.push_back(builder.getInt16(Mask));
-
+  auto *TyValue = ShuffleValue->getType();
   std::string FnName = "air.quad_shuffle_xor";
-  FnName += getTypeOverloadSuffix(ShuffleValue->getType(), Signedness::Unsigned);
-
-  auto Fn = getModule()->getOrInsertFunction(FnName, FunctionType::get(TyValue, Tys, false), Attrs);
-
-  return builder.CreateCall(Fn, Ops);
+  FnName += getTypeOverloadSuffix(TyValue, SIMDSign(TyValue, false));
+  auto Fn = getModule()->getOrInsertFunction(
+      FnName, FunctionType::get(TyValue, {TyValue, builder.getInt16Ty()}, false), SIMDAttributes(getContext())
+  );
+  return builder.CreateCall(Fn, {ShuffleValue, builder.getInt16(Mask)});
 }
 
 CallInst *
 AIRBuilder::CreateSIMDAllAny(Value *Expr, bool Any) {
-  auto &Context = getContext();
-  auto Attrs = AttributeList::get(
-      Context, {{~0U, Attribute::get(Context, Attribute::AttrKind::Convergent)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)}}
-  );
-
-  SmallVector<Value *> Ops;
-  SmallVector<Type *> Tys;
-
-  Tys.push_back(builder.getInt1Ty());
-  Ops.push_back(Expr);
-
   auto Fn = getModule()->getOrInsertFunction(
-      Any ? "air.simd_any" : "air.simd_all", FunctionType::get(builder.getInt1Ty(), Tys, false), Attrs
+      Any ? "air.simd_any" : "air.simd_all", FunctionType::get(builder.getInt1Ty(), {builder.getInt1Ty()}, false),
+      SIMDAttributes(getContext())
   );
-
-  return builder.CreateCall(Fn, Ops);
+  return builder.CreateCall(Fn, {Expr});
 }
 
 CallInst *
 AIRBuilder::CreateSIMDIsFirst() {
-  auto &Context = getContext();
-  auto Attrs = AttributeList::get(
-      Context, {{~0U, Attribute::get(Context, Attribute::AttrKind::Convergent)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)}}
-  );
+  return builder.CreateCall(getModule()->getOrInsertFunction(
+      "air.simd_is_first", FunctionType::get(builder.getInt1Ty(), {}, false), SIMDAttributes(getContext())
+  ));
+}
 
-  return builder.CreateCall(
-      getModule()->getOrInsertFunction("air.simd_is_first", FunctionType::get(builder.getInt1Ty(), {}, false), Attrs)
-  );
+CallInst *
+AIRBuilder::CreateSIMDIsHelperThread() {
+  return builder.CreateCall(getModule()->getOrInsertFunction(
+      "air.simd_is_helper_thread", FunctionType::get(builder.getInt1Ty(), {}, false), SIMDAttributes(getContext())
+  ));
 }
 
 CallInst *
@@ -1324,37 +1299,26 @@ AIRBuilder::CreateSIMDOp(SIMDOp Op, Value *Operand, bool Signed, bool Prefix, bo
     return nullptr; // TODO
   }
 
-  auto &Context = getContext();
-  auto Attrs = AttributeList::get(
-      Context, {{~0U, Attribute::get(Context, Attribute::AttrKind::Convergent)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)}}
-  );
   auto OperandType = Operand->getType();
-
   std::string FnName = "air.";
   if (Prefix)
     FnName += InclusivePrefix ? "simd_prefix_inclusive_" : "simd_prefix_exclusive_";
   else
     FnName += "simd_";
   FnName += FnNames[Op];
-  FnName += getTypeOverloadSuffix(OperandType, Signed ? Signedness::Signed : Signedness::Unsigned);
-  auto Fn = getModule()->getOrInsertFunction(FnName, llvm::FunctionType::get(OperandType, {OperandType}, false), Attrs);
+  FnName += getTypeOverloadSuffix(OperandType, SIMDSign(OperandType, Signed));
+  auto Fn = getModule()->getOrInsertFunction(
+      FnName, llvm::FunctionType::get(OperandType, {OperandType}, false), SIMDAttributes(getContext())
+  );
   return builder.CreateCall(Fn, {Operand});
 }
 
 CallInst *
 AIRBuilder::CreateSIMDBallot(Value *Cond) {
-  auto &Context = getContext();
-  auto Attrs = AttributeList::get(
-      Context, {{~0U, Attribute::get(Context, Attribute::AttrKind::Convergent)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)}}
-  );
-
   return builder.CreateCall(
       getModule()->getOrInsertFunction(
-          "air.simd_ballot.i64", FunctionType::get(builder.getInt64Ty(), {builder.getInt1Ty()}, false), Attrs
+          "air.simd_ballot.i64", FunctionType::get(builder.getInt64Ty(), {builder.getInt1Ty()}, false),
+          SIMDAttributes(getContext())
       ),
       {Cond}
   );
@@ -1362,18 +1326,25 @@ AIRBuilder::CreateSIMDBallot(Value *Cond) {
 
 CallInst *
 AIRBuilder::CreateSIMDBroadcastFirst(Value *Operand) {
-  auto &Context = getContext();
-  auto Attrs = AttributeList::get(
-      Context, {{~0U, Attribute::get(Context, Attribute::AttrKind::Convergent)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)}}
-  );
   auto OperandType = Operand->getType();
-
   std::string FnName = "air.simd_broadcast_first";
-  FnName += getTypeOverloadSuffix(OperandType, Signedness::Unsigned);
-  auto Fn = getModule()->getOrInsertFunction(FnName, llvm::FunctionType::get(OperandType, {OperandType}, false), Attrs);
+  FnName += getTypeOverloadSuffix(OperandType, SIMDSign(OperandType, false));
+  auto Fn = getModule()->getOrInsertFunction(
+      FnName, llvm::FunctionType::get(OperandType, {OperandType}, false), SIMDAttributes(getContext())
+  );
   return builder.CreateCall(Fn, {Operand});
+}
+
+CallInst *
+AIRBuilder::CreateSIMDBroadcast(Value *Operand, Value *LaneId) {
+  auto OperandType = Operand->getType();
+  std::string FnName = "air.simd_broadcast";
+  FnName += getTypeOverloadSuffix(OperandType, SIMDSign(OperandType, false));
+  auto Fn = getModule()->getOrInsertFunction(
+      FnName, llvm::FunctionType::get(OperandType, {OperandType, builder.getInt16Ty()}, false),
+      SIMDAttributes(getContext())
+  );
+  return builder.CreateCall(Fn, {Operand, LaneId});
 }
 
 Value *
