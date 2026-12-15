@@ -1570,11 +1570,11 @@ Converter::operator()(const InstSample &sample) {
   switch (Tex->Logical) {
   case Texture::texture1d:
     Coord = LoadOperand(sample.src_address, kMaskComponentX);
-    Coord = ir.CreateInsertElement(llvm::ConstantFP::getNullValue(air.getFloatTy(2)), Coord, 0ull);
+    Coord = ir.CreateInsertElement(air.getFloat2(0, 0.5f), Coord, 0ull);
     break;
   case Texture::texture1d_array:
     Coord = LoadOperand(sample.src_address, kMaskComponentX);
-    Coord = ir.CreateInsertElement(llvm::ConstantFP::getNullValue(air.getFloatTy(2)), Coord, 0ull);
+    Coord = ir.CreateInsertElement(air.getFloat2(0, 0.5f), Coord, 0ull);
     ArrayIndex = LoadOperand(sample.src_address, kMaskComponentY);
     ArrayIndex = ClampArrayIndex(ArrayIndex, Tex->Metadata);
     break;
@@ -1635,11 +1635,11 @@ Converter::operator()(const InstSampleLOD &sample) {
   switch (Tex->Logical) {
   case Texture::texture1d:
     Coord = LoadOperand(sample.src_address, kMaskComponentX);
-    Coord = ir.CreateInsertElement(llvm::ConstantFP::getNullValue(air.getFloatTy(2)), Coord, 0ull);
+    Coord = ir.CreateInsertElement(air.getFloat2(0, 0.5f), Coord, 0ull);
     break;
   case Texture::texture1d_array:
     Coord = LoadOperand(sample.src_address, kMaskComponentX);
-    Coord = ir.CreateInsertElement(llvm::ConstantFP::getNullValue(air.getFloatTy(2)), Coord, 0ull);
+    Coord = ir.CreateInsertElement(air.getFloat2(0, 0.5f), Coord, 0ull);
     ArrayIndex = LoadOperand(sample.src_address, kMaskComponentY);
     ArrayIndex = ClampArrayIndex(ArrayIndex, Tex->Metadata);
     break;
@@ -1706,11 +1706,11 @@ Converter::operator()(const InstSampleBias &sample) {
   switch (Tex->Logical) {
   case Texture::texture1d:
     Coord = LoadOperand(sample.src_address, kMaskComponentX);
-    Coord = ir.CreateInsertElement(llvm::ConstantFP::getNullValue(air.getFloatTy(2)), Coord, 0ull);
+    Coord = ir.CreateInsertElement(air.getFloat2(0, 0.5f), Coord, 0ull);
     break;
   case Texture::texture1d_array:
     Coord = LoadOperand(sample.src_address, kMaskComponentX);
-    Coord = ir.CreateInsertElement(llvm::ConstantFP::getNullValue(air.getFloatTy(2)), Coord, 0ull);
+    Coord = ir.CreateInsertElement(air.getFloat2(0, 0.5f), Coord, 0ull);
     ArrayIndex = LoadOperand(sample.src_address, kMaskComponentY);
     ArrayIndex = ClampArrayIndex(ArrayIndex, Tex->Metadata);
     break;
@@ -1781,7 +1781,7 @@ Converter::operator()(const InstSampleDerivative &sample) {
   switch (Tex->Logical) {
   case Texture::texture1d:
     Coord = LoadOperand(sample.src_address, kMaskComponentX);
-    Coord = ir.CreateInsertElement(llvm::ConstantFP::getNullValue(air.getFloatTy(2)), Coord, 0ull);
+    Coord = ir.CreateInsertElement(air.getFloat2(0, 0.5f), Coord, 0ull);
     DDX = LoadOperand(sample.src_x_derivative, kMaskComponentX);
     DDX = ir.CreateInsertElement(llvm::ConstantFP::getNullValue(air.getFloatTy(2)), DDX, 0ull);
     DDY = LoadOperand(sample.src_y_derivative, kMaskComponentX);
@@ -1789,7 +1789,7 @@ Converter::operator()(const InstSampleDerivative &sample) {
     break;
   case Texture::texture1d_array:
     Coord = LoadOperand(sample.src_address, kMaskComponentX);
-    Coord = ir.CreateInsertElement(llvm::ConstantFP::getNullValue(air.getFloatTy(2)), Coord, 0ull);
+    Coord = ir.CreateInsertElement(air.getFloat2(0, 0.5f), Coord, 0ull);
     DDX = LoadOperand(sample.src_x_derivative, kMaskComponentX);
     DDX = ir.CreateInsertElement(llvm::ConstantFP::getNullValue(air.getFloatTy(2)), DDX, 0ull);
     DDY = LoadOperand(sample.src_y_derivative, kMaskComponentX);
@@ -2040,7 +2040,7 @@ Converter::operator()(const InstCalcLOD &lod) {
   case Texture::texture1d:
   case Texture::texture1d_array:
     Coord = LoadOperand(lod.src_address, kMaskComponentX);
-    Coord = ir.CreateInsertElement(llvm::ConstantFP::getNullValue(air.getFloatTy(2)), Coord, 0ull);
+    Coord = ir.CreateInsertElement(air.getFloat2(0, 0.5f), Coord, 0ull);
     break;
   case Texture::depth2d:
   case Texture::texture2d:

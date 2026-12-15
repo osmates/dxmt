@@ -1721,7 +1721,8 @@ static bool run_view_cs(ID3D12Device *device, const char *T,
                         const ViewCase &view, DXGI_FORMAT format, bool is_1d,
                         bool is_uav, UINT samples, std::vector<UINT> &words,
                         std::vector<UINT> *after,
-                        D3D12_SHADER_BYTECODE vs = {}) {
+                        D3D12_SHADER_BYTECODE vs = {},
+                        const D3D12_SAMPLER_DESC *sampler = nullptr) {
   ID3D12RootSignature *rs = nullptr;
   device->CreateRootSignature(0, code, length, __uuidof(ID3D12RootSignature),
                               (void **)&rs);
@@ -1980,7 +1981,7 @@ static bool run_view_cs(ID3D12Device *device, const char *T,
     sd.AddressU = sd.AddressV = sd.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
     sd.MaxLOD = D3D12_FLOAT32_MAX;
     cpu = samplers->GetCPUDescriptorHandleForHeapStart();
-    device->CreateSampler(&sd, cpu);
+    device->CreateSampler(sampler ? sampler : &sd, cpu);
     sd.Filter = D3D12_FILTER_COMPARISON_MIN_MAG_MIP_POINT;
     sd.ComparisonFunc = D3D12_COMPARISON_FUNC_LESS;
     cpu.ptr += device->GetDescriptorHandleIncrementSize(
@@ -2268,6 +2269,95 @@ static void test_views_of_other_dimensions(ID3D12Device *device) {
         CHECK(T, wrong == 0 && misplaced == 0);
       }
     }
+}
+
+static float as_float(UINT word) {
+  float f;
+  memcpy(&f, &word, 4);
+  return f;
+}
+
+// A layer coordinate is rounded to the nearest even layer, and one before the view's first layer or past its last
+// reads that one.
+static void test_array_layers(ID3D12Device *device) {
+  const char *T = "array_layers";
+  const DXGI_FORMAT color = DXGI_FORMAT_R32G32B32A32_FLOAT;
+  const struct {
+    const char *name;
+    const unsigned char *code;
+    unsigned length, ways;
+    DXGI_FORMAT format;
+    ViewCase view;
+    UINT last, step;
+  } programs[] = {
+      {"Texture1DArray", dxil_layers_tex1darray_sm60, dxil_layers_tex1darray_sm60_len, 2, color,
+       {"", D3D12_SRV_DIMENSION_TEXTURE1DARRAY, 4, 0, 1, 2}, 1, 1000},
+      {"Texture2DArray", dxil_layers_tex2darray_sm60, dxil_layers_tex2darray_sm60_len, 3, color,
+       {"", D3D12_SRV_DIMENSION_TEXTURE2DARRAY, 5, 0, 1, 3}, 2, 1000},
+      {"TextureCubeArray", dxil_layers_texcubearray_sm60, dxil_layers_texcubearray_sm60_len, 3, color,
+       {"", D3D12_SRV_DIMENSION_TEXTURECUBEARRAY, 24, 0, 6, 12}, 1, 6000},
+      {"Texture2DArray of depth", dxil_layers_depth2darray_sm60, dxil_layers_depth2darray_sm60_len, 2,
+       DXGI_FORMAT_R32_TYPELESS, {"", D3D12_SRV_DIMENSION_TEXTURE2DARRAY, 4, 0, 0, 3}, 2, 1},
+  };
+  const UINT coordinates[] = {0, 0, 1, 2, 3, 1000};
+  for (auto &p : programs) {
+    std::vector<UINT> words(6 * p.ways, 0xdeadbeef);
+    bool made = run_view_cs(device, T, p.code, p.length, p.view, p.format,
+                            p.view.dimension == D3D12_SRV_DIMENSION_TEXTURE1DARRAY, false, 1, words, nullptr);
+    CHECK(T, made);
+    UINT wrong = 0;
+    for (size_t i = 0; made && i < words.size(); i++) {
+      const UINT layer = std::min(coordinates[i / p.ways], p.last);
+      const float first = p.step == 1 ? 0 : view_texel(p.view.first, 0, 0, 0, 0), expected = first + p.step * layer;
+      if (as_float(words[i]) != expected && wrong++ < p.ways)
+        printf("[INFO] %s: %s, coordinate %zu by way %zu gave %g, not %g\n", T, p.name, i / p.ways, i % p.ways,
+               as_float(words[i]), expected);
+    }
+    printf("[INFO] %s: %s, %u of %zu wrong\n", T, p.name, wrong, words.size());
+    CHECK(T, wrong == 0);
+  }
+}
+
+// A 1D texture has one row and no second coordinate: a linear filter with a border reads the row alone, and a
+// derivative is along it.
+static void test_one_row(ID3D12Device *device) {
+  const char *T = "one_row";
+  D3D12_SAMPLER_DESC sampler = {};
+  sampler.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+  sampler.AddressU = sampler.AddressV = sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_BORDER;
+  sampler.MaxLOD = D3D12_FLOAT32_MAX;
+  const ViewCase plain = {"", D3D12_SRV_DIMENSION_TEXTURE1D, 1, 0, 0, 1},
+                 array = {"", D3D12_SRV_DIMENSION_TEXTURE1DARRAY, 3, 0, 0, 3};
+  const struct {
+    const char *name;
+    const unsigned char *code;
+    unsigned length;
+    const ViewCase &view;
+  } programs[] = {
+      {"Texture1D from DXIL", dxil_views_tex1d_sm60, dxil_views_tex1d_sm60_len, plain},
+      {"Texture1D from DXBC", dxbc_views_tex1d_sm51, dxbc_views_tex1d_sm51_len, plain},
+      {"Texture1DArray from DXIL", dxil_views_tex1darray_sm60, dxil_views_tex1darray_sm60_len, array},
+      {"Texture1DArray from DXBC", dxbc_views_tex1darray_sm51, dxbc_views_tex1darray_sm51_len, array},
+  };
+  for (auto &p : programs) {
+    std::vector<UINT> words(24, 0xdeadbeef);
+    CHECK(T, run_view_cs(device, T, p.code, p.length, p.view, DXGI_FORMAT_R32G32B32A32_FLOAT, true, false, 1, words,
+                         nullptr, {}, &sampler));
+    const INT columns[] = {2, 2, 1, 2, 1};
+    UINT wrong = 0;
+    for (UINT i = 4; i < words.size(); i++) {
+      const float expected = view_texel(p.view.count - 1, 0, i % 4, columns[i / 4 - 1], 0);
+      if (as_float(words[i]) != expected && !wrong++)
+        printf("[INFO] %s: %s, word %u is %g, not %g\n", T, p.name, i, as_float(words[i]), expected);
+    }
+    printf("[INFO] %s: %s, %u of 20 wrong\n", T, p.name, wrong);
+    CHECK(T, wrong == 0);
+  }
+  std::vector<UINT> words(2, 0xdeadbeef);
+  CHECK(T, run_view_cs(device, T, dxil_layers_grad1d_sm60, dxil_layers_grad1d_sm60_len, plain,
+                       DXGI_FORMAT_R32G32B32A32_FLOAT, true, false, 1, words, nullptr, {}, &sampler));
+  printf("[INFO] %s: SampleGrad %g, SampleLevel of its level %g\n", T, as_float(words[0]), as_float(words[1]));
+  CHECK(T, std::abs(as_float(words[0]) - as_float(words[1])) < 6);
 }
 
 // Gathers without an offset, with a constant one and with one from root
@@ -5533,6 +5623,8 @@ static const IsolatedTest kIsolatedTests[] = {
     {"copy_bounds", test_copy_bounds},
     {"signature_rows", test_signature_rows},
     {"packed_evaluation", test_packed_evaluation},
+    {"array_layers", test_array_layers},
+    {"one_row", test_one_row},
     {"crafted_tess_factors", test_crafted_tess_factors},
     {"crafted_signature_places", test_crafted_signature_places},
     {"crafted_semantic_indices", test_crafted_semantic_indices},

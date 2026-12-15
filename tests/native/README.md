@@ -225,6 +225,13 @@ hands it to one:
   rows beside SV_Position fill the 32 registers, and `EvaluateAttribute` at a
   sample, the centroid and an offset reads each of two inputs DXC packs into
   one register;
+- the programs of `layers.hlsl`: 1D, 2D, cube and depth arrays sampled,
+  gathered and compared at layers -1, -0.4, 1, 2, 3 and 1000 of a view that
+  starts past the texture's first layer read layer 0 for the first two and
+  the view's last from there on;
+- a 1D texture and array under a linear filter with a border, from DXC's DXIL
+  and fxc's DXBC, read their one row with none of the border, and a
+  derivative along it alone picks the level;
 - CPU descriptor handles as a guest hands them back, on every heap type and
   on CPU-only and shader-visible heaps: a random value and 0, a handle into a
   released heap and into the heap made after it (whose start must differ), a
@@ -345,7 +352,8 @@ hands it to one:
 
 The handle, heap, root signature, allocator, box, `WriteBufferImmediate`,
 clear, queue, fence, view, resolve, bundle, unsupported call, feature,
-pipeline field, copy, signature and crafted metadata cases run each in a process of
+pipeline field, copy, signature, array
+layer, 1D row and crafted metadata cases run each in a process of
 their own (`d3d12_test --only <name>`), so one that crashes the library
 counts as a failure and the rest still run.
 
