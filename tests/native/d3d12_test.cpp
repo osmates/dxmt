@@ -1790,14 +1790,16 @@ static void test_gather_compare(ID3D12Device *device) {
 }
 
 // Draws a quad of `vs` (dxil_vs_vertex_id when null) with `ps` into a 4 by 4
-// R8G8B8A8 target and gives its pixel at (1, 1). False when it makes no
-// pipeline.
+// R8G8B8A8 target and gives its pixel at (1, 1). With `hs` and `ds` it draws a
+// patch of the first three vertices instead. False when it makes no pipeline.
 static bool draw_with_ps(ID3D12Device *device, const char *T,
                          const unsigned char *ps, unsigned length,
                          UINT *pixel, const unsigned char *vs = nullptr,
                          unsigned vs_length = 0,
                          const float (*vertices)[8] = nullptr,
-                         D3D12_SHADER_BYTECODE gs = {}) {
+                         D3D12_SHADER_BYTECODE gs = {},
+                         D3D12_SHADER_BYTECODE hs = {},
+                         D3D12_SHADER_BYTECODE ds = {}) {
   D3D12_ROOT_SIGNATURE_DESC rsd = {};
   ID3DBlob *blob = nullptr;
   ID3D12RootSignature *rs = nullptr;
@@ -1819,6 +1821,8 @@ static bool draw_with_ps(ID3D12Device *device, const char *T,
   desc.VS = vs ? D3D12_SHADER_BYTECODE{vs, vs_length}
               : D3D12_SHADER_BYTECODE{dxil_vs_vertex_id, dxil_vs_vertex_id_len};
   desc.GS = gs;
+  desc.HS = hs;
+  desc.DS = ds;
   desc.PS = {ps, length};
   desc.BlendState.RenderTarget[0].RenderTargetWriteMask =
       D3D12_COLOR_WRITE_ENABLE_ALL;
@@ -1826,7 +1830,9 @@ static bool draw_with_ps(ID3D12Device *device, const char *T,
   desc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
   desc.RasterizerState.DepthClipEnable = TRUE;
   desc.SampleMask = UINT_MAX;
-  desc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+  desc.PrimitiveTopologyType = hs.pShaderBytecode
+                                   ? D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH
+                                   : D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
   desc.NumRenderTargets = 1;
   desc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
   desc.SampleDesc.Count = 1;
@@ -1904,14 +1910,16 @@ static bool draw_with_ps(ID3D12Device *device, const char *T,
     list->RSSetScissorRects(1, &scissor);
     list->SetGraphicsRootSignature(rs);
     list->SetPipelineState(pso);
-    list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+    list->IASetPrimitiveTopology(
+        hs.pShaderBytecode ? D3D_PRIMITIVE_TOPOLOGY_3_CONTROL_POINT_PATCHLIST
+                           : D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
     if (vertex_buffer) {
       D3D12_VERTEX_BUFFER_VIEW view = {vertex_buffer->GetGPUVirtualAddress(),
                                        4 * sizeof(*vertices),
                                        sizeof(*vertices)};
       list->IASetVertexBuffers(0, 1, &view);
     }
-    list->DrawInstanced(4, 1, 0, 0);
+    list->DrawInstanced(hs.pShaderBytecode ? 3 : 4, 1, 0, 0);
     D3D12_RESOURCE_BARRIER barrier = {};
     barrier.Transition.pResource = target;
     barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
@@ -2267,8 +2275,8 @@ with_texcoord_inputs(const unsigned char *container, unsigned length) {
 
 // Inputs and outputs whose usage masks name x alone while the programs read
 // and write all four components, as Mesa's compiler gives its inputs': from a
-// vertex buffer, between the shaders, with a geometry shader too, SV_Position
-// and SV_Target.
+// vertex buffer, between the shaders, with a geometry shader or a hull and
+// domain shader too, through patch constants, SV_Position and SV_Target.
 static void test_signature_usage_masks(ID3D12Device *device) {
   const char *T = "signature_usage_masks";
   const float vertices[4][8] = {{-1, 1, 0, 1, 0.2f, 0.6f, 0.4f, 1},
@@ -2290,6 +2298,19 @@ static void test_signature_usage_masks(ID3D12Device *device) {
                         {dxil_gs_crafted_usage_mask,
                          dxil_gs_crafted_usage_mask_len}));
   printf("[INFO] %s: with a geometry shader, pixel 0x%08x\n", T, pixel);
+  CHECK(T, pixel == 0xff669933);
+  const float patch[4][8] = {{-1, 1, 0, 1, 0.2f, 0.6f, 0.4f, 1},
+                             {3, 1, 0, 1, 0.2f, 0.6f, 0.4f, 1},
+                             {-1, -3, 0, 1, 0.2f, 0.6f, 0.4f, 1}};
+  pixel = 0;
+  CHECK(T, draw_with_ps(device, T, dxil_ps_crafted_usage_mask,
+                        dxil_ps_crafted_usage_mask_len, &pixel, vs.data(),
+                        vs.size(), patch, {},
+                        {dxil_hs_crafted_usage_mask,
+                         dxil_hs_crafted_usage_mask_len},
+                        {dxil_ds_crafted_usage_mask,
+                         dxil_ds_crafted_usage_mask_len}));
+  printf("[INFO] %s: with hull and domain shaders, pixel 0x%08x\n", T, pixel);
   CHECK(T, pixel == 0xff669933);
 }
 
