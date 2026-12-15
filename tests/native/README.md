@@ -11,7 +11,10 @@ Covers: device creation + feature levels, CheckFormatSupport,
 buffer/texture round-trips (DEFAULT/DYNAMIC/IMMUTABLE/STAGING, mips, partial
 copies), staging textures made and freed in turn on reused Metal buffers, draw (basic / deferred-context / cbuffer / textured / instanced),
 depth test, additive blending, 4x MSAA resolve, compute (structured buffer +
-raw-view atomics), EVENT + OCCLUSION queries, ID3D11Fence with dxmt_event_*,
+raw-view atomics), the code DXMT links into a program of its own (a geometry
+shader, a hull and domain shader pair, msad4 against its definition, and a 4x
+texture's sample positions), EVENT + OCCLUSION queries,
+ID3D11Fence with dxmt_event_*,
 sRGB render targets, and BC1 through every upload path (IMMUTABLE initial
 data, UpdateSubresource, staging copy -- including one written after being
 recorded on a deferred context -- DYNAMIC initial data / Map(DISCARD) on the
@@ -21,10 +24,11 @@ against hardware BC or CPU emulation, whichever the device has;
 `DXMT_FORCE_BC_EMULATION=1` forces the emulated path on capable devices and
 must produce CRC-identical images.
 
-Shaders are compiled offline with fxc (SM 5.0) and embedded as DXBC
+Shaders are compiled offline with fxc (SM 5.0), or with `D3DCompile` of
+Windows' `d3dcompiler_47.dll`, which fxc uses, and embedded as DXBC
 (`shaders_dxbc.h`, regenerate with `xxd -n dxbc_<name> -i <name>.cso`); there
 is no d3dcompiler at run time on iOS.  The `.cso` blobs are checked in because
-fxc only runs on Windows.
+both only run on Windows.
 
 ## macOS
 
@@ -85,16 +89,26 @@ to one:
   nothing, and a four-word load or store over a view's end keeps the words
   inside it;
 - buffer views as the device makes them: a view with a first element starts
-  there, one starting past its buffer's end, by a first element whose byte
-  offset is past 32 bits too, reads 0 and takes no writes, and one longer than
-  its buffer stops at the buffer's end, leaving the buffer placed after it in
-  the same heap as it was;
-- programs written by hand from `cs_raw_sm62` whose `dx.op` declarations are
-  not DXIL's (`cs_crafted_*.ll`): `createHandle` with its opcode alone,
-  `rawBufferStore` with a float index, and `rawBufferStore.i32` with an i64
-  value; the converter refuses each, and the unchanged one runs.
-  `dxil_assemble.cpp`, built against DXMT's LLVM, prints a container's
-  program (`--dis`) and makes a container of a program's text;
+  there, raw and typed; one starting past its buffer's end, by a first
+  element whose byte offset is past 32 bits too, reads 0 and takes no writes;
+  and a raw, typed or structured view longer than its buffer stops at the
+  buffer's end, leaving the buffer placed after it in the same heap as it
+  was;
+- a structured UAV's counter: one on the 4096-byte placement alignment with 4
+  bytes inside its buffer counts there, and one that is a texture, off the
+  alignment, or without 4 bytes inside its buffer, by an offset that wraps
+  too, is left out, and its buffer is not written;
+- a table CBV of 16 rows over a buffer of 64: a row past its `SizeInBytes`
+  reads 0, through `cbufferLoadLegacy` as DXC emits it and through
+  `cbufferLoad` (`cs_crafted_cbuffer_load.ll`), which DXC does not emit;
+- programs written by hand whose `dx.op` declarations are not DXIL's
+  (`cs_crafted_*.ll`): `createHandle` with its opcode alone,
+  `rawBufferStore` with a float index, `rawBufferStore.i32` with an i64
+  value, and `cbufferLoadLegacy.i8`, an overload DXIL does not allow for it;
+  the converter refuses each and logs why, and the unchanged one, from
+  `cs_raw_sm62`, runs. `dxil_assemble.cpp`, built against DXMT's LLVM,
+  prints a container's program (`--dis`) and makes a container of a
+  program's text;
 - 6.1's pixel shader inputs from `ps_sm61.hlsl`: SV_ViewID drawing as 0, as
   no pipeline has view instancing, and SV_Barycentrics and
   GetAttributeAtVertex, which the device does not offer, making no pipeline

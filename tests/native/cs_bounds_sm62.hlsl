@@ -32,3 +32,30 @@ void atomic(uint id : SV_DispatchThreadID) {
 void raw4(uint id : SV_DispatchThreadID) {
   raw_out.Store4(id * 16, raw_in.Load4(id * 16) + 1000);
 }
+
+// A typed view: Buffer and RWBuffer of R32_UINT.
+Buffer<uint> typed_in : register(t0);
+RWBuffer<uint> typed_out : register(u0);
+
+[RootSignature(RS)] [numthreads(64, 1, 1)]
+void typed(uint id : SV_DispatchThreadID) {
+  typed_out[id] = typed_in[id] + 1000;
+}
+
+// A structured view's counter: each thread takes the next count.
+RWStructuredBuffer<uint> counted : register(u0);
+
+[RootSignature(RS)] [numthreads(64, 1, 1)]
+void counter(uint id : SV_DispatchThreadID) {
+  counted[id] = counted.IncrementCounter() + 1;
+}
+
+// A table CBV shorter than its buffer: a row past its SizeInBytes reads 0.
+cbuffer Rows : register(b0) {
+  uint4 rows[64];
+};
+
+[RootSignature("DescriptorTable(CBV(b0), UAV(u0))")] [numthreads(64, 1, 1)]
+void cbv(uint id : SV_DispatchThreadID) {
+  raw_out.Store4(id * 16, rows[id] + 1000);
+}

@@ -962,6 +962,148 @@ test_blend_additive(Ctx &c) {
   g_blend.p = nullptr;
 }
 
+static Com<ID3D11GeometryShader> g_gs;
+static Com<ID3D11HullShader> g_hs;
+static Com<ID3D11DomainShader> g_ds;
+
+static void
+bind_gs(Ctx &c, ID3D11DeviceContext *ctx) {
+  ctx->GSSetShader(g_gs, nullptr, 0);
+}
+
+static void
+bind_tessellation(Ctx &c, ID3D11DeviceContext *ctx) {
+  ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_3_CONTROL_POINT_PATCHLIST);
+  ctx->HSSetShader(g_hs, nullptr, 0);
+  ctx->DSSetShader(g_ds, nullptr, 0);
+}
+
+/* The stages DXMT links its own code into, a geometry shader and a hull and
+ * domain shader pair: the left half drawn through each takes its colour. */
+static void
+test_geometry_and_tessellation(Ctx &c) {
+  const char *T = "geometry_and_tessellation";
+  const UINT W = 32, H = 32;
+  CHECK_HR(T, c.device->CreateGeometryShader(dxbc_gs_green, sizeof(dxbc_gs_green), nullptr, &g_gs));
+  auto gs = draw_and_read(
+      c, W, H, kQuadLeft, 6, dxbc_vs_pass, sizeof(dxbc_vs_pass), dxbc_ps_color, sizeof(dxbc_ps_color),
+      DXGI_FORMAT_R8G8B8A8_UNORM, bind_gs
+  );
+  CHECK(T, gs.size() == W * H * 4, return);
+  CHECK(T, px_eq(gs, W, 8, 16, 0, 255, 0, 255, 1), log_px(gs, W, 8, 16, "gs"));
+  CHECK(T, px_eq(gs, W, 24, 16, 0, 0, 0, 255, 1), log_px(gs, W, 24, 16, "gs"));
+
+  CHECK_HR(T, c.device->CreateHullShader(dxbc_hs_tri, sizeof(dxbc_hs_tri), nullptr, &g_hs));
+  CHECK_HR(T, c.device->CreateDomainShader(dxbc_ds_tri, sizeof(dxbc_ds_tri), nullptr, &g_ds));
+  auto ts = draw_and_read(
+      c, W, H, kQuadLeft, 6, dxbc_vs_pass, sizeof(dxbc_vs_pass), dxbc_ps_color, sizeof(dxbc_ps_color),
+      DXGI_FORMAT_R8G8B8A8_UNORM, bind_tessellation
+  );
+  CHECK(T, ts.size() == W * H * 4, return);
+  CHECK(T, px_eq(ts, W, 8, 16, 0, 0, 255, 255, 1), log_px(ts, W, 8, 16, "tessellation"));
+  CHECK(T, px_eq(ts, W, 24, 16, 0, 0, 0, 255, 1), log_px(ts, W, 24, 16, "tessellation"));
+  for (IUnknown **shader : {(IUnknown **)&g_gs.p, (IUnknown **)&g_hs.p, (IUnknown **)&g_ds.p})
+    if (*shader) {
+      (*shader)->Release();
+      *shader = nullptr;
+    }
+}
+
+static uint32_t
+msad4_reference(uint32_t ref, uint64_t src, uint32_t accum, int lane) {
+  uint32_t sum = accum;
+  for (int j = 0; j < 4; j++) {
+    int r = (ref >> (8 * j)) & 0xff;
+    int s = (int)((src >> (8 * (lane + j))) & 0xff);
+    if (r)
+      sum += abs(r - s);
+  }
+  return sum;
+}
+
+/* msad4, which DXMT links from its own library, against the instruction's
+ * definition: per lane, the absolute byte differences to the reference, its
+ * zero bytes skipped, added to the accumulator. */
+static void
+test_msad(Ctx &c) {
+  const char *T = "msad";
+  const uint32_t ref = 0x00f01020, lo = 0x0a1b2c3d, hi = 0x4e5f6071, accum = 7;
+  uint32_t io[8] = {ref, lo, hi, accum, 0, 0, 0, 0};
+  D3D11_BUFFER_DESC bd = {};
+  bd.ByteWidth = sizeof(io);
+  bd.Usage = D3D11_USAGE_DEFAULT;
+  bd.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
+  bd.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
+  bd.StructureByteStride = 4;
+  D3D11_SUBRESOURCE_DATA init = {io, 0, 0};
+  Com<ID3D11Buffer> buf;
+  CHECK_HR(T, c.device->CreateBuffer(&bd, &init, &buf));
+  Com<ID3D11UnorderedAccessView> uav;
+  CHECK_HR(T, c.device->CreateUnorderedAccessView(buf, nullptr, &uav));
+  Com<ID3D11ComputeShader> cs;
+  CHECK_HR(T, c.device->CreateComputeShader(dxbc_cs_msad, sizeof(dxbc_cs_msad), nullptr, &cs));
+  c.ctx->CSSetShader(cs, nullptr, 0);
+  c.ctx->CSSetUnorderedAccessViews(0, 1, &uav.p, nullptr);
+  c.ctx->Dispatch(1, 1, 1);
+  c.ctx->ClearState();
+  auto rb = readback_buffer(c, buf);
+  CHECK(T, rb.size() == sizeof(io), return);
+  const uint32_t *words = (const uint32_t *)rb.data();
+  uint64_t src = ((uint64_t)hi << 32) | lo;
+  for (int lane = 0; lane < 4; lane++) {
+    uint32_t want = msad4_reference(ref, src, accum, lane);
+    CHECK(T, words[4 + lane] == want, emit("[INFO]   lane %d = %u expected %u", lane, words[4 + lane], want));
+  }
+}
+
+/* A 4x texture's sample positions, which DXMT links from its own library:
+ * Direct3D's standard pattern, in pixels from the centre. */
+static void
+test_sample_position(Ctx &c) {
+  const char *T = "sample_position";
+  UINT quality = 0;
+  if (FAILED(c.device->CheckMultisampleQualityLevels(DXGI_FORMAT_R8G8B8A8_UNORM, 4, &quality)) || !quality) {
+    emit("[INFO] %s: 4x MSAA unsupported, skipping", T);
+    return;
+  }
+  D3D11_TEXTURE2D_DESC td = {};
+  td.Width = 8;
+  td.Height = 8;
+  td.MipLevels = 1;
+  td.ArraySize = 1;
+  td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+  td.SampleDesc = {4, 0};
+  td.Usage = D3D11_USAGE_DEFAULT;
+  td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+  Com<ID3D11Texture2D> ms;
+  CHECK_HR(T, c.device->CreateTexture2D(&td, nullptr, &ms));
+  Com<ID3D11ShaderResourceView> srv;
+  CHECK_HR(T, c.device->CreateShaderResourceView(ms, nullptr, &srv));
+  D3D11_BUFFER_DESC bd = {};
+  bd.ByteWidth = 4 * 8;
+  bd.Usage = D3D11_USAGE_DEFAULT;
+  bd.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
+  bd.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
+  bd.StructureByteStride = 8;
+  Com<ID3D11Buffer> buf;
+  CHECK_HR(T, c.device->CreateBuffer(&bd, nullptr, &buf));
+  Com<ID3D11UnorderedAccessView> uav;
+  CHECK_HR(T, c.device->CreateUnorderedAccessView(buf, nullptr, &uav));
+  Com<ID3D11ComputeShader> cs;
+  CHECK_HR(T, c.device->CreateComputeShader(dxbc_cs_samplepos, sizeof(dxbc_cs_samplepos), nullptr, &cs));
+  c.ctx->CSSetShader(cs, nullptr, 0);
+  c.ctx->CSSetShaderResources(0, 1, &srv.p);
+  c.ctx->CSSetUnorderedAccessViews(0, 1, &uav.p, nullptr);
+  c.ctx->Dispatch(1, 1, 1);
+  c.ctx->ClearState();
+  auto rb = readback_buffer(c, buf);
+  CHECK(T, rb.size() == 32, return);
+  const float *got = (const float *)rb.data();
+  const float want[8] = {-2 / 16.f, -6 / 16.f, 6 / 16.f, -2 / 16.f, -6 / 16.f, 2 / 16.f, 2 / 16.f, 6 / 16.f};
+  bool same = memcmp(got, want, sizeof(want)) == 0;
+  CHECK(T, same, for (int i = 0; i < 4; i++) emit("[INFO]   sample %d = %g, %g", i, got[2 * i], got[2 * i + 1]));
+}
+
 static void
 test_msaa_resolve(Ctx &c) {
   const char *T = "msaa_resolve";
@@ -1662,6 +1804,9 @@ main(int argc, char **argv) {
   test_blend_additive(c);
   test_msaa_resolve(c);
   test_compute(c);
+  test_geometry_and_tessellation(c);
+  test_msad(c);
+  test_sample_position(c);
   test_query_event(c);
   test_fence_event(c);
   test_srgb(c);

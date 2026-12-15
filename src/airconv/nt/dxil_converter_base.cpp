@@ -1262,6 +1262,10 @@ Converter::EmitCbufferLoadLegacy(CallInst &Call) {
       ir.CreateGEP(air.getIntTy(4), Descriptor->Pointer, {*Index}),
       PackedType->getPointerTo(Descriptor->Pointer->getType()->getPointerAddressSpace())
   );
+  PackedPtr = dxbc::WithinConstantBuffer(
+      ir, *Descriptor, PackedPtr, ir.CreateMul(ir.CreateZExt(*Index, ir.getInt64Ty()), ir.getInt64(16)),
+      PackedType->getPrimitiveSizeInBits().getFixedSize() / 8
+  );
   auto *PackedLoad = ir.CreateLoad(PackedType, PackedPtr);
   llvm::Value *Result = PoisonValue::get(TyResult);
   for (unsigned i = 0; i < PackedType->getNumElements(); i++)
@@ -3225,6 +3229,9 @@ Converter::EmitCbufferLoad(const CallInst &Call) {
           ir.getInt8Ty(), ir.CreatePointerCast(Descriptor->Pointer, ir.getInt8PtrTy(AddrSpace)), {*ByteOffset}
       ),
       TyResult->getPointerTo(AddrSpace)
+  );
+  PtrCast = dxbc::WithinConstantBuffer(
+      ir, *Descriptor, PtrCast, *ByteOffset, TyResult->getPrimitiveSizeInBits().getFixedSize() / 8
   );
   return ir.CreateAlignedLoad(TyResult, PtrCast, *Alignment ? Align(*Alignment) : Align());
 }

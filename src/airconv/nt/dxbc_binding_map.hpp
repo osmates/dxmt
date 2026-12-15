@@ -10,6 +10,21 @@ struct ConstantBufferDescriptor {
   llvm::Value *Metadata; // may be null
 };
 
+// A table CBV's Metadata is its SizeInBytes: a read of Bytes at ByteOffset that ends past it goes to the null pointer,
+// which reads 0. A root CBV and a Direct3D 11 constant buffer have no size here and are not bounded.
+inline llvm::Value *
+WithinConstantBuffer(
+    llvm::IRBuilderBase &B, const ConstantBufferDescriptor &CB, llvm::Value *Address, llvm::Value *ByteOffset,
+    uint64_t Bytes
+) {
+  if (!CB.Metadata)
+    return Address;
+  auto End = B.CreateAdd(B.CreateZExtOrTrunc(ByteOffset, B.getInt64Ty()), B.getInt64(Bytes));
+  return B.CreateSelect(
+      B.CreateICmpULE(End, CB.Metadata), Address, llvm::Constant::getNullValue(Address->getType())
+  );
+}
+
 struct SamplerDescriptor {
   llvm::Value *SamplerHandle;
   llvm::Value *CubeSamplerHandle;

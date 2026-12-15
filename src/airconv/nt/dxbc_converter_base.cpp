@@ -74,16 +74,19 @@ Converter::LoadOperand(const SrcOperandConstantBuffer &SrcOp, mask_t Mask) {
   if (!descriptor)
     return ApplySrcModifier(SrcOp._, llvm::ConstantAggregateZero::get(air.getIntTy(4)), Mask);
   auto Handle = descriptor->Pointer;
+  auto Row = LoadOperandIndex(SrcOp.regindex);
+  auto RowOffset = ir.CreateMul(ir.CreateZExtOrTrunc(Row, ir.getInt64Ty()), ir.getInt64(16));
 
   if (auto Comp = ComponentFromScalarMask(Mask, SrcOp._.swizzle); Comp >= 0) {
     auto TyInt = air.getIntTy();
-    auto Ptr = ir.CreateGEP(air.getIntTy(4), Handle, {LoadOperandIndex(SrcOp.regindex), ir.getInt32(Comp)});
+    auto Ptr = ir.CreateGEP(air.getIntTy(4), Handle, {Row, ir.getInt32(Comp)});
+    Ptr = WithinConstantBuffer(ir, *descriptor, Ptr, ir.CreateAdd(RowOffset, ir.getInt64(Comp * 4)), 4);
     auto ValueInt = ir.CreateLoad(TyInt, Ptr);
     return ApplySrcModifier(SrcOp._, ValueInt, Mask);
   }
 
   auto TyIntVec4 = air.getIntTy(4);
-  auto Ptr = ir.CreateGEP(TyIntVec4, Handle, {LoadOperandIndex(SrcOp.regindex)});
+  auto Ptr = WithinConstantBuffer(ir, *descriptor, ir.CreateGEP(TyIntVec4, Handle, {Row}), RowOffset, 16);
   auto ValueIntVec4 = ir.CreateLoad(TyIntVec4, Ptr);
   return ApplySrcModifier(SrcOp._, ValueIntVec4, Mask);
 }

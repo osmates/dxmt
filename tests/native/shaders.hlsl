@@ -82,3 +82,62 @@ float4 ps_compat(VSOut input) : SV_Target {
   int mx = i1 > i2 ? i1 : i2;                // ternary max -> llvm.smax
   return float4(n + 0.5, (rot & 255u) / 255.0, mx / 255.0, 1.0);
 }
+
+// The stages and instructions DXMT links its own code into: a geometry shader,
+// a hull and domain shader pair, msad4 and a sample position.
+[maxvertexcount(3)]
+void gs_green(triangle VSOut input[3], inout TriangleStream<VSOut> stream) {
+  for (uint i = 0; i < 3; i++) {
+    VSOut o = input[i];
+    o.color = float4(0, 1, 0, 1);
+    stream.Append(o);
+  }
+}
+
+struct PatchConstants {
+  float edges[3] : SV_TessFactor;
+  float inside : SV_InsideTessFactor;
+};
+
+PatchConstants hs_tri_constants(InputPatch<VSOut, 3> patch) {
+  PatchConstants pc;
+  pc.edges[0] = pc.edges[1] = pc.edges[2] = 3;
+  pc.inside = 3;
+  return pc;
+}
+
+[domain("tri")] [partitioning("integer")] [outputtopology("triangle_cw")] [outputcontrolpoints(3)]
+[patchconstantfunc("hs_tri_constants")]
+VSOut hs_tri(InputPatch<VSOut, 3> patch, uint i : SV_OutputControlPointID) {
+  return patch[i];
+}
+
+[domain("tri")]
+VSOut ds_tri(PatchConstants pc, float3 uvw : SV_DomainLocation, const OutputPatch<VSOut, 3> patch) {
+  VSOut o;
+  o.pos = patch[0].pos * uvw.x + patch[1].pos * uvw.y + patch[2].pos * uvw.z;
+  o.uv = patch[0].uv * uvw.x + patch[1].uv * uvw.y + patch[2].uv * uvw.z;
+  o.color = float4(0, 0, 1, 1);
+  return o;
+}
+
+RWStructuredBuffer<uint> msad_io : register(u0);
+
+// msad_io[0] is the reference, [1] and [2] the source, [3] the accumulator; [4] to [7] take msad4.
+[numthreads(1, 1, 1)]
+void cs_msad() {
+  uint4 sad = msad4(msad_io[0], uint2(msad_io[1], msad_io[2]), msad_io[3].xxxx);
+  msad_io[4] = sad.x;
+  msad_io[5] = sad.y;
+  msad_io[6] = sad.z;
+  msad_io[7] = sad.w;
+}
+
+Texture2DMS<float4> ms_tex : register(t0);
+RWStructuredBuffer<float2> sample_positions : register(u0);
+
+[numthreads(1, 1, 1)]
+void cs_samplepos() {
+  [unroll] for (uint i = 0; i < 4; i++)
+    sample_positions[i] = ms_tex.GetSamplePosition(i);
+}

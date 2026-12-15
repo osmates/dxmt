@@ -214,6 +214,19 @@ public:
     return Heap->AddShaderResourceView(Index, buffer.ptr(), view, Slice);
   };
 
+  // A counter that is not a buffer, not on D3D12_UAV_COUNTER_PLACEMENT_ALIGNMENT or without 4 bytes inside its buffer
+  // is left out, as a view without one.
+  static MTLD3D12Buffer *
+  CounterWithin(ID3D12Resource *pCounter, uint64_t Offset) {
+    if (!pCounter || pCounter->GetDesc().Dimension != D3D12_RESOURCE_DIMENSION_BUFFER)
+      return nullptr;
+    auto Counter = static_cast<MTLD3D12Buffer *>(pCounter);
+    uint64_t Width = Counter->desc_.Width;
+    if (Offset % D3D12_UAV_COUNTER_PLACEMENT_ALIGNMENT || Offset > Width || Width - Offset < 4)
+      return nullptr;
+    return Counter;
+  }
+
   virtual HRESULT STDMETHODCALLTYPE
   CreateUnorderedAccessView(
       ID3D12Resource *pCounter, const D3D12_UNORDERED_ACCESS_VIEW_DESC *pDesc, D3D12_CPU_DESCRIPTOR_HANDLE Descriptor
@@ -238,11 +251,9 @@ public:
       UINT Stride = (ViewDesc.Buffer.Flags & D3D12_BUFFER_UAV_FLAG_RAW) ? 4 : ViewDesc.Buffer.StructureByteStride;
       if (!SliceWithin(desc_.Width, ViewDesc.Buffer.FirstElement, ViewDesc.Buffer.NumElements, Stride, Slice))
         return Heap->AddUnorderedAccessView(Index, &ViewDesc);
-      auto Counter = static_cast<MTLD3D12Buffer *>(pCounter);
-      // A counter must lie within its buffer; one that does not is left out, as a view without one.
-      if (!Counter || (uint64_t)ViewDesc.Buffer.CounterOffsetInBytes + 4 > Counter->desc_.Width)
+      auto Counter = CounterWithin(pCounter, ViewDesc.Buffer.CounterOffsetInBytes);
+      if (!Counter)
         return Heap->AddUnorderedAccessView(Index, buffer.ptr(), Slice, nullptr, 0);
-
       return Heap->AddUnorderedAccessView(
           Index, buffer.ptr(), Slice, Counter->buffer.ptr(), ViewDesc.Buffer.CounterOffsetInBytes
       );

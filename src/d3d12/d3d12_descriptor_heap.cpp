@@ -239,7 +239,9 @@ public:
   }
 
   virtual HRESULT
-  AddUnorderedAccessView(UINT Index, Buffer *UAVBuffer, BufferSlice Slice, Buffer *Counter, UINT CounterOffsetInBytes) {
+  AddUnorderedAccessView(
+      UINT Index, Buffer *UAVBuffer, BufferSlice Slice, Buffer *Counter, uint64_t CounterOffsetInBytes
+  ) {
     if (Index >= descriptors_.size())
       return E_INVALIDARG;
     auto &cpu_storage = descriptors_[Index];

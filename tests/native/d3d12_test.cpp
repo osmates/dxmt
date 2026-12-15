@@ -9,8 +9,10 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <string>
 #include <sys/mman.h>
 #include <thread>
+#include <unistd.h>
 #include <vector>
 
 #include "shaders_dxil.h"
@@ -500,9 +502,14 @@ static void test_dxil_sm62_raw_buffer(ID3D12Device *device) {
   CHECK(T, wrong == 0);
 }
 
-// The views of a table run: an SRV over `in` and a UAV over `out`, raw or of
-// `stride` bytes. With `after`, `out` sits at the start of a heap and a buffer
-// of those words right after it, read back into `after`.
+// The views of a table run: an SRV over `in` and a UAV over `out`, raw, of
+// `stride` bytes or typed in `format`. With `cbv_bytes`, a CBV of that size
+// over `in` takes the SRV's place. With `after`, `out` sits at the start of a
+// heap and a buffer of those words right after it, read back into `after`. With
+// `counter_bytes`, the UAV's counter is a buffer of that size at
+// `counter_offset`, its bytes from and back into `counter_words`; with
+// `counter_texture`, a 64x64 R32_UINT texture. `rs` is the root signature's
+// container for a program without one.
 struct TableViews {
   UINT64 in_first = 0;
   UINT in_view = 0;
@@ -510,6 +517,14 @@ struct TableViews {
   UINT out_view = 0;
   UINT stride = 0;
   std::vector<UINT> *after = nullptr;
+  DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+  UINT cbv_bytes = 0;
+  UINT64 counter_bytes = 0;
+  bool counter_texture = false;
+  UINT64 counter_offset = 0;
+  std::vector<UINT> *counter_words = nullptr;
+  const unsigned char *rs = nullptr;
+  unsigned rs_length = 0;
 };
 
 // Runs a compute program whose root signature is its own, a table of the two
@@ -519,8 +534,9 @@ static bool run_table_cs(ID3D12Device *device, const char *T,
                          const std::vector<UINT> &in, std::vector<UINT> &out,
                          const TableViews &views, UINT threads) {
   ID3D12RootSignature *rs = nullptr;
-  device->CreateRootSignature(0, code, length, __uuidof(ID3D12RootSignature),
-                              (void **)&rs);
+  device->CreateRootSignature(0, views.rs ? views.rs : code,
+                              views.rs ? views.rs_length : length,
+                              __uuidof(ID3D12RootSignature), (void **)&rs);
   D3D12_COMPUTE_PIPELINE_STATE_DESC pd = {};
   pd.pRootSignature = rs;
   pd.CS = {code, length};
@@ -588,6 +604,34 @@ static bool run_table_cs(ID3D12Device *device, const char *T,
     dst = buffer(D3D12_HEAP_TYPE_DEFAULT, out_bytes, true,
                  D3D12_RESOURCE_STATE_COPY_DEST);
   }
+  const UINT64 counter_bytes = views.counter_bytes;
+  ID3D12Resource *counter = nullptr, *counter_init = nullptr,
+                 *counter_back = nullptr;
+  if (counter_bytes) {
+    counter = buffer(D3D12_HEAP_TYPE_DEFAULT, counter_bytes, true,
+                     D3D12_RESOURCE_STATE_COPY_DEST);
+    counter_init = buffer(D3D12_HEAP_TYPE_UPLOAD, counter_bytes, false,
+                          D3D12_RESOURCE_STATE_GENERIC_READ);
+    counter_back = buffer(D3D12_HEAP_TYPE_READBACK, counter_bytes, false,
+                          D3D12_RESOURCE_STATE_COPY_DEST);
+    CHECK(T, counter && counter_init && counter_back);
+  } else if (views.counter_texture) {
+    D3D12_RESOURCE_DESC td = {};
+    td.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    td.Width = 64;
+    td.Height = 64;
+    td.DepthOrArraySize = 1;
+    td.MipLevels = 1;
+    td.Format = DXGI_FORMAT_R32_UINT;
+    td.SampleDesc.Count = 1;
+    td.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    D3D12_HEAP_PROPERTIES heap = {D3D12_HEAP_TYPE_DEFAULT};
+    device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &td,
+                                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                    nullptr, __uuidof(ID3D12Resource),
+                                    (void **)&counter);
+    CHECK(T, counter);
+  }
   ID3D12DescriptorHeap *heap = nullptr;
   D3D12_DESCRIPTOR_HEAP_DESC hd = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 2,
                                    D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
@@ -609,7 +653,9 @@ static bool run_table_cs(ID3D12Device *device, const char *T,
   device->CreateFence(0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence),
                       (void **)&fence);
   bool ready = src && init && dst && back && heap && queue && list && fence &&
-               (!views.after || next);
+               (!views.after || next) &&
+               (!counter_bytes || (counter && counter_init && counter_back)) &&
+               (!views.counter_texture || counter);
   CHECK(T, ready);
   if (ready) {
     void *mapped = nullptr;
@@ -621,42 +667,59 @@ static bool run_table_cs(ID3D12Device *device, const char *T,
     if (views.after)
       memcpy((char *)mapped + out_bytes, views.after->data(), after_bytes);
     init->Unmap(0, nullptr);
+    if (counter_init) {
+      counter_init->Map(0, nullptr, &mapped);
+      memcpy(mapped, views.counter_words->data(), counter_bytes);
+      counter_init->Unmap(0, nullptr);
+    }
     D3D12_CPU_DESCRIPTOR_HANDLE cpu = heap->GetCPUDescriptorHandleForHeapStart();
     UINT step = device->GetDescriptorHandleIncrementSize(
         D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    const bool raw = !views.stride && views.format == DXGI_FORMAT_UNKNOWN;
+    const DXGI_FORMAT format = raw ? DXGI_FORMAT_R32_TYPELESS : views.format;
     D3D12_SHADER_RESOURCE_VIEW_DESC sd = {};
     sd.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
     sd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-    sd.Format = views.stride ? DXGI_FORMAT_UNKNOWN : DXGI_FORMAT_R32_TYPELESS;
+    sd.Format = format;
     sd.Buffer.FirstElement = views.in_first;
     sd.Buffer.NumElements = views.in_view;
     sd.Buffer.StructureByteStride = views.stride;
-    sd.Buffer.Flags = views.stride ? D3D12_BUFFER_SRV_FLAG_NONE
-                                   : D3D12_BUFFER_SRV_FLAG_RAW;
-    device->CreateShaderResourceView(src, &sd, cpu);
+    sd.Buffer.Flags =
+        raw ? D3D12_BUFFER_SRV_FLAG_RAW : D3D12_BUFFER_SRV_FLAG_NONE;
+    if (views.cbv_bytes) {
+      D3D12_CONSTANT_BUFFER_VIEW_DESC cd = {src->GetGPUVirtualAddress(),
+                                            views.cbv_bytes};
+      device->CreateConstantBufferView(&cd, cpu);
+    } else {
+      device->CreateShaderResourceView(src, &sd, cpu);
+    }
     D3D12_UNORDERED_ACCESS_VIEW_DESC ud = {};
     ud.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
-    ud.Format = views.stride ? DXGI_FORMAT_UNKNOWN : DXGI_FORMAT_R32_TYPELESS;
+    ud.Format = format;
     ud.Buffer.FirstElement = views.out_first;
     ud.Buffer.NumElements = views.out_view;
     ud.Buffer.StructureByteStride = views.stride;
-    ud.Buffer.Flags = views.stride ? D3D12_BUFFER_UAV_FLAG_NONE
-                                   : D3D12_BUFFER_UAV_FLAG_RAW;
+    ud.Buffer.CounterOffsetInBytes = views.counter_offset;
+    ud.Buffer.Flags =
+        raw ? D3D12_BUFFER_UAV_FLAG_RAW : D3D12_BUFFER_UAV_FLAG_NONE;
     cpu.ptr += step;
-    device->CreateUnorderedAccessView(dst, nullptr, &ud, cpu);
+    device->CreateUnorderedAccessView(dst, counter, &ud, cpu);
     list->CopyBufferRegion(dst, 0, init, 0, out_bytes);
     if (next)
       list->CopyBufferRegion(next, 0, init, out_bytes, after_bytes);
+    if (counter_init)
+      list->CopyBufferRegion(counter, 0, counter_init, 0, counter_bytes);
     D3D12_RESOURCE_BARRIER barrier = {};
     barrier.Transition.pResource = dst;
     barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
     barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
     list->ResourceBarrier(1, &barrier);
-    if (next) {
-      barrier.Transition.pResource = next;
-      list->ResourceBarrier(1, &barrier);
-      barrier.Transition.pResource = dst;
-    }
+    for (ID3D12Resource *also : {next, counter_init ? counter : nullptr})
+      if (also) {
+        barrier.Transition.pResource = also;
+        list->ResourceBarrier(1, &barrier);
+        barrier.Transition.pResource = dst;
+      }
     list->SetDescriptorHeaps(1, &heap);
     list->SetComputeRootSignature(rs);
     list->SetPipelineState(pso);
@@ -672,6 +735,11 @@ static bool run_table_cs(ID3D12Device *device, const char *T,
       list->ResourceBarrier(1, &barrier);
       list->CopyBufferRegion(back, out_bytes, next, 0, after_bytes);
     }
+    if (counter_back) {
+      barrier.Transition.pResource = counter;
+      list->ResourceBarrier(1, &barrier);
+      list->CopyBufferRegion(counter_back, 0, counter, 0, counter_bytes);
+    }
     CHECK(T, SUCCEEDED(list->Close()));
     ID3D12CommandList *lists[] = {list};
     queue->ExecuteCommandLists(1, lists);
@@ -685,11 +753,19 @@ static bool run_table_cs(ID3D12Device *device, const char *T,
     if (views.after)
       memcpy(views.after->data(), (char *)mapped + out_bytes, after_bytes);
     back->Unmap(0, nullptr);
+    if (counter_back) {
+      D3D12_RANGE whole = {0, (SIZE_T)counter_bytes};
+      counter_back->Map(0, &whole, &mapped);
+      memcpy(views.counter_words->data(), mapped, counter_bytes);
+      counter_back->Unmap(0, nullptr);
+    }
   }
   for (IUnknown *object :
        {(IUnknown *)fence, (IUnknown *)list, (IUnknown *)allocator,
         (IUnknown *)queue, (IUnknown *)heap, (IUnknown *)back,
         (IUnknown *)next, (IUnknown *)dst, (IUnknown *)placed,
+        (IUnknown *)counter, (IUnknown *)counter_init,
+        (IUnknown *)counter_back,
         (IUnknown *)init, (IUnknown *)src, (IUnknown *)pso, (IUnknown *)rs})
     if (object)
       object->Release();
@@ -822,10 +898,181 @@ static void test_buffer_views_within_their_buffer(ID3D12Device *device) {
          T, wrong, kWords, changed);
   CHECK(T, wrong == 0);
   CHECK(T, changed == 0);
+
+  // The same through R32_UINT typed views.
+  std::fill(out.begin(), out.end(), kFill);
+  TableViews typed = {16, 16, 32, 32};
+  typed.format = DXGI_FORMAT_R32_UINT;
+  CHECK(T, run_table_cs(device, T, dxil_cs_bounds_typed_sm62,
+                        dxil_cs_bounds_typed_sm62_len, in, out, typed, 128));
+  wrong = 0;
+  for (UINT i = 0; i < 128; i++)
+    wrong += out[i] != (i < 32    ? kFill
+                        : i < 48 ? (i - 32) + 16 + 1 + 1000
+                        : i < 64 ? 1000
+                                 : kFill);
+  printf("[INFO] %s: typed first elements, %u of 128 words wrong\n", T, wrong);
+  CHECK(T, wrong == 0);
+
+  std::fill(big_out.begin(), big_out.end(), kFill);
+  std::fill(after.begin(), after.end(), kFill);
+  TableViews typed_longer = {0, 2 * kWords, 0, 2 * kWords};
+  typed_longer.format = DXGI_FORMAT_R32_UINT;
+  typed_longer.after = &after;
+  CHECK(T, run_table_cs(device, T, dxil_cs_bounds_typed_sm62,
+                        dxil_cs_bounds_typed_sm62_len, big_in, big_out,
+                        typed_longer, 2 * kWords));
+  wrong = 0;
+  for (UINT i = 0; i < kWords; i++)
+    wrong += big_out[i] != i + 1000;
+  changed = 0;
+  for (UINT i = 0; i < kWords; i++)
+    changed += after[i] != kFill;
+  printf("[INFO] %s: typed longer, %u of %u words wrong, %u words after "
+         "changed\n",
+         T, wrong, kWords, changed);
+  CHECK(T, wrong == 0);
+  CHECK(T, changed == 0);
+
+  // float3 structured views twice as long as their buffers of 16384 elements,
+  // 192 KiB, a multiple of the placement alignment.
+  std::vector<UINT> fin(3 * kWords), fout(3 * kWords, kFill);
+  for (UINT i = 0; i < 3 * kWords; i++) {
+    float v = (float)i;
+    memcpy(&fin[i], &v, 4);
+  }
+  std::fill(after.begin(), after.end(), kFill);
+  TableViews structured_longer = {0, 2 * kWords, 0, 2 * kWords, 12};
+  structured_longer.after = &after;
+  CHECK(T, run_table_cs(device, T, dxil_cs_bounds_structured_sm62,
+                        dxil_cs_bounds_structured_sm62_len, fin, fout,
+                        structured_longer, 2 * kWords));
+  wrong = 0;
+  for (UINT i = 0; i < 3 * kWords; i++) {
+    float got;
+    memcpy(&got, &fout[i], 4);
+    wrong += got != (float)i + 1000.0f * (i % 3 + 1);
+  }
+  changed = 0;
+  for (UINT i = 0; i < kWords; i++)
+    changed += after[i] != kFill;
+  printf("[INFO] %s: structured longer, %u of %u words wrong, %u words after "
+         "changed\n",
+         T, wrong, 3 * kWords, changed);
+  CHECK(T, wrong == 0);
+  CHECK(T, changed == 0);
+}
+
+// A structured UAV's counter as the device takes it: one in a buffer, on the
+// 4096-byte placement alignment and with 4 bytes inside the buffer, counts the
+// 64 threads there; one that is not a buffer, not on the alignment or not 4
+// bytes inside, even by an offset that wraps, is left out, and its buffer is
+// not written.
+static void test_uav_counters(ID3D12Device *device) {
+  const char *T = "uav_counters";
+  const UINT kStart = 0x10000;
+  struct {
+    const char *name;
+    UINT64 bytes;
+    UINT64 offset;
+    bool counts;
+  } cases[] = {
+      {"inside", 8192, 4096, true},
+      {"wrapping", 8192, ~0ull - 3, false},
+      {"aligned past the end", 8192, ~0ull - 4095, false},
+      {"two bytes inside", 4096 + 2, 4096, false},
+      {"width less two", 8192, 8192 - 2, false},
+      {"misaligned", 8192, 4, false},
+      {"a texture", 0, 0, false},
+  };
+  for (auto &c : cases) {
+    std::vector<UINT> in(64), out(64, 0xA5A5A5A5);
+    std::vector<UINT> words((c.bytes + 3) / 4, kStart);
+    TableViews views = {0, 64, 0, 64, 4};
+    views.counter_bytes = c.bytes;
+    views.counter_texture = !c.bytes;
+    views.counter_offset = c.offset;
+    views.counter_words = &words;
+    CHECK(T, run_table_cs(device, T, dxil_cs_bounds_counter_sm62,
+                          dxil_cs_bounds_counter_sm62_len, in, out, views,
+                          64));
+    UINT changed = 0;
+    for (UINT i = 0; i < words.size(); i++)
+      changed += words[i] != (c.counts && i == c.offset / 4 ? kStart + 64
+                                                            : kStart);
+    std::vector<UINT> sorted = out;
+    std::sort(sorted.begin(), sorted.end());
+    bool counted = true;
+    for (UINT i = 0; i < 64; i++)
+      counted = counted && sorted[i] == kStart + 1 + i;
+    printf("[INFO] %s: %s, %u words of the buffer not as expected%s\n", T,
+           c.name, changed, counted ? ", the threads took its counts" : "");
+    CHECK(T, changed == 0);
+    CHECK(T, counted == c.counts);
+  }
+}
+
+// A table CBV reads up to its SizeInBytes, 16 of the buffer's 64 rows: a row
+// past it reads 0, through cbufferLoadLegacy as DXC emits it and through
+// cbufferLoad, which DXIL allows too.
+static void test_cbv_within_its_size(ID3D12Device *device) {
+  const char *T = "cbv_within_its_size";
+  std::vector<UINT> in(256);
+  for (UINT i = 0; i < 256; i++)
+    in[i] = i + 1;
+  struct {
+    const char *name;
+    const unsigned char *code;
+    unsigned length;
+  } programs[] = {
+      {"cbufferLoadLegacy", dxil_cs_bounds_cbv_sm62,
+       dxil_cs_bounds_cbv_sm62_len},
+      {"cbufferLoad", dxil_cs_crafted_cbuffer_load,
+       dxil_cs_crafted_cbuffer_load_len},
+  };
+  for (auto &p : programs) {
+    std::vector<UINT> out(256, 0xA5A5A5A5);
+    TableViews views = {0, 0, 0, 256};
+    views.cbv_bytes = 256;
+    views.rs = dxil_cs_bounds_cbv_sm62;
+    views.rs_length = dxil_cs_bounds_cbv_sm62_len;
+    CHECK(T, run_table_cs(device, T, p.code, p.length, in, out, views, 64));
+    UINT wrong = 0;
+    for (UINT i = 0; i < 256; i++)
+      wrong += out[i] != (i < 64 ? in[i] + 1000 : 1000);
+    printf("[INFO] %s: %s, %u of 256 words wrong, word 64 %u\n", T, p.name,
+           wrong, out[64]);
+    CHECK(T, wrong == 0);
+  }
+}
+
+// What DXMT logs, which goes to stderr, while `run` runs.
+template <typename F> static std::string logged_while(F run) {
+  fflush(stderr);
+  FILE *log = tmpfile();
+  int saved = dup(2);
+  if (!log || saved < 0) {
+    run();
+    return "";
+  }
+  dup2(fileno(log), 2);
+  run();
+  fflush(stderr);
+  dup2(saved, 2);
+  close(saved);
+  std::string text;
+  rewind(log);
+  char chunk[4096];
+  size_t n;
+  while ((n = fread(chunk, 1, sizeof chunk, log)) > 0)
+    text.append(chunk, n);
+  fclose(log);
+  return text;
 }
 
 // Programs written by hand from cs_raw_sm62 whose dx.op declarations are not
-// DXIL's: the converter refuses each, and the unchanged one runs.
+// DXIL's: the converter refuses each with the reason, and the unchanged one
+// runs.
 static void test_dxil_crafted_declarations(ID3D12Device *device) {
   const char *T = "dxil_crafted_declarations";
   std::vector<UINT> words(256);
@@ -841,20 +1088,39 @@ static void test_dxil_crafted_declarations(ID3D12Device *device) {
     const char *name;
     const unsigned char *code;
     unsigned length;
+    const char *reason;
+    bool cbv;
   } crafted[] = {
       {"short handle", dxil_cs_crafted_short_handle,
-       dxil_cs_crafted_short_handle_len},
+       dxil_cs_crafted_short_handle_len, "dxil op 57 with 1 operands, not 5"},
       {"float index", dxil_cs_crafted_float_index,
-       dxil_cs_crafted_float_index_len},
+       dxil_cs_crafted_float_index_len,
+       "dxil op 140 with the wrong type of operand 2"},
       {"mixed store", dxil_cs_crafted_mixed_store,
-       dxil_cs_crafted_mixed_store_len},
+       dxil_cs_crafted_mixed_store_len,
+       "dxil op 140 with the wrong type of operand 5"},
+      {"byte cbuffer", dxil_cs_crafted_byte_cbuffer,
+       dxil_cs_crafted_byte_cbuffer_len,
+       "dxil op 59 with an overload DXIL does not allow", true},
   };
   for (auto &c : crafted) {
     std::vector<UINT> w(256, 7);
-    bool made = run_raw_buffer_cs(device, T, c.code, c.length, w);
+    TableViews views = {0, 0, 0, 256};
+    views.cbv_bytes = 256;
+    views.rs = dxil_cs_bounds_cbv_sm62;
+    views.rs_length = dxil_cs_bounds_cbv_sm62_len;
+    bool made = true;
+    std::string log = logged_while([&] {
+      made = c.cbv ? run_table_cs(device, T, c.code, c.length, w, w, views, 64)
+                   : run_raw_buffer_cs(device, T, c.code, c.length, w);
+    });
+    bool for_its_reason = log.find(c.reason) != std::string::npos;
     printf("[INFO] %s: %s %s\n", T, c.name,
-           made ? "made a pipeline" : "refused");
+           made             ? "made a pipeline"
+           : for_its_reason ? "refused for its reason"
+                            : "refused for another reason");
     CHECK(T, !made);
+    CHECK(T, for_its_reason);
   }
 }
 
@@ -1078,6 +1344,8 @@ int main() {
   test_dxil_sm62_raw_buffer(device);
   test_dxil_sm62_buffer_bounds(device);
   test_buffer_views_within_their_buffer(device);
+  test_uav_counters(device);
+  test_cbv_within_its_size(device);
   test_dxil_crafted_declarations(device);
   test_unread_ps_input(device);
   test_denorm_modes(device);
