@@ -275,8 +275,9 @@ public:
           // can't guarantee a full overwrite
           std::memcpy(staging->mappedMemory(next_name), staging->mappedImmediateMemory(), staging->length);
           staging->updateImmediateName(current_seq_id, next_name);
-          EmitST([staging, next_name](ArgumentEncodingContext &enc) mutable { 
-            auto _ = staging->buffer()->rename(staging->allocation(next_name));
+          EmitST([buffer = staging->buffer(),
+                  allocation = staging->allocation(next_name)](ArgumentEncodingContext &enc) mutable {
+            auto _ = buffer->rename(forward_rc(allocation));
           });
           result = StagingMapResult::Mappable;
         }
