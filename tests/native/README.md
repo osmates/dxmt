@@ -15,7 +15,9 @@ raw-view atomics), the code DXMT links into a program of its own (a geometry
 shader, a hull and domain shader pair, msad4 against its definition, and a 4x
 texture's sample positions), EVENT + OCCLUSION queries,
 ID3D11Fence with dxmt_event_*,
-sRGB render targets, and BC1 through every upload path (IMMUTABLE initial
+sRGB render targets, input layouts and stream output refused for a
+container longer than the length passed with it, an input slot past 31 or a
+fifth stride, and BC1 through every upload path (IMMUTABLE initial
 data, UpdateSubresource, staging copy -- including one written after being
 recorded on a deferred context -- DYNAMIC initial data / Map(DISCARD) on the
 immediate and deferred contexts, the R32G32_UINT reinterpret-alias upload,
@@ -169,7 +171,29 @@ to one:
   signature elements declare four columns and a usage mask of x alone, as
   Mesa's DXIL compiler gives its inputs', while they read and write all four:
   a quad from a vertex buffer, with and without the geometry shader, and a patch
-  through the hull and domain shaders draw the colour their vertices give.
+  through the hull and domain shaders draw the colour their vertices give;
+- CPU descriptor handles as a guest hands them back, on every heap type and
+  on CPU-only and shader-visible heaps: a random value and 0, a handle into a
+  released heap and into the heap made after it (whose start must differ), a
+  handle of another heap type, an index one past the end, far past it, run
+  out of its field upward and below 0, and copies whose destination or
+  source range, whole or split, runs past its heap. Each is refused with a
+  logged reason and changes nothing; on a build that decodes a pointer from
+  the handle they crash or write outside the heap. Ordinary handle
+  arithmetic still reaches every index of a 4096-descriptor heap, copies of
+  the whole heap go through, and a UAV at the last index of a CPU-only heap,
+  copied to a shader-visible heap's last index, clears its buffer;
+- a root signature the application built: 64 DWORDs of root cost make one,
+  65 constants or 33 root UAVs do not, nor a container a byte longer than
+  the length passed with it, and a root parameters offset past the blob's
+  end is refused by `D3D12CreateRootSignatureDeserializer` and
+  `CreateRootSignature`;
+- a list executed after its allocator was reset is skipped, and runs again
+  once reset onto the allocator.
+
+The handle, root signature and allocator cases run each in a process of their
+own (`d3d12_test --only <name>`), so one that crashes the library counts as a
+failure and the rest still run.
 
 Its DXIL shaders are compiled offline with dxc and embedded (`shaders_dxil.h`,
 regenerate with `xxd -n dxil_<name> -i <name>.cso`, the command line is at the

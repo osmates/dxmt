@@ -1748,6 +1748,34 @@ test_dynamic_external(Ctx &c) {
   close(fd1);
 }
 
+// The application's bytecode and counts are checked before DXMT's parsers read
+// them: a container longer than the length passed with it, an input slot past
+// the 32 the input assembler has, and more stream output strides than buffers
+// are refused.
+static void
+test_bytecode_limits(Ctx &c) {
+  const char *T = "bytecode_limits";
+  Com<ID3D11InputLayout> whole, short_by_one, far_slot;
+  CHECK(T, SUCCEEDED(c.device->CreateInputLayout(kLayout, 3, dxbc_vs_pass, sizeof(dxbc_vs_pass), &whole)));
+  CHECK(T, c.device->CreateInputLayout(kLayout, 3, dxbc_vs_pass, sizeof(dxbc_vs_pass) - 1, &short_by_one) ==
+               E_INVALIDARG);
+  D3D11_INPUT_ELEMENT_DESC far[3];
+  memcpy(far, kLayout, sizeof(far));
+  far[2].InputSlot = 40;
+  far[2].AlignedByteOffset = D3D11_APPEND_ALIGNED_ELEMENT;
+  CHECK(T, c.device->CreateInputLayout(far, 3, dxbc_vs_pass, sizeof(dxbc_vs_pass), &far_slot) == E_INVALIDARG);
+
+  D3D11_SO_DECLARATION_ENTRY so = {0, "SV_POSITION", 0, 0, 4, 0};
+  UINT strides[5] = {16, 16, 16, 16, 16};
+  Com<ID3D11GeometryShader> four, five;
+  CHECK(T, SUCCEEDED(c.device->CreateGeometryShaderWithStreamOutput(
+               dxbc_vs_pass, sizeof(dxbc_vs_pass), &so, 1, strides, 4, D3D11_SO_NO_RASTERIZED_STREAM, nullptr, &four
+           )));
+  CHECK(T, c.device->CreateGeometryShaderWithStreamOutput(
+               dxbc_vs_pass, sizeof(dxbc_vs_pass), &so, 1, strides, 5, D3D11_SO_NO_RASTERIZED_STREAM, nullptr, &five
+           ) == E_INVALIDARG);
+}
+
 int
 main(int argc, char **argv) {
   g_out = stdout;
@@ -1811,6 +1839,7 @@ main(int argc, char **argv) {
   test_fence_event(c);
   test_srgb(c);
   test_bc1_texture(c);
+  test_bytecode_limits(c);
 
   emit("[SUMMARY] passed=%d failed=%d", g_passes, g_fails);
   if (g_out != stdout)
