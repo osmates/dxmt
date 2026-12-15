@@ -27,6 +27,9 @@
 
 namespace dxmt {
 
+// The first can fill the command heap and the second find the zero buffer too small.
+constexpr int kAllocationTries = 3;
+
 #define ALLOC_BLIT(type, cmd)                                                                                          \
   type *cmd = nullptr;                                                                                                 \
   if (!allocateBlit(&cmd)) {                                                                                           \
@@ -83,7 +86,7 @@ uint64_t
 ResourceInitializer::initWithZero(BufferAllocation *buffer, uint64_t offset, uint64_t length) {
   std::lock_guard<dxmt::mutex> lock(mutex_);
 
-  do {
+  for (int tries = 0; tries < kAllocationTries; tries++) {
     RETAIN(buffer);
     ALLOC_BLIT(wmtcmd_blit_fillbuffer, fill);
     fill->type = WMTBlitCommandFillBuffer;
@@ -91,8 +94,8 @@ ResourceInitializer::initWithZero(BufferAllocation *buffer, uint64_t offset, uin
     fill->offset = offset;
     fill->length = length;
     fill->value = 0;
-
-  } while (0);
+    break;
+  }
 
   return current_seq_id_;
 }
@@ -105,7 +108,7 @@ ResourceInitializer::initDepthStencilWithZero(
   auto height_sub = std::max(1u, texture->height() >> level);
 
   std::lock_guard<dxmt::mutex> lock(mutex_);
-  do {
+  for (int tries = 0; tries < kAllocationTries; tries++) {
     RETAIN(allocation);
     ALLOC_CLEAR(info);
 
@@ -128,8 +131,8 @@ ResourceInitializer::initDepthStencilWithZero(
       info->stencil.slice = slice;
       info->stencil.level = level;
     }
-
-  } while (0);
+    break;
+  }
 
   return current_seq_id_;
 }
@@ -142,7 +145,7 @@ ResourceInitializer::initRenderTargetWithZero(
   auto height_sub = std::max(1u, texture->height() >> level);
 
   std::lock_guard<dxmt::mutex> lock(mutex_);
-  do {
+  for (int tries = 0; tries < kAllocationTries; tries++) {
     RETAIN(allocation);
     ALLOC_CLEAR(info);
 
@@ -155,8 +158,8 @@ ResourceInitializer::initRenderTargetWithZero(
     info->colors[0].store_action = WMTStoreActionStore;
     info->colors[0].slice = slice;
     info->colors[0].level = level;
-
-  } while (0);
+    break;
+  }
 
   return current_seq_id_;
 }
@@ -207,7 +210,7 @@ ResourceInitializer::initWithZero(
 
   std::lock_guard<dxmt::mutex> lock(mutex_);
 
-  do {
+  for (int tries = 0; tries < kAllocationTries; tries++) {
     ALLOC_ZERO(zero, total_bytes_needed);
     RETAIN(allocation);
     ALLOC_BLIT(wmtcmd_blit_copy_from_buffer_to_texture, copy);
@@ -222,8 +225,8 @@ ResourceInitializer::initWithZero(
     copy->slice = slice;
     copy->level = level;
     copy->origin = {0, 0, 0};
-
-  } while (0);
+    break;
+  }
 
   return current_seq_id_;
 }
@@ -260,10 +263,10 @@ ResourceInitializer::initWithCompressedData(
   }
 
   std::lock_guard<dxmt::mutex> lock(mutex_);
-  do {
+  for (int tries = 0; tries < kAllocationTries; tries++) {
     RETAIN(allocation);
-    ALLOC_BLIT(wmtcmd_blit_copy_from_buffer_to_texture, copy);
     ALLOC_GPU(temp, total_bytes_needed);
+    ALLOC_BLIT(wmtcmd_blit_copy_from_buffer_to_texture, copy);
 
     temp.updateContents(temp_offset, scratch.get(), total_bytes_needed);
 
@@ -277,8 +280,8 @@ ResourceInitializer::initWithCompressedData(
     copy->slice = slice;
     copy->level = level;
     copy->origin = {0, 0, 0};
-
-  } while (0);
+    break;
+  }
 
   return current_seq_id_;
 }
@@ -334,10 +337,10 @@ ResourceInitializer::initWithData(
   size_t total_bytes_needed = bytes_per_image_needed * depth_sub;
 
   std::lock_guard<dxmt::mutex> lock(mutex_);
-  do {
+  for (int tries = 0; tries < kAllocationTries; tries++) {
     RETAIN(allocation);
-    ALLOC_BLIT(wmtcmd_blit_copy_from_buffer_to_texture, copy);
     ALLOC_GPU(temp, total_bytes_needed);
+    ALLOC_BLIT(wmtcmd_blit_copy_from_buffer_to_texture, copy);
 
     for (auto depth = 0u; depth < depth_sub; depth++) {
       if (bytes_per_row_increment != bytes_per_row_needed) {
@@ -365,8 +368,8 @@ ResourceInitializer::initWithData(
     copy->slice = slice;
     copy->level = level;
     copy->origin = {0, 0, 0};
-
-  } while (0);
+    break;
+  }
 
   return current_seq_id_;
 }
@@ -386,12 +389,12 @@ ResourceInitializer::initDepthStencilWithData(
   size_t stencil_bytes_per_image = stencil_bytes_per_row * height_sub;
 
   std::lock_guard<dxmt::mutex> lock(mutex_);
-  do {
+  for (int tries = 0; tries < kAllocationTries; tries++) {
     RETAIN(allocation);
-    ALLOC_BLIT(wmtcmd_blit_copy_from_buffer_to_texture_withblitoption, depth_copy);
-    ALLOC_BLIT(wmtcmd_blit_copy_from_buffer_to_texture_withblitoption, stencil_copy);
     ALLOC_GPU(depth_buf, depth_bytes_per_image);
     ALLOC_GPU(stencil_buf, stencil_bytes_per_image);
+    ALLOC_BLIT(wmtcmd_blit_copy_from_buffer_to_texture_withblitoption, depth_copy);
+    ALLOC_BLIT(wmtcmd_blit_copy_from_buffer_to_texture_withblitoption, stencil_copy);
 
     for (auto row = 0u; row < height_sub; row++) {
       auto src_data = ptr_add(data, row * row_pitch);
@@ -435,8 +438,8 @@ ResourceInitializer::initDepthStencilWithData(
     stencil_copy->level = level;
     stencil_copy->origin = {0, 0, 0};
     stencil_copy->options = WMTBlitOptionStencilFromDepthStencil;
-
-  } while (0);
+    break;
+  }
 
   return current_seq_id_;
 }
@@ -534,17 +537,17 @@ ResourceInitializer::allocateZeroBuffer(size_t size) {
       return {};
     }
 
-    wmtcmd_blit_fillbuffer *fill = nullptr;
-    if (!allocateBlit(&fill)) {
-      return {};
-    }
-
     WMTBufferInfo buffer_info;
     buffer_info.gpu_address = 0;
     buffer_info.length = size;
     buffer_info.memory.set(nullptr);
     buffer_info.options = WMTResourceStorageModePrivate | WMTResourceHazardTrackingModeUntracked;
     zero_buffer_ = device_.newBuffer(buffer_info);
+
+    wmtcmd_blit_fillbuffer *fill = nullptr;
+    if (!zero_buffer_ || !allocateBlit(&fill)) {
+      return {};
+    }
     zero_buffer_size_ = size;
 
     fill->type = WMTBlitCommandFillBuffer;

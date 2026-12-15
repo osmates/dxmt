@@ -16,6 +16,7 @@
 #include <windows.h>
 #include <d3d11_4.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cinttypes>
@@ -3384,6 +3385,56 @@ test_initial_row_pitch() {
   }
 }
 
+/* A texture made without data after one of its size was freed. Each is larger than any before it. */
+static void
+test_new_textures_zeroed() {
+  const char *T = "new_textures_zeroed";
+  Ctx c;
+  if (!create_device(c))
+    return;
+  for (UINT size = 64; size <= 1024; size *= 2) {
+    D3D11_TEXTURE2D_DESC desc = {size, size, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, {1, 0}, D3D11_USAGE_DEFAULT,
+                                 D3D11_BIND_SHADER_RESOURCE, 0, 0};
+    std::vector<uint8_t> ones(size * size * 4, 0xff), zeros(size * size * 4, 0);
+    D3D11_SUBRESOURCE_DATA data = {ones.data(), size * 4, 0};
+    for (int i = 0; i < 8; i++) {
+      Com<ID3D11Texture2D> filled;
+      CHECK_HR(T, c.device->CreateTexture2D(&desc, &data, &filled));
+      CHECK(T, readback_tex2d(c, filled, 0, 4) == ones);
+    }
+    Com<ID3D11Texture2D> fresh;
+    CHECK_HR(T, c.device->CreateTexture2D(&desc, nullptr, &fresh));
+    CHECK(T, readback_tex2d(c, fresh, 0, 4) == zeros);
+  }
+}
+
+/* More textures at once than the initializer holds commands for. */
+static void
+test_many_initial_textures() {
+  const char *T = "many_initial_textures";
+  Ctx c;
+  if (!create_device(c))
+    return;
+  D3D11_TEXTURE2D_DESC desc = {4, 4, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, {1, 0}, D3D11_USAGE_DEFAULT,
+                               D3D11_BIND_SHADER_RESOURCE, 0, 0};
+  std::vector<Com<ID3D11Texture2D>> textures(20000);
+  std::vector<uint32_t> texels(16);
+  int wrong = 0;
+  for (uint32_t i = 0; i < textures.size(); i++) {
+    std::fill(texels.begin(), texels.end(), 0xff000000 | i);
+    D3D11_SUBRESOURCE_DATA data = {texels.data(), 16, 0};
+    if (FAILED(c.device->CreateTexture2D(&desc, &data, &textures[i])))
+      wrong++;
+  }
+  for (uint32_t i = 0; i < textures.size(); i++) {
+    std::fill(texels.begin(), texels.end(), 0xff000000 | i);
+    auto image = readback_tex2d(c, textures[i], 0, 4);
+    if (image.size() != 64 || memcmp(image.data(), texels.data(), 64))
+      wrong++;
+  }
+  CHECK(T, wrong == 0, emit("[INFO] %s: %d textures without their data", T, wrong));
+}
+
 /* Each of these makes its own device and runs in a process of its own: a crash
  * is one failure and the suite goes on. */
 struct IsolatedTest {
@@ -3399,6 +3450,8 @@ static const IsolatedTest kIsolatedTests[] = {
     {"program_blocks", test_program_blocks},
     {"texture_limits", test_texture_limits},
     {"initial_row_pitch", test_initial_row_pitch},
+    {"new_textures_zeroed", test_new_textures_zeroed},
+    {"many_initial_textures", test_many_initial_textures},
     {"child_keeps_device", test_child_keeps_device},
     {"bound_frees_device", test_bound_frees_device},
     {"release_with_pending_work", test_release_with_pending_work},

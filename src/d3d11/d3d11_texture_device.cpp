@@ -434,7 +434,9 @@ HRESULT CreateDeviceTextureInternal(MTLD3D11Device *pDevice,
 
   auto &initializer = pDevice->GetDXMTDevice().queue().initializer;
 
-  auto initialize = [&](Rc<TextureAllocation> &&allocation) {
+  auto initialize = [&](Rc<TextureAllocation> &&allocation) -> HRESULT {
+    if (!allocation->texture())
+      return E_OUTOFMEMORY;
     texture->rename(std::move(allocation));
     if (!pInitialData) {
       for (auto sub : EnumerateSubresources(finalDesc)) {
@@ -449,6 +451,7 @@ HRESULT CreateDeviceTextureInternal(MTLD3D11Device *pDevice,
         );
       }
     }
+    return S_OK;
   };
 
   auto shared_flag =
@@ -474,7 +477,8 @@ HRESULT CreateDeviceTextureInternal(MTLD3D11Device *pDevice,
       if (FAILED(hr))
         return hr;
       texture = std::move(shm_texture);
-      initialize(std::move(shm_allocation));
+      if (HRESULT hr = initialize(std::move(shm_allocation)); FAILED(hr))
+        return hr;
       *ppTexture = reinterpret_cast<typename tag::COM_IMPL *>(
           ref(new DeviceTexture<tag>(&finalDesc, std::move(texture), pod, pDevice))
       );
@@ -540,7 +544,8 @@ HRESULT CreateDeviceTextureInternal(MTLD3D11Device *pDevice,
       return E_FAIL;
     }
 
-    initialize(std::move(allocation));
+    if (HRESULT hr = initialize(std::move(allocation)); FAILED(hr))
+      return hr;
     initializer.wait(initializer.flushToWait());
     *ppTexture = reinterpret_cast<typename tag::COM_IMPL *>(
         ref(new DeviceTexture<tag>(&finalDesc, std::move(texture), create.hResource,
@@ -558,11 +563,13 @@ HRESULT CreateDeviceTextureInternal(MTLD3D11Device *pDevice,
     flags.set(TextureAllocationFlag::GpuReadonly);
   if (single_subresource && (finalDesc.BindFlags & D3D11_BIND_DEPTH_STENCIL)) {
     Rc<RenamableTexturePool> renamable = new RenamableTexturePool(texture.ptr(), 32, flags);
-    initialize(renamable->getNext(0));
+    if (HRESULT hr = initialize(renamable->getNext(0)); FAILED(hr))
+      return hr;
     *ppTexture = reinterpret_cast<typename tag::COM_IMPL *>(
         ref(new DeviceTexture<tag>(&finalDesc, std::move(texture), std::move(renamable), pDevice)));
   } else {
-    initialize(texture->allocate(flags));
+    if (HRESULT hr = initialize(texture->allocate(flags)); FAILED(hr))
+      return hr;
     *ppTexture = reinterpret_cast<typename tag::COM_IMPL *>(
         ref(new DeviceTexture<tag>(&finalDesc, std::move(texture), pDevice)));
   }

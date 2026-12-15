@@ -121,6 +121,7 @@ private:
     if (auto ptr = (wmtcmd_base *)allocateCpuHeap<T>()) {
       blit_cmd_tail->next.set(ptr);
       blit_cmd_tail = ptr;
+      ptr->type = WMTBlitCommandNop;
       ptr->next.set(nullptr);
       *p = (T *)ptr;
       return true;
