@@ -297,6 +297,27 @@ HRESULT ExtractEntireResourceViewDescription<D3D11_TEXTURE3D_DESC1,
   return S_OK;
 }
 
+static bool
+IsWithinTextureLimits(
+    D3D11_RESOURCE_DIMENSION Dimension, UINT Width, UINT Height, UINT Depth, UINT ArraySize, UINT MiscFlags,
+    UINT MipLevels
+) {
+  if (ArraySize > D3D11_REQ_TEXTURE2D_ARRAY_AXIS_DIMENSION || MipLevels > 32u - __builtin_clz(Width | Height | Depth))
+    return false;
+  switch (Dimension) {
+  case D3D11_RESOURCE_DIMENSION_TEXTURE1D:
+    return Width <= D3D11_REQ_TEXTURE1D_U_DIMENSION;
+  case D3D11_RESOURCE_DIMENSION_TEXTURE2D:
+    if ((MiscFlags & D3D11_RESOURCE_MISC_TEXTURECUBE) && (Width != Height || ArraySize % 6))
+      return false;
+    return std::max(Width, Height) <= D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION;
+  case D3D11_RESOURCE_DIMENSION_TEXTURE3D:
+    return std::max({Width, Height, Depth}) <= D3D11_REQ_TEXTURE3D_U_V_OR_W_DIMENSION;
+  default:
+    return false;
+  }
+}
+
 HRESULT
 CreateMTLTextureDescriptorInternal(
     MTLD3D11Device *pDevice, D3D11_RESOURCE_DIMENSION Dimension, UINT Width,
@@ -304,6 +325,8 @@ CreateMTLTextureDescriptorInternal(
     UINT CPUAccessFlags, UINT MiscFlags, D3D11_USAGE Usage, UINT MipLevels,
     DXGI_FORMAT Format, WMTTextureInfo *pDescOut) {
   if (Width == 0 || Height == 0 || Depth == 0 || ArraySize == 0 || SampleCount == 0)
+    return E_INVALIDARG;
+  if (!IsWithinTextureLimits(Dimension, Width, Height, Depth, ArraySize, MiscFlags, MipLevels))
     return E_INVALIDARG;
 
   MTL_DXGI_FORMAT_DESC metal_format;
@@ -563,6 +586,18 @@ void GetMipmapSize(const D3D11_TEXTURE3D_DESC1 *pDesc, uint32_t level,
   *pDepth = std::max(1u, pDesc->Depth >> level);
 }
 
+static HRESULT
+SetLinearLayout(
+    uint64_t Row, uint32_t Rows, uint32_t Depth, uint32_t &BytesPerRow, uint32_t &BytesPerImage, uint32_t &BytesPerSlice
+) {
+  if (Row > UINT32_MAX || Row * Rows > UINT32_MAX || Row * Rows * Depth > UINT32_MAX)
+    return E_OUTOFMEMORY;
+  BytesPerRow = Row;
+  BytesPerImage = Row * Rows;
+  BytesPerSlice = Row * Rows * Depth;
+  return S_OK;
+}
+
 template <>
 HRESULT
 GetLinearTextureLayout(
@@ -586,17 +621,15 @@ GetLinearTextureLayout(
   }
   uint32_t w, h, d;
   GetMipmapSize(&Desc, level, &w, &h, &d);
-  auto bytes_per_row_unaligned = MTLRowBytes(metal_format, w);
+  auto bytes_per_row_unaligned = (uint64_t)MTLRowBytes(metal_format, w);
   auto alignment = std::max(1u, metal_format.BytesPerTexel);
   if (Aligned && !(metal_format.Flag & (MTL_DXGI_FORMAT_DEPTH_PLANER | MTL_DXGI_FORMAT_STENCIL_PLANER)) &&
       MTLTexelGroupWidth(metal_format) == 1) {
     alignment = metal.minimumLinearTextureAlignmentForPixelFormat(metal_format.PixelFormat);
   }
-  auto aligned_bytes_per_row = align(bytes_per_row_unaligned, alignment);
-  BytesPerRow = aligned_bytes_per_row;
-  BytesPerImage = aligned_bytes_per_row;
-  BytesPerSlice = aligned_bytes_per_row;
-  return S_OK;
+  return SetLinearLayout(
+      align(bytes_per_row_unaligned, (uint64_t)alignment), 1, 1, BytesPerRow, BytesPerImage, BytesPerSlice
+  );
 };
 
 template <>
@@ -624,25 +657,20 @@ GetLinearTextureLayout(
   GetMipmapSize(&Desc, level, &w, &h, &d);
   if (metal_format.Flag & MTL_DXGI_FORMAT_BC) {
     D3D11_ASSERT(w != 0 && h != 0);
-    auto w_physical = align(w, 4);
-    auto h_physical = align(h, 4);
-    auto aligned_bytes_per_row = metal_format.BytesPerTexel * w_physical >> 2;
-    BytesPerRow = aligned_bytes_per_row; // 1 row of block is 4 row of pixel
-    BytesPerImage = aligned_bytes_per_row * h_physical >> 2;
-    BytesPerSlice = aligned_bytes_per_row * h_physical >> 2;
-    return S_OK;
+    // 1 row of block is 4 row of pixel
+    return SetLinearLayout(
+        (uint64_t)metal_format.BytesPerTexel * ((w + 3) >> 2), (h + 3) >> 2, 1, BytesPerRow, BytesPerImage, BytesPerSlice
+    );
   }
-  auto bytes_per_row_unaligned = MTLRowBytes(metal_format, w);
+  auto bytes_per_row_unaligned = (uint64_t)MTLRowBytes(metal_format, w);
   auto alignment = std::max(1u, metal_format.BytesPerTexel);
   if (Aligned && !(metal_format.Flag & (MTL_DXGI_FORMAT_DEPTH_PLANER | MTL_DXGI_FORMAT_STENCIL_PLANER)) &&
       MTLTexelGroupWidth(metal_format) == 1) {
     alignment = metal.minimumLinearTextureAlignmentForPixelFormat(metal_format.PixelFormat);
   }
-  auto aligned_bytes_per_row = align(bytes_per_row_unaligned, alignment);
-  BytesPerRow = aligned_bytes_per_row;
-  BytesPerImage = aligned_bytes_per_row * h;
-  BytesPerSlice = aligned_bytes_per_row * h;
-  return S_OK;
+  return SetLinearLayout(
+      align(bytes_per_row_unaligned, (uint64_t)alignment), h, 1, BytesPerRow, BytesPerImage, BytesPerSlice
+  );
 };
 
 template <>
@@ -670,25 +698,20 @@ GetLinearTextureLayout(
   GetMipmapSize(&Desc, level, &w, &h, &d);
   if (metal_format.Flag & MTL_DXGI_FORMAT_BC) {
     D3D11_ASSERT(w != 0 && h != 0);
-    auto w_physical = align(w, 4);
-    auto h_physical = align(h, 4);
-    auto aligned_bytes_per_row = metal_format.BytesPerTexel * w_physical >> 2;
-    BytesPerRow = aligned_bytes_per_row; // 1 row of block is 4 row of pixel
-    BytesPerImage = aligned_bytes_per_row * h_physical >> 2;
-    BytesPerSlice = aligned_bytes_per_row * h_physical * d >> 2;
-    return S_OK;
+    // 1 row of block is 4 row of pixel
+    return SetLinearLayout(
+        (uint64_t)metal_format.BytesPerTexel * ((w + 3) >> 2), (h + 3) >> 2, d, BytesPerRow, BytesPerImage, BytesPerSlice
+    );
   }
-  auto bytes_per_row_unaligned = MTLRowBytes(metal_format, w);
+  auto bytes_per_row_unaligned = (uint64_t)MTLRowBytes(metal_format, w);
   auto alignment = std::max(1u, metal_format.BytesPerTexel);
   if (Aligned && !(metal_format.Flag & (MTL_DXGI_FORMAT_DEPTH_PLANER | MTL_DXGI_FORMAT_STENCIL_PLANER)) &&
       MTLTexelGroupWidth(metal_format) == 1) {
     alignment = metal.minimumLinearTextureAlignmentForPixelFormat(metal_format.PixelFormat);
   }
-  auto aligned_bytes_per_row = align(bytes_per_row_unaligned, alignment);
-  BytesPerRow = aligned_bytes_per_row;
-  BytesPerImage = aligned_bytes_per_row * h;
-  BytesPerSlice = aligned_bytes_per_row * h * d;
-  return S_OK;
+  return SetLinearLayout(
+      align(bytes_per_row_unaligned, (uint64_t)alignment), h, d, BytesPerRow, BytesPerImage, BytesPerSlice
+  );
 };
 
 template <>

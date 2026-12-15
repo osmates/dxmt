@@ -53,11 +53,13 @@ CreateStagingBuffer(MTLD3D11Device *pDevice, const D3D11_BUFFER_DESC *pDesc,
                     ID3D11Buffer **ppBuffer) {
   auto metal = pDevice->GetMTLDevice();
   auto byte_width = pDesc->ByteWidth;
-  auto buffer = new StagingResource(metal, byte_width, byte_width, byte_width);
+  Rc<StagingResource> buffer = new StagingResource(metal, byte_width, byte_width, byte_width);
+  if (!buffer->mappedImmediateMemory())
+    return E_OUTOFMEMORY;
   if (pInitialData) {
     memcpy(buffer->mappedImmediateMemory(), pInitialData->pSysMem, byte_width);
   }
-  *ppBuffer = reinterpret_cast<ID3D11Buffer *>(ref(new StagingBuffer(pDesc, pDevice, buffer)));
+  *ppBuffer = reinterpret_cast<ID3D11Buffer *>(ref(new StagingBuffer(pDesc, pDevice, std::move(buffer))));
   return S_OK;
 }
 
@@ -126,6 +128,8 @@ HRESULT CreateStagingTextureInternal(MTLD3D11Device *pDevice,
   if (FAILED(CreateMTLTextureDescriptor(pDevice, pDesc, &finalDesc, &texDesc))) {
     return E_INVALIDARG;
   }
+  if (HRESULT hr = CheckLinearTextureSize(pDevice, finalDesc); FAILED(hr))
+    return hr;
   std::vector<Rc<StagingResource>> subresources;
   bool is_1d_tex = tag::dimension == D3D11_RESOURCE_DIMENSION_TEXTURE1D;
   bool is_3d_tex = tag::dimension == D3D11_RESOURCE_DIMENSION_TEXTURE3D;
@@ -133,24 +137,28 @@ HRESULT CreateStagingTextureInternal(MTLD3D11Device *pDevice,
     uint32_t w, h, d;
     GetMipmapSize(&finalDesc, sub.MipLevel, &w, &h, &d);
     uint32_t bpr, bpi, buf_len;
-    if (FAILED(GetLinearTextureLayout(pDevice, finalDesc, sub.MipLevel, bpr, bpi, buf_len))) {
-      return E_FAIL;
-    }
+    if (HRESULT hr = GetLinearTextureLayout(pDevice, finalDesc, sub.MipLevel, bpr, bpi, buf_len); FAILED(hr))
+      return hr;
     D3D11_ASSERT(subresources.size() == sub.SubresourceId);
-    auto buffer = new StagingResource(metal, buf_len, bpr, bpi);
+    Rc<StagingResource> buffer = new StagingResource(metal, buf_len, bpr, bpi);
+    auto mapped = buffer->mappedImmediateMemory();
+    if (!mapped)
+      return E_OUTOFMEMORY;
     if (pInitialData) {
-      auto mapped = buffer->mappedImmediateMemory();
-      auto bpi_read = is_3d_tex ? pInitialData[sub.SubresourceId].SysMemSlicePitch : 0;
-      auto bpr_read = is_1d_tex ? 0 : pInitialData[sub.SubresourceId].SysMemPitch;
-      for (auto image = 0u; image < d; image++) {
-        for (auto row = 0u; row < (bpi / bpr); row++) {
+      uint32_t row_bytes, _, __;
+      if (HRESULT hr = GetLinearTextureLayout(pDevice, finalDesc, sub.MipLevel, row_bytes, _, __, false); FAILED(hr))
+        return hr;
+      size_t bpi_read = is_3d_tex ? pInitialData[sub.SubresourceId].SysMemSlicePitch : 0;
+      size_t bpr_read = is_1d_tex ? row_bytes : pInitialData[sub.SubresourceId].SysMemPitch;
+      for (size_t image = 0; image < d; image++) {
+        for (size_t row = 0; row < (bpi / bpr); row++) {
           auto dst_data = ptr_add(mapped, image * bpi + row * bpr);
           auto src_data = ptr_add(pInitialData[sub.SubresourceId].pSysMem, image * bpi_read + row * bpr_read);
-          memcpy(dst_data, src_data, std::min(bpr, bpr_read));
+          memcpy(dst_data, src_data, std::min<size_t>(row_bytes, bpr_read));
         }
       }
     }
-    subresources.push_back(buffer);
+    subresources.push_back(std::move(buffer));
   }
 
   *ppTexture = reinterpret_cast<typename tag::COM_IMPL *>(ref(

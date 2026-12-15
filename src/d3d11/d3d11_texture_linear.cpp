@@ -205,9 +205,8 @@ CreateDynamicLinearTexture2D(
   if (info.mipmap_level_count > 1)
     return E_FAIL;
   uint32_t bytesPerRow, bytesPerImage, bufferLen;
-  if (FAILED(GetLinearTextureLayout(pDevice, finalDesc, 0, bytesPerRow, bytesPerImage, bufferLen))) {
-    return E_FAIL;
-  }
+  if (HRESULT hr = GetLinearTextureLayout(pDevice, finalDesc, 0, bytesPerRow, bytesPerImage, bufferLen); FAILED(hr))
+    return hr;
 
   *ppTexture = reinterpret_cast<ID3D11Texture2D1 *>(
       ref(new TDynamicLinearTexture<tag_texture_2d>(&finalDesc, info, pInitialData, bufferLen, bytesPerRow, pDevice))
@@ -243,9 +242,8 @@ CreateDynamicLinearTexture1D(
   if (info.mipmap_level_count > 1)
     return E_FAIL;
   uint32_t bytesPerRow, bytesPerImage, bufferLen;
-  if (FAILED(GetLinearTextureLayout(pDevice, finalDesc, 0, bytesPerRow, bytesPerImage, bufferLen))) {
-    return E_FAIL;
-  }
+  if (HRESULT hr = GetLinearTextureLayout(pDevice, finalDesc, 0, bytesPerRow, bytesPerImage, bufferLen); FAILED(hr))
+    return hr;
 
   *ppTexture = reinterpret_cast<ID3D11Texture1D *>(
       ref(new TDynamicLinearTexture<tag_texture_1d>(&finalDesc, info, pInitialData, bufferLen, bytesPerRow, pDevice))

@@ -3268,6 +3268,77 @@ test_program_blocks() {
   }
 }
 
+/* Textures past D3D11's limits, or whose linear size doesn't fit 32 bits. */
+static void
+test_texture_limits() {
+  const char *T = "texture_limits";
+  Ctx c;
+  if (!create_device(c))
+    return;
+  auto made_1d = [&](UINT width, UINT mips, UINT array, D3D11_USAGE usage) {
+    D3D11_TEXTURE1D_DESC desc = {width, mips, array, DXGI_FORMAT_R8_UNORM, usage, 0, 0, 0};
+    desc.BindFlags = usage == D3D11_USAGE_STAGING ? 0 : D3D11_BIND_SHADER_RESOURCE;
+    desc.CPUAccessFlags = usage == D3D11_USAGE_STAGING ? D3D11_CPU_ACCESS_READ
+                          : usage == D3D11_USAGE_DYNAMIC ? D3D11_CPU_ACCESS_WRITE : 0;
+    Com<ID3D11Texture1D> texture;
+    return SUCCEEDED(c.device->CreateTexture1D(&desc, nullptr, &texture)) && texture;
+  };
+  auto made_2d = [&](UINT width, UINT height, UINT mips, UINT array, DXGI_FORMAT format, D3D11_USAGE usage, UINT misc) {
+    D3D11_TEXTURE2D_DESC desc = {width, height, mips, array, format, {1, 0}, usage, 0, 0, misc};
+    desc.BindFlags = usage == D3D11_USAGE_STAGING ? 0 : D3D11_BIND_SHADER_RESOURCE;
+    desc.CPUAccessFlags = usage == D3D11_USAGE_STAGING ? D3D11_CPU_ACCESS_READ
+                          : usage == D3D11_USAGE_DYNAMIC ? D3D11_CPU_ACCESS_WRITE : 0;
+    Com<ID3D11Texture2D> texture;
+    return SUCCEEDED(c.device->CreateTexture2D(&desc, nullptr, &texture)) && texture;
+  };
+  auto made_3d = [&](UINT width, UINT height, UINT depth, DXGI_FORMAT format, D3D11_USAGE usage) {
+    D3D11_TEXTURE3D_DESC desc = {width, height, depth, 1, format, usage, 0, 0, 0};
+    desc.BindFlags = usage == D3D11_USAGE_STAGING ? 0 : D3D11_BIND_SHADER_RESOURCE;
+    desc.CPUAccessFlags = usage == D3D11_USAGE_STAGING ? D3D11_CPU_ACCESS_READ
+                          : usage == D3D11_USAGE_DYNAMIC ? D3D11_CPU_ACCESS_WRITE : 0;
+    Com<ID3D11Texture3D> texture;
+    return SUCCEEDED(c.device->CreateTexture3D(&desc, nullptr, &texture)) && texture;
+  };
+  const auto rgba8 = DXGI_FORMAT_R8G8B8A8_UNORM, r8 = DXGI_FORMAT_R8_UNORM, rgba32 = DXGI_FORMAT_R32G32B32A32_FLOAT;
+  const auto staging = D3D11_USAGE_STAGING, dynamic = D3D11_USAGE_DYNAMIC, dflt = D3D11_USAGE_DEFAULT;
+  const UINT cube = D3D11_RESOURCE_MISC_TEXTURECUBE;
+
+  CHECK(T, made_1d(16384, 1, 1, staging));
+  CHECK(T, made_1d(16384, 15, 1, staging));
+  CHECK(T, made_1d(16384, 1, 1, dynamic));
+  CHECK(T, made_2d(16384, 1, 1, 1, rgba8, staging, 0));
+  CHECK(T, made_2d(1, 16384, 1, 1, rgba8, staging, 0));
+  CHECK(T, made_2d(16384, 1, 1, 1, rgba8, dynamic, 0));
+  CHECK(T, made_2d(4, 4, 3, 1, rgba8, staging, 0));
+  CHECK(T, made_2d(4, 4, 0, 1, rgba8, staging, 0));
+  CHECK(T, made_2d(1, 1, 1, 2048, r8, staging, 0));
+  CHECK(T, made_2d(8, 8, 1, 12, rgba8, dflt, cube));
+  CHECK(T, made_3d(2048, 1, 1, r8, staging));
+  CHECK(T, made_3d(1, 1, 2048, r8, dynamic));
+
+  CHECK(T, !made_1d(16385, 1, 1, staging));
+  CHECK(T, !made_1d(16384, 16, 1, staging));
+  CHECK(T, !made_1d(16385, 1, 1, dynamic));
+  CHECK(T, !made_2d(16385, 1, 1, 1, rgba8, staging, 0));
+  CHECK(T, !made_2d(1, 16385, 1, 1, rgba8, staging, 0));
+  CHECK(T, !made_2d(16385, 1, 1, 1, rgba8, dynamic, 0));
+  CHECK(T, !made_2d(4, 4, 4, 1, rgba8, staging, 0));
+  CHECK(T, !made_2d(1, 1, 1, 2049, r8, staging, 0));
+  CHECK(T, !made_2d(8, 4, 1, 6, rgba8, dflt, cube));
+  CHECK(T, !made_2d(8, 8, 1, 7, rgba8, dflt, cube));
+  CHECK(T, !made_3d(2049, 1, 1, r8, staging));
+  CHECK(T, !made_3d(1, 1, 2049, r8, dynamic));
+  // 65536 x 65537 x 4 and 2048 x 2048 x 65 x 16 are 256 KiB and 64 MiB in 32 bits.
+  CHECK(T, !made_2d(65536, 65537, 1, 1, rgba8, staging, 0));
+  CHECK(T, !made_3d(2048, 2048, 65, rgba32, staging));
+  CHECK(T, !made_3d(2048, 2048, 65, rgba32, dynamic));
+  // Each subresource fits and all of them don't. One that takes them reserves terabytes, so only after the rest.
+  if (!g_fails) {
+    CHECK(T, !made_2d(16384, 8192, 1, 2048, rgba8, staging, 0));
+    CHECK(T, !made_2d(16384, 8192, 1, 2048, rgba8, dynamic, 0));
+  }
+}
+
 /* Each of these makes its own device and runs in a process of its own: a crash
  * is one failure and the suite goes on. */
 struct IsolatedTest {
@@ -3281,6 +3352,7 @@ static const IsolatedTest kIsolatedTests[] = {
     {"program_nesting", test_program_nesting},
     {"container_tables", test_container_tables},
     {"program_blocks", test_program_blocks},
+    {"texture_limits", test_texture_limits},
     {"child_keeps_device", test_child_keeps_device},
     {"bound_frees_device", test_bound_frees_device},
     {"release_with_pending_work", test_release_with_pending_work},

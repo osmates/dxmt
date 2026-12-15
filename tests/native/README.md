@@ -76,6 +76,7 @@ listed in `kIsolatedTests`; `./d3d11_test --only <name>` runs one.  They cover:
 - children that outlive every other reference to their device, and a device
   freed with its own objects bound
 - a device released while the GPU and the pipeline threads still use it
+- textures past the limits, or whose linear size takes more than 32 bits
 
 Shaders are compiled offline with fxc (SM 5.0), or with `D3DCompile` of
 Windows' `d3dcompiler_47.dll`, which fxc uses, and embedded as DXBC

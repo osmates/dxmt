@@ -123,12 +123,13 @@ HRESULT CreateDynamicTextureInternal(MTLD3D11Device *pDevice,
     return E_INVALIDARG;
   }
 
+  if (HRESULT hr = CheckLinearTextureSize(pDevice, finalDesc); FAILED(hr))
+    return hr;
   std::vector<Subresource> subresources;
   for (auto &sub : EnumerateSubresources(finalDesc)) {
     uint32_t bpr, bpi, buf_len;
-    if (FAILED(GetLinearTextureLayout(pDevice, finalDesc, sub.MipLevel, bpr, bpi, buf_len))) {
-      return E_FAIL;
-    }
+    if (HRESULT hr = GetLinearTextureLayout(pDevice, finalDesc, sub.MipLevel, bpr, bpi, buf_len); FAILED(hr))
+      return hr;
     Flags<BufferAllocationFlag> buffer_flags;
     buffer_flags.set(BufferAllocationFlag::CpuWriteCombined, BufferAllocationFlag::SuballocateFromOnePage);
 #ifdef __i386__
@@ -138,6 +139,8 @@ HRESULT CreateDynamicTextureInternal(MTLD3D11Device *pDevice,
     subresource.buffer = new Buffer(buf_len, pDevice->GetMTLDevice());
     subresource.buffer->rename(subresource.buffer->allocate(buffer_flags));
     subresource.dynamic = new DynamicBuffer(subresource.buffer.ptr(), buffer_flags);
+    if (!subresource.dynamic->immediateMappedMemory())
+      return E_OUTOFMEMORY;
     subresource.bytes_per_row = bpr;
     subresource.bytes_per_depth = bpi;
 

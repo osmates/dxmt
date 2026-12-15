@@ -643,6 +643,22 @@ HRESULT GetLinearTextureLayout(MTLD3D11Device *pDevice,
                                const TEXTURE_DESC &Desc, uint32_t Level,
                                uint32_t &BytesPerRow, uint32_t &BytesPerImage,
                                uint32_t &BytesPerSlice, bool Aligned = true);
+
+// A texture held as one buffer per subresource. D3D11 needn't take one above 2 GiB.
+template <typename TEXTURE_DESC>
+HRESULT CheckLinearTextureSize(MTLD3D11Device *pDevice, const TEXTURE_DESC &Desc) {
+  uint64_t array_size = 1, size = 0;
+  if constexpr (requires { Desc.ArraySize; })
+    array_size = Desc.ArraySize;
+  for (UINT level = 0; level < Desc.MipLevels; level++) {
+    uint32_t bytes_per_row, bytes_per_image, bytes_per_slice;
+    if (HRESULT hr = GetLinearTextureLayout(pDevice, Desc, level, bytes_per_row, bytes_per_image, bytes_per_slice);
+        FAILED(hr))
+      return hr;
+    size += bytes_per_slice;
+  }
+  return size > UINT32_MAX / array_size ? E_OUTOFMEMORY : S_OK;
+}
 #pragma endregion
 
 constexpr UINT kD3D11OutputBindFlags =
