@@ -555,6 +555,11 @@ public:
     /* Emulated BC is sample-only: the capability bits above came from the
      * uncompressed stand-in format, but D3D must not see BC as renderable,
      * writable or bitcastable. */
+    if (MTLTexelGroupWidth(metal_format) > 1) {
+      outFormatSupport &= D3D11_FORMAT_SUPPORT_TEXTURE2D | D3D11_FORMAT_SUPPORT_SHADER_LOAD |
+                          D3D11_FORMAT_SUPPORT_SHADER_SAMPLE | D3D11_FORMAT_SUPPORT_CPU_LOCKABLE;
+    }
+
     if (metal_format.Flag & MTL_DXGI_FORMAT_EMULATED_BC) {
       outFormatSupport &=
           (D3D11_FORMAT_SUPPORT_TEXTURE1D | D3D11_FORMAT_SUPPORT_TEXTURE2D | D3D11_FORMAT_SUPPORT_TEXTURE3D |

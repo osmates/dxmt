@@ -404,6 +404,13 @@ CreateMTLTextureDescriptorInternal(
     pDescOut->mipmap_level_count = MipLevels;
   }
 
+  if (!MTLFitsTexelGroups(
+          metal_format, Width, ArraySize, pDescOut->mipmap_level_count,
+          Dimension == D3D11_RESOURCE_DIMENSION_TEXTURE3D || SampleCount > 1,
+          BindFlags & (D3D11_BIND_RENDER_TARGET | D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_UNORDERED_ACCESS)
+      ))
+    return E_INVALIDARG;
+
   pDescOut->sample_count = 1;
   pDescOut->array_length = 1;
 
@@ -579,9 +586,10 @@ GetLinearTextureLayout(
   }
   uint32_t w, h, d;
   GetMipmapSize(&Desc, level, &w, &h, &d);
-  auto bytes_per_row_unaligned = metal_format.BytesPerTexel * w;
+  auto bytes_per_row_unaligned = MTLRowBytes(metal_format, w);
   auto alignment = std::max(1u, metal_format.BytesPerTexel);
-  if (Aligned && !(metal_format.Flag & (MTL_DXGI_FORMAT_DEPTH_PLANER | MTL_DXGI_FORMAT_STENCIL_PLANER))) {
+  if (Aligned && !(metal_format.Flag & (MTL_DXGI_FORMAT_DEPTH_PLANER | MTL_DXGI_FORMAT_STENCIL_PLANER)) &&
+      MTLTexelGroupWidth(metal_format) == 1) {
     alignment = metal.minimumLinearTextureAlignmentForPixelFormat(metal_format.PixelFormat);
   }
   auto aligned_bytes_per_row = align(bytes_per_row_unaligned, alignment);
@@ -624,9 +632,10 @@ GetLinearTextureLayout(
     BytesPerSlice = aligned_bytes_per_row * h_physical >> 2;
     return S_OK;
   }
-  auto bytes_per_row_unaligned = metal_format.BytesPerTexel * w;
+  auto bytes_per_row_unaligned = MTLRowBytes(metal_format, w);
   auto alignment = std::max(1u, metal_format.BytesPerTexel);
-  if (Aligned && !(metal_format.Flag & (MTL_DXGI_FORMAT_DEPTH_PLANER | MTL_DXGI_FORMAT_STENCIL_PLANER))) {
+  if (Aligned && !(metal_format.Flag & (MTL_DXGI_FORMAT_DEPTH_PLANER | MTL_DXGI_FORMAT_STENCIL_PLANER)) &&
+      MTLTexelGroupWidth(metal_format) == 1) {
     alignment = metal.minimumLinearTextureAlignmentForPixelFormat(metal_format.PixelFormat);
   }
   auto aligned_bytes_per_row = align(bytes_per_row_unaligned, alignment);
@@ -669,9 +678,10 @@ GetLinearTextureLayout(
     BytesPerSlice = aligned_bytes_per_row * h_physical * d >> 2;
     return S_OK;
   }
-  auto bytes_per_row_unaligned = metal_format.BytesPerTexel * w;
+  auto bytes_per_row_unaligned = MTLRowBytes(metal_format, w);
   auto alignment = std::max(1u, metal_format.BytesPerTexel);
-  if (Aligned && !(metal_format.Flag & (MTL_DXGI_FORMAT_DEPTH_PLANER | MTL_DXGI_FORMAT_STENCIL_PLANER))) {
+  if (Aligned && !(metal_format.Flag & (MTL_DXGI_FORMAT_DEPTH_PLANER | MTL_DXGI_FORMAT_STENCIL_PLANER)) &&
+      MTLTexelGroupWidth(metal_format) == 1) {
     alignment = metal.minimumLinearTextureAlignmentForPixelFormat(metal_format.PixelFormat);
   }
   auto aligned_bytes_per_row = align(bytes_per_row_unaligned, alignment);

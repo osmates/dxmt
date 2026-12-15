@@ -112,6 +112,31 @@ struct MTL_DXGI_FORMAT_DESC {
 
 int32_t MTLQueryDXGIFormat(WMT::Device device, uint32_t format, MTL_DXGI_FORMAT_DESC &description);
 
+// Texels that share their bytes along a row of a format that is not block
+// compressed: the two 4:2:2 formats keep texels in pairs.
+inline uint32_t
+MTLTexelGroupWidth(const MTL_DXGI_FORMAT_DESC &format) {
+  return format.PixelFormat == WMTPixelFormatBGRG422 || format.PixelFormat == WMTPixelFormatGBGR422 ? 2 : 1;
+}
+
+// Metal takes the 4:2:2 formats only as one single-sampled 2D image of even
+// width that shaders read: a texture of them with more fails an assertion.
+inline bool
+MTLFitsTexelGroups(
+    const MTL_DXGI_FORMAT_DESC &format, uint64_t width, uint32_t slices, uint32_t mips, bool volume_or_samples,
+    bool written
+) {
+  if (MTLTexelGroupWidth(format) == 1)
+    return true;
+  return !(width & 1) && slices == 1 && mips == 1 && !volume_or_samples && !written;
+}
+
+inline uint32_t
+MTLRowBytes(const MTL_DXGI_FORMAT_DESC &format, uint32_t width) {
+  const uint32_t group = MTLTexelGroupWidth(format);
+  return (width + group - 1) / group * group * format.BytesPerTexel;
+}
+
 uint32_t MTLGetTexelSize(WMTPixelFormat format);
 
 WMTPixelFormat MTLGetUnsignedIntegerFormat(WMTPixelFormat format);

@@ -186,7 +186,8 @@ CreateDynamicLinearTexture2D(
     return E_FAIL;
   MTL_DXGI_FORMAT_DESC format;
   MTLQueryDXGIFormat(pDevice->GetMTLDevice(), pDesc->Format, format);
-  if (format.Flag & MTL_DXGI_FORMAT_BC) {
+  // Metal has no linear textures of these.
+  if ((format.Flag & MTL_DXGI_FORMAT_BC) || MTLTexelGroupWidth(format) > 1) {
     return E_FAIL;
   }
   if (format.Flag & MTL_DXGI_FORMAT_EMULATED_LINEAR_DEPTH_STENCIL) {
@@ -223,7 +224,8 @@ CreateDynamicLinearTexture1D(
     return E_FAIL;
   MTL_DXGI_FORMAT_DESC format;
   MTLQueryDXGIFormat(pDevice->GetMTLDevice(), pDesc->Format, format);
-  if (format.Flag & MTL_DXGI_FORMAT_BC) {
+  // Metal has no linear textures of these.
+  if ((format.Flag & MTL_DXGI_FORMAT_BC) || MTLTexelGroupWidth(format) > 1) {
     return E_FAIL;
   }
   if (format.Flag & MTL_DXGI_FORMAT_EMULATED_LINEAR_DEPTH_STENCIL) {

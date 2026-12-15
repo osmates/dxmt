@@ -598,7 +598,7 @@ public:
       EffectiveBytesPerRow = (align(DstSize.width, 4u) >> 2) * DstFormat.BytesPerTexel;
       EffectiveRows = align(DstSize.height, 4u) >> 2;
     } else {
-      EffectiveBytesPerRow = DstSize.width * DstFormat.BytesPerTexel;
+      EffectiveBytesPerRow = MTLRowBytes(DstFormat, DstSize.width);
       EffectiveRows = DstSize.height;
     }
 
@@ -4049,7 +4049,7 @@ public:
                                 cmd.DstOrigin.x * cmd.DstFormat.BytesPerTexel;
               auto &cmdcp = enc.encodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_buffer>();
               cmdcp.type = WMTBlitCommandCopyFromBufferToBuffer;
-              cmdcp.copy_length = cmd.SrcSize.width * cmd.DstFormat.BytesPerTexel;
+              cmdcp.copy_length = MTLRowBytes(cmd.DstFormat, cmd.SrcSize.width);
               cmdcp.src = src->buffer();
               cmdcp.src_offset = src_sub_offset + src_offset;
               cmdcp.dst = dst->buffer();
@@ -4181,7 +4181,7 @@ public:
               bytes_per_row = (align(cmd.SrcSize.width, 4u) >> 2) * cmd.SrcFormat.BytesPerTexel;
               bytes_per_image = bytes_per_row * (align(cmd.SrcSize.height, 4u) >> 2);
             } else {
-              bytes_per_row = cmd.SrcSize.width * cmd.SrcFormat.BytesPerTexel;
+              bytes_per_row = MTLRowBytes(cmd.SrcFormat, cmd.SrcSize.width);
               bytes_per_image = bytes_per_row * cmd.SrcSize.height;
             }
             bytes_total = bytes_per_image * cmd.SrcSize.depth;

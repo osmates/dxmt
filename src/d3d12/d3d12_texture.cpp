@@ -109,6 +109,13 @@ PopulateWMTTextureInfo(WMT::Device Device, WMTTextureInfo &InfoOut, const D3D12_
   InfoOut.mipmap_level_count = 32 - __builtin_clz(InfoOut.width | InfoOut.height | InfoOut.depth);
   if (Desc.MipLevels)
     InfoOut.mipmap_level_count = std::min<uint32_t>(InfoOut.mipmap_level_count, Desc.MipLevels);
+  if (!MTLFitsTexelGroups(
+          Format, Desc.Width, InfoOut.array_length, InfoOut.mipmap_level_count,
+          Desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D || InfoOut.sample_count > 1,
+          Desc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL |
+                        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+      ))
+    return E_INVALIDARG;
 
   WMTTextureUsage Usage = WMTTextureUsagePixelFormatView;
   if (Desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)

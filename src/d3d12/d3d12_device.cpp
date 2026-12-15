@@ -905,6 +905,8 @@ public:
         DecomposeSubresource(*pDesc, Subresource, &MipLevel, NULL, &Plane);
         auto Extent = GetResourceExtent(*pDesc, MipLevel);
         auto Width = align(Extent.right, BlockWidth);
+        if (pDesc->Dimension != D3D12_RESOURCE_DIMENSION_BUFFER && PlaneCount == 1)
+          Width = align(Width, MTLTexelGroupWidth(FormatDesc));
         auto Height = align(Extent.bottom, BlockWidth);
         auto RowCount = Height / BlockWidth;
         auto Depth = Extent.back;
