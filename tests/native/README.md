@@ -83,6 +83,10 @@ listed in `kIsolatedTests`; `./d3d11_test --only <name>` runs one.  They cover:
   geometry shader that loops with nothing to do.
   Those that work are drawn only with `DXMT_TEST_DRAW_BLOCKS=1`: converted
   wrong, one can hang the GPU for the whole Mac
+- pixel and compute shaders with operands they don't declare, an empty write
+  mask, or an operand or an operation of another stage
+- atomics on raw and structured views of part of a buffer, inside the view and
+  past its end
 - children that outlive every other reference to their device, and a device
   freed with its own objects bound
 - a device released while the GPU and the pipeline threads still use it

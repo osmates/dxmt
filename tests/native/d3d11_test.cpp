@@ -3456,6 +3456,129 @@ test_program_blocks() {
   }
 }
 
+/* Operands the program doesn't declare, or that its stage doesn't have. */
+static void
+test_program_operands() {
+  const char *T = "program_operands";
+  Ctx c;
+  if (!create_device(c))
+    return;
+  const std::vector<uint32_t> temps = {0x02000068, 1};
+  struct {
+    const char *name;
+    std::vector<uint32_t> declaration, body;
+  } works[] = {
+      {"empty_write_mask", temps, {0x05000036, 0x00100002, 0, 0x00100e46, 0}},
+      {"empty_write_mask_of_constant", temps, {0x08000036, 0x00100002, 0, 0x00004002, 0, 0, 0, 0}},
+      {"empty_output_write_mask", temps, {0x05000036, 0x00102002, 0, 0x00100e46, 0}},
+      {"undeclared_input", temps, {0x05000036, 0x001000f2, 0, 0x00101e46, 1}},
+      {"undeclared_coverage", temps, {0x04000036, 0x00100012, 0, 0x0002300a}},
+      {"undeclared_depth", temps, {0x04000036, 0x0000c001, 0x00004001, 0}},
+      {"undeclared_output_mask", temps, {0x04000036, 0x0000f001, 0x00004001, 0}},
+      {"emit", temps, {0x01000013}},
+      {"cut", temps, {0x01000009}},
+      /* dcl_resource_texture2dms t0; ld r0.xyzw, l(0, 0, 0, 0), t0.xyzw */
+      {"no_sample_index", {0x02000068, 1, 0x04002058, 0x00107000, 0, 0x5555},
+       {0x0a00002d, 0x001000f2, 0, 0x00004002, 0, 0, 0, 0, 0x00107e46, 0}},
+      /* dcl_resource_texture3d t0; dcl_sampler s0, comparison; sample_c r0.x, l(0, 0, 0, 0), t0.x, s0, l(0) */
+      {"compare_3d", {0x02000068, 1, 0x04002858, 0x00107000, 0, 0x5555, 0x0300085a, 0x00106000, 0},
+       {0x0e000046, 0x00100012, 0, 0x00004002, 0, 0, 0, 0, 0x00107006, 0, 0x00106000, 0, 0x00004001, 0}},
+  };
+  for (auto &use : works) {
+    auto shader = pixel_program({use.declaration, kDeclareColor, use.body, kMoveColor, kReturn});
+    CHECK((std::string(T) + "." + use.name).c_str(), draws_color(c, shader));
+  }
+  const std::pair<const char *, std::vector<uint32_t>> refused[] = {
+      {"thread_id", {0x04000036, 0x00100012, 0, 0x0002000a}},
+      {"patch_constant", {0x05000036, 0x001000f2, 0, 0x0011be46, 0}},
+      {"domain_point", {0x04000036, 0x00100012, 0, 0x0001c00a}},
+  };
+  for (auto &[name, body] : refused) {
+    auto shader = pixel_program({temps, kDeclareColor, body, kMoveColor, kReturn});
+    CHECK((std::string(T) + "." + name).c_str(), !pixel_shader_made(c, shader));
+  }
+  const std::vector<uint32_t> group = {0x0400009b, 1, 1, 1};
+  for (auto [made, body] : {std::pair(true, std::vector<uint32_t>{0x05000036, 0x001000f2, 0, 0x00100e46, 0}),
+                            {false, {0x05000036, 0x001000f2, 0, 0x00101e46, 0}},
+                            {false, {0x05000036, 0x001020f2, 0, 0x00100e46, 0}}}) {
+    EditedShader cs(dxbc_cs_main, sizeof(dxbc_cs_main));
+    cs.program(tokens({temps, group, body, kReturn}));
+    Com<ID3D11ComputeShader> shader;
+    CHECK(T, SUCCEEDED(c.device->CreateComputeShader(cs.bytes.data(), cs.bytes.size(), nullptr, &shader)) == made);
+  }
+}
+
+/* Atomics inside and past the end of a raw and a structured view of 16 of a buffer's 64 words. */
+static void
+test_atomic_bounds() {
+  const char *T = "atomic_bounds";
+  Ctx c;
+  if (!create_device(c))
+    return;
+  const uint32_t raw = 1, structured = 0, word = 0x00004001;
+  auto add = [&](uint32_t byte, uint32_t value) {
+    return std::vector<uint32_t>{0x070000ad, 0x0011e000, raw, word, byte, word, value};
+  };
+  auto add_at = [&](uint32_t element, uint32_t value) {
+    return std::vector<uint32_t>{0x0a0000ad, 0x0011e000, structured, 0x00004002, element, 0, 0, 0, word, value};
+  };
+  auto exchange = [&](uint32_t byte, uint32_t compared, uint32_t value) {
+    return std::vector<uint32_t>{0x090000ac, 0x0011e000, raw, word, byte, word, compared, word, value};
+  };
+  EditedShader cs(dxbc_cs_main, sizeof(dxbc_cs_main));
+  cs.program(tokens({
+      {0x0400009e, 0x0011e000, structured, 4},
+      {0x0300009d, 0x0011e000, raw},
+      {0x02000068, 1},
+      {0x0400009b, 1, 1, 1},
+      add(2 * 4, 1), add(15 * 4, 2), add(16 * 4, 3), add(63 * 4, 4), add(0xfffffffc, 5),
+      add_at(2, 1), add_at(15, 2), add_at(16, 3), add_at(63, 4), add_at(0x40000010, 5),
+      exchange(3 * 4, 103, 7), exchange(17 * 4, 117, 7),
+      /* imm_atomic_iadd r0.x, u1, l(20 * 4), l(1); atomic_iadd u1, l(4 * 4), r0.x */
+      {0x090000b4, 0x00100012, 0, 0x0011e000, raw, word, 20 * 4, word, 1},
+      {0x070000ad, 0x0011e000, raw, word, 4 * 4, 0x0010000a, 0},
+      kReturn,
+  }));
+  Com<ID3D11ComputeShader> shader;
+  CHECK_HR(T, c.device->CreateComputeShader(cs.bytes.data(), cs.bytes.size(), nullptr, &shader));
+  std::vector<uint32_t> words(64);
+  for (uint32_t i = 0; i < 64; i++)
+    words[i] = 100 + i;
+  D3D11_SUBRESOURCE_DATA init = {words.data(), 0, 0};
+  Com<ID3D11Buffer> buffers[2];
+  Com<ID3D11UnorderedAccessView> views[2];
+  for (uint32_t i : {structured, raw}) {
+    D3D11_BUFFER_DESC bd = {256, D3D11_USAGE_DEFAULT, D3D11_BIND_UNORDERED_ACCESS, 0,
+                            UINT(i == raw ? D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS
+                                          : D3D11_RESOURCE_MISC_BUFFER_STRUCTURED),
+                            4};
+    D3D11_UNORDERED_ACCESS_VIEW_DESC ud = {};
+    ud.Format = i == raw ? DXGI_FORMAT_R32_TYPELESS : DXGI_FORMAT_UNKNOWN;
+    ud.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
+    ud.Buffer = {0, 16, UINT(i == raw ? D3D11_BUFFER_UAV_FLAG_RAW : 0)};
+    CHECK_HR(T, c.device->CreateBuffer(&bd, &init, &buffers[i]));
+    CHECK_HR(T, c.device->CreateUnorderedAccessView(buffers[i], &ud, &views[i]));
+  }
+  ID3D11UnorderedAccessView *bound[] = {views[0], views[1]};
+  c.ctx->CSSetShader(shader, nullptr, 0);
+  c.ctx->CSSetUnorderedAccessViews(0, 2, bound, nullptr);
+  c.ctx->Dispatch(1, 1, 1);
+  for (uint32_t i : {structured, raw}) {
+    auto expected = words;
+    expected[2] += 1;
+    expected[15] += 2;
+    if (i == raw)
+      expected[3] = 7;
+    auto got = readback_buffer(c, buffers[i]);
+    CHECK(T, got.size() == 256, return);
+    for (uint32_t w = 0; w < 64; w++) {
+      const uint32_t value = ((uint32_t *)got.data())[w];
+      CHECK(T, value == expected[w],
+            emit("[INFO] %s: %s word %u is %u, not %u", T, i == raw ? "raw" : "structured", w, value, expected[w]));
+    }
+  }
+}
+
 /* Textures past D3D11's limits, or whose linear size doesn't fit 32 bits. */
 static void
 test_texture_limits() {
@@ -3865,7 +3988,7 @@ test_variant_threads() {
   CHECK(T, bad.load() == 0);
 }
 
-/* Draws of fewer vertices than a patch takes draw nothing. A draw of no patches can hang the GPU. */
+/* Draws of fewer vertices than a patch takes draw nothing, indirect ones too. A draw of no patches can hang the GPU. */
 static void
 test_short_patches() {
   const char *T = "short_patches";
@@ -3901,6 +4024,41 @@ test_short_patches() {
           drawn += img[i] || img[i + 1] || img[i + 2];
         CHECK(T, img.size() == W * H * 4 && (drawn != 0) == (vertices == 3));
       }
+  static UINT count;
+  static bool indexed;
+  for (bool with_index : {false, true})
+    for (UINT vertices : {0u, 1u, 2u, 3u}) {
+      indexed = with_index;
+      count = vertices;
+      auto img = draw_and_read(
+          c, W, H, kQuadLeft, 6, dxbc_vs_pass, sizeof(dxbc_vs_pass), dxbc_ps_color, sizeof(dxbc_ps_color),
+          DXGI_FORMAT_R8G8B8A8_UNORM,
+          [](Ctx &c, ID3D11DeviceContext *ctx) {
+            bind_tessellation(c, ctx);
+            const uint16_t indices[6] = {0, 1, 2, 0, 1, 2};
+            const UINT arguments[5] = {count, 2, 0, 0, 0};
+            D3D11_BUFFER_DESC bd = {sizeof(indices), D3D11_USAGE_IMMUTABLE, D3D11_BIND_INDEX_BUFFER, 0, 0, 0};
+            D3D11_SUBRESOURCE_DATA init = {indices, 0, 0};
+            Com<ID3D11Buffer> ib, args;
+            if (FAILED(c.device->CreateBuffer(&bd, &init, &ib)))
+              return;
+            bd = {sizeof(arguments), D3D11_USAGE_DEFAULT, 0, 0, D3D11_RESOURCE_MISC_DRAWINDIRECT_ARGS, 0};
+            init.pSysMem = arguments;
+            if (FAILED(c.device->CreateBuffer(&bd, &init, &args)))
+              return;
+            ctx->IASetIndexBuffer(ib, DXGI_FORMAT_R16_UINT, 0);
+            if (indexed)
+              ctx->DrawIndexedInstancedIndirect(args, 0);
+            else
+              ctx->DrawInstancedIndirect(args, 0);
+          },
+          nullptr, 0, 0, 0
+      );
+      UINT drawn = 0;
+      for (size_t i = 0; i < img.size(); i += 4)
+        drawn += img[i] || img[i + 1] || img[i + 2];
+      CHECK(T, img.size() == W * H * 4 && (drawn != 0) == (vertices == 3));
+    }
   for (IUnknown **shader : {(IUnknown **)&g_hs.p, (IUnknown **)&g_ds.p}) {
     (*shader)->Release();
     *shader = nullptr;
@@ -4320,6 +4478,8 @@ static const IsolatedTest kIsolatedTests[] = {
     {"container_tables", test_container_tables},
     {"dxil_containers", test_dxil_containers},
     {"program_blocks", test_program_blocks},
+    {"program_operands", test_program_operands},
+    {"atomic_bounds", test_atomic_bounds},
     {"texture_limits", test_texture_limits},
     {"initial_row_pitch", test_initial_row_pitch},
     {"new_textures_zeroed", test_new_textures_zeroed},
