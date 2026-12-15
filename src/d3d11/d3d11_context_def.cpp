@@ -14,7 +14,7 @@ struct DynamicBufferAllocation {
 };
 
 struct DeferredContextInternalState {
-  using device_mutex_t = null_mutex;
+  using device_mutex_t = d3d11_device_mutex;
   CommandQueue &cmd_queue;
   Com<MTLD3D11CommandList> current_cmdlist;
   std::unordered_map<DynamicBuffer *, DynamicBufferAllocation> current_dynamic_buffer_allocations;
@@ -148,6 +148,8 @@ public:
   STDMETHODCALLTYPE
   Map(ID3D11Resource *pResource, UINT Subresource, D3D11_MAP MapType, UINT MapFlags,
       D3D11_MAPPED_SUBRESOURCE *pMappedResource) override {
+    std::lock_guard<d3d11_device_mutex> lock(mutex);
+
     UINT buffer_length = 0, &row_pitch = buffer_length;
     UINT bind_flag = 0, &depth_pitch = bind_flag;
     if (unlikely(!pResource))
@@ -275,6 +277,8 @@ public:
   void
   STDMETHODCALLTYPE
   Unmap(ID3D11Resource *pResource, UINT Subresource) override {
+    std::lock_guard<d3d11_device_mutex> lock(mutex);
+
     UINT buffer_length = 0, &row_pitch = buffer_length;
     UINT bind_flag = 0, &depth_pitch = bind_flag;
     if (unlikely(!pResource))
@@ -307,6 +311,8 @@ public:
   void
   STDMETHODCALLTYPE
   Begin(ID3D11Asynchronous *pAsync) override {
+    std::lock_guard<d3d11_device_mutex> lock(mutex);
+
     if (unlikely(!pAsync))
       return;
 
@@ -352,6 +358,8 @@ public:
   void
   STDMETHODCALLTYPE
   End(ID3D11Asynchronous *pAsync) override {
+    std::lock_guard<d3d11_device_mutex> lock(mutex);
+
     if (unlikely(!pAsync))
       return;
 
@@ -423,6 +431,8 @@ public:
   HRESULT 
   STDMETHODCALLTYPE
   FinishCommandList(BOOL RestoreDeferredContextState, ID3D11CommandList **ppCommandList) override {
+    std::lock_guard<d3d11_device_mutex> lock(mutex);
+
     ResetEncodingContextState();
 
     ctx_state.current_cmdlist->promote_flush = promote_flush;
@@ -499,7 +509,7 @@ public:
 
 private:
   DeferredContextInternalState ctx_state;
-  null_mutex mutex;
+  d3d11_device_mutex mutex;
   std::atomic<uint32_t> refcount = 0;
   UINT context_flag;
 };

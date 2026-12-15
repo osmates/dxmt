@@ -4,16 +4,20 @@
 
 namespace dxmt {
 
+// Recursive, and always taken: an app may share a context between threads
+// without asking for protection.
 class d3d11_device_mutex {
 public:
   void lock();
   void unlock() noexcept;
 
-  bool set_protected(bool Protected);
-  bool get_protected();
+  // For the last owner of what it guards, whose thread an Enter may have kept it.
+  void abandon() noexcept;
+
+  // Only what the app asked for, and reads back.
+  std::atomic_bool protection_asked = false;
 
 private:
-  std::atomic_bool protected_ = false;
   std::atomic_uint32_t owner_ = 0;
   // Only the owner touches it.
   uint32_t counter_ = 0;
@@ -38,11 +42,11 @@ public:
   void STDMETHODCALLTYPE Leave() final { mutex_.unlock(); }
 
   WINBOOL STDMETHODCALLTYPE SetMultithreadProtected(WINBOOL Enable) final {
-    return mutex_.set_protected(Enable);
+    return mutex_.protection_asked.exchange(Enable);
   }
 
   WINBOOL STDMETHODCALLTYPE GetMultithreadProtected() final {
-    return mutex_.get_protected();
+    return mutex_.protection_asked.load();
   }
 
 private:

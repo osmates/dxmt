@@ -1200,6 +1200,7 @@ public:
   }
 
   ~MTLD3D11DXGIDevice() {
+    d3d11_device_.mutex.abandon();
     // The queue's threads still use the pipelines, command lists and queries of what isn't finished.
     d3d11_device_.context_->WaitUntilGPUIdle();
     if (local_kmt_) {

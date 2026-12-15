@@ -430,6 +430,8 @@ public:
     if (DataSize && DataSize != pAsync->GetDataSize())
       return E_INVALIDARG;
 
+    std::lock_guard<d3d11_device_mutex> lock(mutex);
+
     HRESULT hr = S_FALSE;
 
     D3D11_QUERY_DESC desc;
