@@ -24,6 +24,15 @@
 
 namespace dxmt {
 
+static bool
+ClipRectToView(D3D12_RECT &rect, const D3D12_RECT &bounds) {
+  rect.left = std::max(rect.left, bounds.left);
+  rect.top = std::max(rect.top, bounds.top);
+  rect.right = std::min(rect.right, bounds.right);
+  rect.bottom = std::min(rect.bottom, bounds.bottom);
+  return rect.left < rect.right && rect.top < rect.bottom;
+}
+
 enum class DirtyState {
   VertexBuffer,
   GraphicsRootArguments,
@@ -1765,12 +1774,10 @@ public:
     UINT rect_count = RectCount > 0 ? RectCount : 1;
 
     for (unsigned i = 0; i < rect_count; i++) {
-      auto &rect = rects[i];
-      auto width = rect.right - rect.left;
-      auto height = rect.bottom - rect.top;
-      if (width <= 0 || height <= 0)
+      D3D12_RECT rect = rects[i];
+      if (!ClipRectToView(rect, full_rect))
         continue;
-      allocator_->clear_uav_.clear(rect.left, rect.top, width, height);
+      allocator_->clear_uav_.clear(rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top);
     }
 
     allocator_->clear_uav_.end();
@@ -1836,12 +1843,10 @@ public:
     UINT rect_count = RectCount > 0 ? RectCount : 1;
 
     for (unsigned i = 0; i < rect_count; i++) {
-      auto &rect = rects[i];
-      auto width = rect.right - rect.left;
-      auto height = rect.bottom - rect.top;
-      if (width <= 0 || height <= 0)
+      D3D12_RECT rect = rects[i];
+      if (!ClipRectToView(rect, full_rect))
         continue;
-      allocator_->clear_uav_.clear(rect.left, rect.top, width, height);
+      allocator_->clear_uav_.clear(rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top);
     }
 
     allocator_->clear_uav_.end();
