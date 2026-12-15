@@ -313,7 +313,8 @@ Converter::MapType(llvm::Type *Type) {
       TyMapped = llvm::StructType::get(air.getContext(), Elements);
     }
   } else {
-    TyMapped = Type;
+    // A label or metadata: the module was held to DXIL's types. Never the module's own type, whose context outlives this.
+    TyMapped = llvm::Type::getVoidTy(air.getContext());
   }
 
   type_map_[Type] = TyMapped;
@@ -764,6 +765,9 @@ Converter::TranslateInstruction(llvm::Instruction *Inst) {
     return TranslateCall(*llvm::cast<llvm::CallInst>(Inst));
   case llvm::Instruction::AtomicRMW: {
     auto *OldAtomic = llvm::cast<llvm::AtomicRMWInst>(Inst);
+    // Any other scope is a number of the module's own context.
+    if (OldAtomic->getSyncScopeID() > llvm::SyncScope::System)
+      return unsupported("dxil: atomicrmw with a named sync scope");
     auto Ptr = operand(0);
     if (!Ptr)
       return Ptr.takeError();
@@ -1103,6 +1107,8 @@ Converter::EmitDxilOp(CallInst &Call) {
   case kOpSampleIndex:
     return ctx.resource.sample_index_arg;
   case kOpCoverage:
+    if (!ctx.resource.coverage_mask_arg)
+      return unsupported("dxil: coverage outside a pixel shader");
     return ctx.pso_sample_mask != 0xffffffff ? ir.CreateAnd(ctx.resource.coverage_mask_arg, ctx.pso_sample_mask)
                                              : ctx.resource.coverage_mask_arg;
   case kOpRenderTargetGetSampleCount:
@@ -1119,17 +1125,15 @@ Converter::EmitDxilOp(CallInst &Call) {
         ir.CreateExtractElement(Position, 1ull), {1ull}
     );
   }
-  case kOpEmitStream: {
-    ctx.resource.call_emit();
-    return nullptr;
-  }
-  case kOpEmitThenCutStream: {
-    ctx.resource.call_emit();
-    ctx.resource.call_cut();
-    return nullptr;
-  }
+  case kOpEmitStream:
+  case kOpEmitThenCutStream:
   case kOpCutStream: {
-    ctx.resource.call_cut();
+    if (!ctx.resource.call_emit || !ctx.resource.call_cut)
+      return unsupported("dxil: a stream outside a geometry shader");
+    if (OpId != kOpCutStream)
+      ctx.resource.call_emit();
+    if (OpId != kOpEmitStream)
+      ctx.resource.call_cut();
     return nullptr;
   }
   case kOpGSInstanceID:
@@ -1155,8 +1159,10 @@ Converter::EmitDxilOp(CallInst &Call) {
     return ctx.resource.thread_id_in_patch;
   case kOpDomainLocation: {
     auto Component = asU32(Call.getOperand(1));
-    if (!Component)
-      return unsupported("dxil: non-constant domainLocation component");
+    if (!Component || *Component > 2)
+      return unsupported("dxil: domainLocation component not an immediate 0 to 2");
+    if (!ctx.resource.domain)
+      return unsupported("dxil: domainLocation outside a domain shader");
     return ir.CreateExtractElement(ctx.resource.domain, *Component);
   }
   case kOpStorePatchConstant:
@@ -1851,7 +1857,7 @@ Converter::EmitLoadInput(const CallInst &Call) {
     );
     auto *Value = ir.CreateLoad(ir.getInt32Ty(), Ptr);
     if (Type->getIntegerBitWidth() < 32)
-      return ir.CreateTrunc(Value, Type);
+      return ir.CreateTrunc(Value, MapType(Type));
     if (Type->getIntegerBitWidth() == 32)
       return Value;
     return unsupported("dxil: unsupported loadInput integer width");
@@ -2293,7 +2299,7 @@ Converter::EmitUnary(const CallInst &Call, uint32_t OpId) {
     FPUnOp = AIRBuilder::sin;
     break;
   case kOpTan:
-    FPUnOp = AIRBuilder::sin;
+    FPUnOp = AIRBuilder::tan;
     break;
   case kOpAcos:
     FPUnOp = AIRBuilder::acos;
@@ -2455,6 +2461,14 @@ Converter::EmitIsSpecialFloat(const CallInst &Call, uint32_t OpId) {
   auto Operand = Get(Call.getArgOperand(1));
   if (!Operand)
     return Operand.takeError();
+
+  if ((*Operand)->getType()->isHalfTy()) {
+    if (OpId == kOpIsNormal) {
+      auto *Magnitude = ir.CreateAnd(ir.CreateBitCast(*Operand, ir.getInt16Ty()), 0x7fff);
+      return ir.CreateICmpULT(ir.CreateSub(Magnitude, ir.getInt16(0x0400)), ir.getInt16(0x7800));
+    }
+    Operand = air.CreateConvertToFloat(*Operand);
+  }
 
   switch (OpId) {
   case kOpIsNaN:
@@ -2631,8 +2645,6 @@ Converter::EmitDiscard(const CallInst &Call) {
   auto Cond = Get(Call.getArgOperand(1));
   if (!Cond)
     return Cond.takeError();
-  if (Call.getNextNonDebugInstruction() && !Call.getNextNonDebugInstruction()->isTerminator())
-    return unsupported("dxil: discard is not the last instruction in a basic block");
   auto *DiscardBB = llvm::BasicBlock::Create(air.getContext(), "discard", ctx.function);
   auto *ContinueBB = llvm::BasicBlock::Create(air.getContext(), "continue", ctx.function);
   ir.CreateCondBr(*Cond, DiscardBB, ContinueBB);
@@ -2740,9 +2752,16 @@ Converter::EmitBinaryWithTwoOutputs(const CallInst &Call, uint32_t OpId) {
 
   switch (OpId) {
   case kOpUDiv: {
+    // D3D gives ~0 for both by zero, which LLVM leaves undefined.
+    auto *IsZero = ir.CreateIsNull(*RHS);
+    auto *Divisor = ir.CreateSelect(IsZero, llvm::ConstantInt::get((*RHS)->getType(), 1), *RHS);
+    auto *Ones = llvm::ConstantInt::getAllOnesValue((*LHS)->getType());
     return ir.CreateInsertValue(
-        ir.CreateInsertValue(llvm::PoisonValue::get(MapType(Call.getType())), ir.CreateUDiv(*LHS, *RHS), {0ull}),
-        ir.CreateURem(*LHS, *RHS), {1ull}
+        ir.CreateInsertValue(
+            llvm::PoisonValue::get(MapType(Call.getType())),
+            ir.CreateSelect(IsZero, Ones, ir.CreateUDiv(*LHS, Divisor)), {0ull}
+        ),
+        ir.CreateSelect(IsZero, Ones, ir.CreateURem(*LHS, Divisor)), {1ull}
     );
   }
   case kOpUMul: {
@@ -2900,7 +2919,7 @@ Converter::EmitLoadOutputControlPoint(const CallInst &Call) {
         ir.CreateGEP(registers.ptr_int4->getType()->getNonOpaquePointerElementType(), registers.ptr_int4, RegIdxs);
     auto *Value = ir.CreateLoad(ir.getInt32Ty(), Ptr);
     if (Type->getIntegerBitWidth() < 32)
-      return ir.CreateTrunc(Value, Type);
+      return ir.CreateTrunc(Value, MapType(Type));
     if (Type->getIntegerBitWidth() == 32)
       return Value;
     return unsupported("dxil: unsupported loadInput integer width");
@@ -2957,7 +2976,7 @@ Converter::EmitLoadPatchConstant(const CallInst &Call) {
         ir.CreateGEP(registers.ptr_int4->getType()->getNonOpaquePointerElementType(), registers.ptr_int4, RegIdxs);
     auto *Value = ir.CreateLoad(ir.getInt32Ty(), Ptr);
     if (Type->getIntegerBitWidth() < 32)
-      return ir.CreateTrunc(Value, Type);
+      return ir.CreateTrunc(Value, MapType(Type));
     if (Type->getIntegerBitWidth() == 32)
       return Value;
     return unsupported("dxil: unsupported loadPatchConstant integer width");
