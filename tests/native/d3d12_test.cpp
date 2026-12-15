@@ -5,11 +5,15 @@
 
 #include <directx-native/dxn_shared.h>
 
+#include "../../src/dxmt-native/dxmt_native.h"
+
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <string>
 #include <signal.h>
 #include <spawn.h>
@@ -2985,16 +2989,18 @@ static void write_descriptor(ID3D12Device *device,
   }
 }
 
-// Whether the device refused a handle while `run` ran, which it logs with the
-// reason, and so left every heap as it was.
-template <typename F> static bool refused(F run, const char *reason) {
-  std::string text = logged_while(run);
-  return text.find("descriptor handle") != std::string::npos &&
-         text.find(reason) != std::string::npos;
+// Whether the device refused a handle for `reason` while `run` ran, and so left
+// every heap as it was. Counted, as the device logs only some refusals.
+template <typename F> static bool refused(ID3D12Device *device, F run, uint32_t reason) {
+  uint64_t before = dxmt_d3d12_descriptor_refusals(device, reason);
+  run();
+  return dxmt_d3d12_descriptor_refusals(device, reason) > before;
 }
 
-template <typename F> static bool accepted(F run) {
-  return logged_while(run).find("descriptor handle") == std::string::npos;
+template <typename F> static bool accepted(ID3D12Device *device, F run) {
+  uint64_t before = dxmt_d3d12_descriptor_refusals(device, DXMT_DESCRIPTOR_REFUSAL_ANY);
+  run();
+  return dxmt_d3d12_descriptor_refusals(device, DXMT_DESCRIPTOR_REFUSAL_ANY) == before;
 }
 
 static void test_handle_random(ID3D12Device *device) {
@@ -3004,10 +3010,10 @@ static void test_handle_random(ID3D12Device *device) {
                     D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
                     D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
                     D3D12_DESCRIPTOR_HEAP_TYPE_DSV}) {
-    CHECK(T, refused([&] { write_descriptor(device, type, bad); },
-                     "no live descriptor heap"));
-    CHECK(T, refused([&] { write_descriptor(device, type, zero); },
-                     "no live descriptor heap"));
+    CHECK(T, refused(device, [&] { write_descriptor(device, type, bad); },
+                     DXMT_DESCRIPTOR_REFUSAL_NO_HEAP));
+    CHECK(T, refused(device, [&] { write_descriptor(device, type, zero); },
+                     DXMT_DESCRIPTOR_REFUSAL_NO_HEAP));
   }
   ID3D12DescriptorHeap *heap =
       make_heap(device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 4, true);
@@ -3015,18 +3021,18 @@ static void test_handle_random(ID3D12Device *device) {
   if (!heap)
     return;
   auto start = heap->GetCPUDescriptorHandleForHeapStart();
-  CHECK(T, refused(
+  CHECK(T, refused(device, 
                [&] {
                  device->CopyDescriptorsSimple(
                      1, start, bad, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
                },
-               "no live descriptor heap"));
-  CHECK(T, refused(
+               DXMT_DESCRIPTOR_REFUSAL_NO_HEAP));
+  CHECK(T, refused(device, 
                [&] {
                  device->CopyDescriptorsSimple(
                      1, bad, start, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
                },
-               "no live descriptor heap"));
+               DXMT_DESCRIPTOR_REFUSAL_NO_HEAP));
   heap->Release();
 }
 
@@ -3039,8 +3045,8 @@ static void test_handle_released_heap(ID3D12Device *device) {
       continue;
     auto stale = first->GetCPUDescriptorHandleForHeapStart();
     first->Release();
-    bool gone = refused([&] { write_descriptor(device, kind.type, stale); },
-                        "no live descriptor heap");
+    bool gone = refused(device, [&] { write_descriptor(device, kind.type, stale); },
+                        DXMT_DESCRIPTOR_REFUSAL_NO_HEAP);
     // A heap made in its place, often at the same address, is not named by the
     // released one's handles.
     ID3D12DescriptorHeap *second =
@@ -3051,11 +3057,11 @@ static void test_handle_released_heap(ID3D12Device *device) {
     auto live = second->GetCPUDescriptorHandleForHeapStart();
     bool distinct = live.ptr != stale.ptr;
     bool still_gone =
-        refused([&] { write_descriptor(device, kind.type, at(device, kind.type, stale, 3)); },
-                "no live descriptor heap");
-    bool copy_refused = refused(
+        refused(device, [&] { write_descriptor(device, kind.type, at(device, kind.type, stale, 3)); },
+                DXMT_DESCRIPTOR_REFUSAL_NO_HEAP);
+    bool copy_refused = refused(device, 
         [&] { device->CopyDescriptorsSimple(1, live, stale, kind.type); },
-        "no live descriptor heap");
+        DXMT_DESCRIPTOR_REFUSAL_NO_HEAP);
     printf("[INFO] %s: %s, %s, the next heap's start %s\n", T, kind.name,
            gone ? "refused" : "taken", distinct ? "differs" : "is the same");
     CHECK(T, gone);
@@ -3080,17 +3086,17 @@ static void test_handle_wrong_type(ID3D12Device *device) {
     auto s = sampler->GetCPUDescriptorHandleForHeapStart();
     auto r = rtv->GetCPUDescriptorHandleForHeapStart();
     auto d = dsv->GetCPUDescriptorHandleForHeapStart();
-    const char *other = "descriptor heap of another type";
-    CHECK(T, refused([&] { write_descriptor(device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, s); }, other));
-    CHECK(T, refused([&] { write_descriptor(device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, r); }, other));
-    CHECK(T, refused([&] { write_descriptor(device, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, vc); }, other));
-    CHECK(T, refused([&] { write_descriptor(device, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, d); }, other));
-    CHECK(T, refused([&] { write_descriptor(device, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, v); }, other));
-    CHECK(T, refused([&] { write_descriptor(device, D3D12_DESCRIPTOR_HEAP_TYPE_DSV, s); }, other));
-    CHECK(T, refused([&] { device->CopyDescriptorsSimple(1, v, s, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV); }, other));
-    CHECK(T, refused([&] { device->CopyDescriptorsSimple(1, s, vc, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER); }, other));
-    CHECK(T, refused([&] { device->CopyDescriptorsSimple(1, r, v, D3D12_DESCRIPTOR_HEAP_TYPE_RTV); }, other));
-    CHECK(T, accepted([&] { device->CopyDescriptorsSimple(1, v, vc, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV); }));
+    const uint32_t other = DXMT_DESCRIPTOR_REFUSAL_OTHER_TYPE;
+    CHECK(T, refused(device, [&] { write_descriptor(device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, s); }, other));
+    CHECK(T, refused(device, [&] { write_descriptor(device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, r); }, other));
+    CHECK(T, refused(device, [&] { write_descriptor(device, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, vc); }, other));
+    CHECK(T, refused(device, [&] { write_descriptor(device, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, d); }, other));
+    CHECK(T, refused(device, [&] { write_descriptor(device, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, v); }, other));
+    CHECK(T, refused(device, [&] { write_descriptor(device, D3D12_DESCRIPTOR_HEAP_TYPE_DSV, s); }, other));
+    CHECK(T, refused(device, [&] { device->CopyDescriptorsSimple(1, v, s, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV); }, other));
+    CHECK(T, refused(device, [&] { device->CopyDescriptorsSimple(1, s, vc, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER); }, other));
+    CHECK(T, refused(device, [&] { device->CopyDescriptorsSimple(1, r, v, D3D12_DESCRIPTOR_HEAP_TYPE_RTV); }, other));
+    CHECK(T, accepted(device, [&] { device->CopyDescriptorsSimple(1, v, vc, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV); }));
   }
   for (auto *heap : {view, view_cpu, sampler, rtv, dsv})
     if (heap)
@@ -3105,17 +3111,17 @@ static void test_handle_past_end(ID3D12Device *device) {
     if (!heap)
       continue;
     auto start = heap->GetCPUDescriptorHandleForHeapStart();
-    bool last = accepted([&] { write_descriptor(device, kind.type, at(device, kind.type, start, 3)); });
-    bool one_past = refused([&] { write_descriptor(device, kind.type, at(device, kind.type, start, 4)); },
-                            "past the end");
-    bool far_past = refused([&] { write_descriptor(device, kind.type, at(device, kind.type, start, 0xFFFFF)); },
-                            "past the end");
+    bool last = accepted(device, [&] { write_descriptor(device, kind.type, at(device, kind.type, start, 3)); });
+    bool one_past = refused(device, [&] { write_descriptor(device, kind.type, at(device, kind.type, start, 4)); },
+                            DXMT_DESCRIPTOR_REFUSAL_PAST_END);
+    bool far_past = refused(device, [&] { write_descriptor(device, kind.type, at(device, kind.type, start, 0xFFFFF)); },
+                            DXMT_DESCRIPTOR_REFUSAL_PAST_END);
     // Indices that run out of their field, up or down, change the handle's
     // other bits and so name no heap at all.
-    bool carried = refused([&] { write_descriptor(device, kind.type, at(device, kind.type, start, 1 << 20)); },
-                           "descriptor handle");
-    bool before = refused([&] { write_descriptor(device, kind.type, at(device, kind.type, start, -1)); },
-                          "descriptor handle");
+    bool carried = refused(device, [&] { write_descriptor(device, kind.type, at(device, kind.type, start, 1 << 20)); },
+                           DXMT_DESCRIPTOR_REFUSAL_ANY);
+    bool before = refused(device, [&] { write_descriptor(device, kind.type, at(device, kind.type, start, -1)); },
+                          DXMT_DESCRIPTOR_REFUSAL_ANY);
     printf("[INFO] %s: %s, last %d, one past %d, far past %d, carried %d, before %d\n", T,
            kind.name, last, one_past, far_past, carried, before);
     CHECK(T, last && one_past && far_past && carried && before);
@@ -3132,19 +3138,19 @@ static void test_handle_copy_range(ID3D12Device *device) {
     if (src && dst) {
       auto s = src->GetCPUDescriptorHandleForHeapStart();
       auto d = dst->GetCPUDescriptorHandleForHeapStart();
-      const char *past = "past the end";
-      bool fits = accepted([&] { device->CopyDescriptorsSimple(4, d, at(device, kind.type, s, 4), kind.type); });
-      bool dst_over = refused([&] { device->CopyDescriptorsSimple(5, d, s, kind.type); }, past);
-      bool src_over = refused(
+      const uint32_t past = DXMT_DESCRIPTOR_REFUSAL_PAST_END;
+      bool fits = accepted(device, [&] { device->CopyDescriptorsSimple(4, d, at(device, kind.type, s, 4), kind.type); });
+      bool dst_over = refused(device, [&] { device->CopyDescriptorsSimple(5, d, s, kind.type); }, past);
+      bool src_over = refused(device, 
           [&] { device->CopyDescriptorsSimple(4, d, at(device, kind.type, s, 5), kind.type); }, past);
       UINT four = 4;
       D3D12_CPU_DESCRIPTOR_HANDLE dsts[] = {d, at(device, kind.type, d, 3)};
       UINT dst_sizes[] = {2, 2};
-      bool split_over = refused(
+      bool split_over = refused(device, 
           [&] { device->CopyDescriptors(2, dsts, dst_sizes, 1, &s, &four, kind.type); }, past);
       D3D12_CPU_DESCRIPTOR_HANDLE srcs[] = {s, at(device, kind.type, s, 7)};
       UINT src_sizes[] = {2, 2};
-      bool src_split_over = refused(
+      bool src_split_over = refused(device, 
           [&] { device->CopyDescriptors(1, &d, &four, 2, srcs, src_sizes, kind.type); }, past);
       printf("[INFO] %s: %s, fits %d, dst over %d, src over %d, split over %d, src split over %d\n", T,
              kind.name, fits, dst_over, src_over, split_over, src_split_over);
@@ -3252,7 +3258,7 @@ static void test_handle_whole_heap(ID3D12Device *device) {
     if (!heap)
       continue;
     auto start = heap->GetCPUDescriptorHandleForHeapStart();
-    bool all = accepted([&] {
+    bool all = accepted(device, [&] {
       for (UINT i = 0; i < N; i++)
         write_descriptor(device, kind.type, at(device, kind.type, start, i));
     });
@@ -3262,7 +3268,7 @@ static void test_handle_whole_heap(ID3D12Device *device) {
       std::vector<D3D12_CPU_DESCRIPTOR_HANDLE> ones(N);
       for (UINT i = 0; i < N; i++)
         ones[i] = at(device, kind.type, other->GetCPUDescriptorHandleForHeapStart(), N - 1 - i);
-      copied = accepted([&] {
+      copied = accepted(device, [&] {
         device->CopyDescriptorsSimple(N, other->GetCPUDescriptorHandleForHeapStart(), start, kind.type);
         device->CopyDescriptors(N, ones.data(), nullptr, 1, &start, &N, kind.type);
       });
@@ -3372,11 +3378,11 @@ static void test_handle_32bit_guest(ID3D12Device *device) {
           continue;
         const uint32_t guest = start + i * inc;
         exact = exact && windows.host(guest).ptr == host + (uint64_t)i * inc;
-        written = written && accepted([&] { write_descriptor(device, kind.type, windows.host(guest)); });
+        written = written && accepted(device, [&] { write_descriptor(device, kind.type, windows.host(guest)); });
       }
       const uint32_t past = start + count * inc;
-      bool past_refused = refused([&] { write_descriptor(device, kind.type, windows.host(past)); },
-                                  "descriptor handle");
+      bool past_refused = refused(device, [&] { write_descriptor(device, kind.type, windows.host(past)); },
+                                  DXMT_DESCRIPTOR_REFUSAL_ANY);
       printf("[INFO] %s: %s of %u at 0x%08x, exact %d, written %d, past the end refused %d\n", T,
              kind.name, count, start, exact, written, past_refused);
       CHECK(T, exact && written && past_refused);
@@ -3427,7 +3433,7 @@ static void test_handle_32bit_guest(ID3D12Device *device) {
     bool own = heap && start != old_start;
     bool exact = heap && windows.host(start + 3 * inc).ptr ==
                              heap->GetCPUDescriptorHandleForHeapStart().ptr + 3 * inc;
-    bool written = heap && accepted([&] { write_descriptor(device, kind.type, windows.host(start + 3 * inc)); });
+    bool written = heap && accepted(device, [&] { write_descriptor(device, kind.type, windows.host(start + 3 * inc)); });
     printf("[INFO] %s: %s, next heap at 0x%08x %s, exact %d, written %d\n", T, kind.name, start,
            own ? "in its own window" : "in the closing one", exact, written);
     CHECK(T, own && exact && written);
@@ -3634,6 +3640,364 @@ static void test_write_inverted_box(ID3D12Device *device) {
   tex->Release();
 }
 
+// A queue and one list recording into its own allocator, run once.
+struct OneList {
+  ID3D12CommandQueue *queue = nullptr;
+  ID3D12CommandAllocator *allocator = nullptr;
+  ID3D12GraphicsCommandList *list = nullptr;
+  ID3D12Fence *fence = nullptr;
+
+  explicit OneList(ID3D12Device *device) {
+    D3D12_COMMAND_QUEUE_DESC qd = {D3D12_COMMAND_LIST_TYPE_DIRECT};
+    device->CreateCommandQueue(&qd, __uuidof(ID3D12CommandQueue), (void **)&queue);
+    device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, __uuidof(ID3D12CommandAllocator),
+                                   (void **)&allocator);
+    if (allocator)
+      device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator, nullptr,
+                                __uuidof(ID3D12GraphicsCommandList), (void **)&list);
+    device->CreateFence(0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence), (void **)&fence);
+  }
+
+  ~OneList() {
+    for (IUnknown *object : {(IUnknown *)fence, (IUnknown *)list, (IUnknown *)allocator, (IUnknown *)queue})
+      if (object)
+        object->Release();
+  }
+
+  bool ok() const { return queue && allocator && list && fence; }
+
+  // Closes the list, runs it and waits for the GPU.
+  bool run() {
+    if (FAILED(list->Close()))
+      return false;
+    ID3D12CommandList *lists[] = {list};
+    queue->ExecuteCommandLists(1, lists);
+    queue->Signal(fence, 1);
+    for (int i = 0; i < 500 && fence->GetCompletedValue() < 1; i++)
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    return fence->GetCompletedValue() >= 1;
+  }
+};
+
+static ID3D12Resource *make_buffer(ID3D12Device *device, D3D12_HEAP_TYPE type, UINT64 size,
+                                   D3D12_RESOURCE_FLAGS flags = D3D12_RESOURCE_FLAG_NONE) {
+  D3D12_RESOURCE_DESC bd = {};
+  bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+  bd.Width = size;
+  bd.Height = 1;
+  bd.DepthOrArraySize = 1;
+  bd.MipLevels = 1;
+  bd.SampleDesc.Count = 1;
+  bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+  bd.Flags = flags;
+  D3D12_HEAP_PROPERTIES heap = {type};
+  D3D12_RESOURCE_STATES state = type == D3D12_HEAP_TYPE_UPLOAD     ? D3D12_RESOURCE_STATE_GENERIC_READ
+                                : type == D3D12_HEAP_TYPE_READBACK ? D3D12_RESOURCE_STATE_COPY_DEST
+                                                                   : D3D12_RESOURCE_STATE_COMMON;
+  ID3D12Resource *buffer = nullptr;
+  device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &bd, state, nullptr, __uuidof(ID3D12Resource),
+                                  (void **)&buffer);
+  return buffer;
+}
+
+static ID3D12Resource *make_texture(ID3D12Device *device, DXGI_FORMAT format, D3D12_RESOURCE_FLAGS flags) {
+  D3D12_RESOURCE_DESC td = {};
+  td.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+  td.Width = 64;
+  td.Height = 64;
+  td.DepthOrArraySize = 1;
+  td.MipLevels = 1;
+  td.Format = format;
+  td.SampleDesc.Count = 1;
+  td.Flags = flags;
+  D3D12_HEAP_PROPERTIES heap = {D3D12_HEAP_TYPE_DEFAULT};
+  ID3D12Resource *texture = nullptr;
+  device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                  __uuidof(ID3D12Resource), (void **)&texture);
+  return texture;
+}
+
+// A 256-byte buffer whose words a list leaves in a readback buffer: zeroed from
+// an upload buffer, then changed by `record`.
+template <typename F>
+static bool words_after(ID3D12Device *device, ID3D12Resource *target, F record, std::vector<UINT> &words) {
+  OneList one(device);
+  ID3D12Resource *zeros = make_buffer(device, D3D12_HEAP_TYPE_UPLOAD, 256);
+  ID3D12Resource *back = make_buffer(device, D3D12_HEAP_TYPE_READBACK, 256);
+  bool done = false;
+  void *mapped = nullptr;
+  if (one.ok() && zeros && back && SUCCEEDED(zeros->Map(0, nullptr, &mapped)) && mapped) {
+    memset(mapped, 0, 256);
+    zeros->Unmap(0, nullptr);
+    one.list->CopyBufferRegion(target, 0, zeros, 0, 256);
+    record(one.list);
+    one.list->CopyBufferRegion(back, 0, target, 0, 256);
+    mapped = nullptr;
+    D3D12_RANGE whole = {0, 256};
+    if (one.run() && SUCCEEDED(back->Map(0, &whole, &mapped)) && mapped) {
+      words.assign((const UINT *)mapped, (const UINT *)mapped + 64);
+      back->Unmap(0, nullptr);
+      done = true;
+    }
+  }
+  for (auto *object : {zeros, back})
+    if (object)
+      object->Release();
+  return done;
+}
+
+// WriteBufferImmediate writes four bytes, so a destination needs four bytes of
+// its buffer left and four-byte alignment.
+static void test_write_buffer_immediate_bounds(ID3D12Device *device) {
+  const char *T = "write_buffer_immediate_bounds";
+  ID3D12Resource *buffer = make_buffer(device, D3D12_HEAP_TYPE_DEFAULT, 256);
+  CHECK(T, buffer != nullptr);
+  if (!buffer)
+    return;
+  const D3D12_GPU_VIRTUAL_ADDRESS va = buffer->GetGPUVirtualAddress();
+  const D3D12_WRITEBUFFERIMMEDIATE_PARAMETER params[] = {
+      {va + 252, 0x11111111}, {va + 255, 0x22222222}, {va + 253, 0x33333333}, {va + 2, 0x44444444},
+  };
+  std::vector<UINT> words;
+  bool ran = words_after(device, buffer, [&](ID3D12GraphicsCommandList *list) {
+    ID3D12GraphicsCommandList2 *list2 = nullptr;
+    if (SUCCEEDED(list->QueryInterface(__uuidof(ID3D12GraphicsCommandList2), (void **)&list2)) && list2) {
+      list2->WriteBufferImmediate(4, params, nullptr);
+      list2->Release();
+    }
+  }, words);
+  CHECK(T, ran);
+  if (ran) {
+    UINT changed = 0;
+    for (UINT i = 0; i < 63; i++)
+      changed += words[i] != 0;
+    printf("[INFO] %s: last word 0x%08x, %u other words changed\n", T, words[63], changed);
+    CHECK(T, words[63] == 0x11111111);
+    CHECK(T, changed == 0);
+  }
+  buffer->Release();
+}
+
+// A rect past a buffer view clears only the view, whatever the rect.
+static void test_clear_uav_rect_within_view(ID3D12Device *device) {
+  const char *T = "clear_uav_rect_within_view";
+  ID3D12Resource *buffer =
+      make_buffer(device, D3D12_HEAP_TYPE_DEFAULT, 256, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+  auto *cpu = make_heap(device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1, false);
+  auto *visible = make_heap(device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1, true);
+  CHECK(T, buffer && cpu && visible);
+  if (buffer && cpu && visible) {
+    struct Case {
+      const char *name;
+      bool raw;
+      D3D12_RECT rect;
+    } cases[] = {
+        {"typed, rect over the whole buffer", false, {0, 0, 64, 1}},
+        {"typed, rect from before the buffer", false, {-8, -8, 20, 4}},
+        {"raw, rect over the whole buffer", true, {0, 0, 64, 1}},
+    };
+    for (auto &c : cases) {
+      D3D12_UNORDERED_ACCESS_VIEW_DESC ud = {};
+      ud.Format = c.raw ? DXGI_FORMAT_R32_TYPELESS : DXGI_FORMAT_R32_UINT;
+      ud.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+      ud.Buffer.FirstElement = 16;
+      ud.Buffer.NumElements = 16;
+      ud.Buffer.Flags = c.raw ? D3D12_BUFFER_UAV_FLAG_RAW : D3D12_BUFFER_UAV_FLAG_NONE;
+      device->CreateUnorderedAccessView(buffer, nullptr, &ud, cpu->GetCPUDescriptorHandleForHeapStart());
+      device->CopyDescriptorsSimple(1, visible->GetCPUDescriptorHandleForHeapStart(),
+                                    cpu->GetCPUDescriptorHandleForHeapStart(), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+      std::vector<UINT> words;
+      const UINT value[4] = {7, 7, 7, 7};
+      bool ran = words_after(device, buffer, [&](ID3D12GraphicsCommandList *list) {
+        list->SetDescriptorHeaps(1, &visible);
+        list->ClearUnorderedAccessViewUint(visible->GetGPUDescriptorHandleForHeapStart(),
+                                           cpu->GetCPUDescriptorHandleForHeapStart(), buffer, value, 1, &c.rect);
+      }, words);
+      CHECK(T, ran);
+      if (!ran)
+        continue;
+      UINT outside = 0, inside = 0, first = 64, last = 0;
+      for (UINT i = 0; i < 64; i++) {
+        if (words[i] != 7)
+          continue;
+        first = std::min(first, i);
+        last = i;
+        (i >= 16 && i < 32 ? inside : outside)++;
+      }
+      printf("[INFO] %s: %s, words %u..%u cleared, %u outside the view\n", T, c.name, first, last, outside);
+      CHECK(T, outside == 0);
+      CHECK(T, inside > 0);
+    }
+  }
+  for (IUnknown *object : {(IUnknown *)visible, (IUnknown *)cpu, (IUnknown *)buffer})
+    if (object)
+      object->Release();
+}
+
+// Descriptor tables are recorded as heap addresses, so a heap bound with
+// SetDescriptorHeaps lives until its allocator is reset, released or not.
+static void test_descriptor_heaps_kept_by_list(ID3D12Device *device) {
+  const char *T = "descriptor_heaps_kept_by_list";
+  OneList one(device);
+  auto *views = make_heap(device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 4, true);
+  auto *samplers = make_heap(device, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, 4, true);
+  CHECK(T, one.ok() && views && samplers);
+  if (!one.ok() || !views || !samplers)
+    return;
+  ID3D12DescriptorHeap *heaps[] = {views, samplers};
+  one.list->SetDescriptorHeaps(2, heaps);
+  one.list->SetDescriptorHeaps(2, heaps);
+  auto view = views->GetCPUDescriptorHandleForHeapStart();
+  auto sampler = samplers->GetCPUDescriptorHandleForHeapStart();
+  ULONG views_left = views->Release();
+  ULONG samplers_left = samplers->Release();
+  printf("[INFO] %s: %lu and %lu refs left after the application's release\n", T, (unsigned long)views_left,
+         (unsigned long)samplers_left);
+  CHECK(T, views_left == 1 && samplers_left == 1);
+  CHECK(T, accepted(device, [&] {
+    write_descriptor(device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, view);
+    write_descriptor(device, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, sampler);
+  }));
+  CHECK(T, one.run());
+  CHECK(T, SUCCEEDED(one.allocator->Reset()));
+  CHECK(T, refused(device, [&] { write_descriptor(device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, view); },
+                   DXMT_DESCRIPTOR_REFUSAL_NO_HEAP));
+}
+
+// Every API that takes a CPU descriptor handle beside a live resource, and the
+// list calls that read one, refuse a forged handle; the list still runs.
+static void test_handle_list_and_views(ID3D12Device *device) {
+  const char *T = "descriptor_handle_list_and_views";
+  ID3D12Resource *color = make_texture(
+      device, DXGI_FORMAT_R8G8B8A8_UNORM,
+      D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+  ID3D12Resource *depth = make_texture(device, DXGI_FORMAT_D32_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
+  ID3D12Resource *buffer =
+      make_buffer(device, D3D12_HEAP_TYPE_DEFAULT, 256, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+  auto *rtv = make_heap(device, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, false);
+  auto *sampler = make_heap(device, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, 1, false);
+  auto *visible = make_heap(device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1, true);
+  auto *released = make_heap(device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1, false);
+  OneList one(device);
+  CHECK(T, color && depth && buffer && rtv && sampler && visible && released && one.ok());
+  if (color && depth && buffer && rtv && sampler && visible && released && one.ok()) {
+    auto rtv_start = rtv->GetCPUDescriptorHandleForHeapStart();
+    device->CreateRenderTargetView(color, nullptr, rtv_start);
+    auto stale = released->GetCPUDescriptorHandleForHeapStart();
+    released->Release();
+    released = nullptr;
+    const struct {
+      const char *name;
+      D3D12_CPU_DESCRIPTOR_HANDLE handle;
+    } forged[] = {
+        {"random", {kRandomHandle}},
+        {"zero", {0}},
+        {"released heap", stale},
+        {"sampler heap", sampler->GetCPUDescriptorHandleForHeapStart()},
+        {"past the end", at(device, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, rtv_start, 1)},
+    };
+    auto list = one.list;
+    const float clear[4] = {1, 0, 0, 1};
+    const UINT clear_uint[4] = {1, 1, 1, 1};
+    D3D12_UNORDERED_ACCESS_VIEW_DESC ud = {};
+    ud.Format = DXGI_FORMAT_R32_UINT;
+    ud.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+    ud.Buffer.NumElements = 64;
+    const D3D12_CONSTANT_BUFFER_VIEW_DESC cbv = {buffer->GetGPUVirtualAddress(), 256};
+    const auto gpu = visible->GetGPUDescriptorHandleForHeapStart();
+    list->SetDescriptorHeaps(1, &visible);
+    // OMSetRenderTargets takes a zero handle as an empty slot.
+    const struct {
+      const char *name;
+      std::function<void(D3D12_CPU_DESCRIPTOR_HANDLE)> call;
+      bool zero_is_empty = false;
+    } calls[] = {
+        {"CreateShaderResourceView", [&](auto h) { device->CreateShaderResourceView(color, nullptr, h); }},
+        {"CreateUnorderedAccessView texture",
+         [&](auto h) { device->CreateUnorderedAccessView(color, nullptr, nullptr, h); }},
+        {"CreateUnorderedAccessView buffer", [&](auto h) { device->CreateUnorderedAccessView(buffer, nullptr, &ud, h); }},
+        {"CreateConstantBufferView", [&](auto h) { device->CreateConstantBufferView(&cbv, h); }},
+        {"CreateRenderTargetView", [&](auto h) { device->CreateRenderTargetView(color, nullptr, h); }},
+        {"CreateDepthStencilView", [&](auto h) { device->CreateDepthStencilView(depth, nullptr, h); }},
+        {"OMSetRenderTargets RTV", [&](auto h) { list->OMSetRenderTargets(1, &h, FALSE, nullptr); }, true},
+        {"OMSetRenderTargets DSV", [&](auto h) { list->OMSetRenderTargets(1, &rtv_start, FALSE, &h); }, true},
+        {"ClearRenderTargetView", [&](auto h) { list->ClearRenderTargetView(h, clear, 0, nullptr); }},
+        {"ClearDepthStencilView",
+         [&](auto h) { list->ClearDepthStencilView(h, D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, nullptr); }},
+        {"ClearUnorderedAccessViewUint",
+         [&](auto h) { list->ClearUnorderedAccessViewUint(gpu, h, buffer, clear_uint, 0, nullptr); }},
+        {"ClearUnorderedAccessViewFloat",
+         [&](auto h) { list->ClearUnorderedAccessViewFloat(gpu, h, color, clear, 0, nullptr); }},
+    };
+    for (auto &call : calls) {
+      UINT taken = 0;
+      for (auto &f : forged) {
+        if (call.zero_is_empty && !f.handle.ptr)
+          continue;
+        if (!refused(device, [&] { call.call(f.handle); }, DXMT_DESCRIPTOR_REFUSAL_ANY)) {
+          printf("[INFO] %s: %s took a %s handle\n", T, call.name, f.name);
+          taken++;
+        }
+      }
+      CHECK(T, taken == 0);
+    }
+    bool range_refused = refused(device, [&] { list->OMSetRenderTargets(2, &rtv_start, TRUE, nullptr); },
+                                 DXMT_DESCRIPTOR_REFUSAL_PAST_END);
+    CHECK(T, range_refused);
+    CHECK(T, accepted(device, [&] { list->OMSetRenderTargets(1, &rtv_start, FALSE, nullptr); }));
+    CHECK(T, one.run());
+  }
+  for (IUnknown *object : {(IUnknown *)released, (IUnknown *)visible, (IUnknown *)sampler, (IUnknown *)rtv,
+                           (IUnknown *)buffer, (IUnknown *)depth, (IUnknown *)color})
+    if (object)
+      object->Release();
+}
+
+// One thread makes and releases heaps while another writes and copies through
+// the handles it last saw. Each write lands in a live heap or is refused.
+static void test_handle_heap_released_by_other_thread(ID3D12Device *device) {
+  const char *T = "descriptor_handle_heap_released_by_other_thread";
+  auto *source = make_heap(device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 64, false);
+  CHECK(T, source != nullptr);
+  if (!source)
+    return;
+  write_descriptor(device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, source->GetCPUDescriptorHandleForHeapStart());
+  std::atomic<SIZE_T> published{0};
+  std::atomic<bool> stop{false};
+  const UINT kRounds = 2000;
+  std::thread churn([&] {
+    for (UINT i = 0; i < kRounds; i++) {
+      auto *heap = make_heap(device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 64, i & 1);
+      if (!heap)
+        continue;
+      published = heap->GetCPUDescriptorHandleForHeapStart().ptr;
+      std::this_thread::yield();
+      heap->Release();
+    }
+    stop = true;
+  });
+  const uint64_t before = dxmt_d3d12_descriptor_refusals(device, DXMT_DESCRIPTOR_REFUSAL_ANY);
+  UINT writes = 0;
+  while (!stop) {
+    D3D12_CPU_DESCRIPTOR_HANDLE h = {published.load()};
+    if (!h.ptr)
+      continue;
+    write_descriptor(device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, at(device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, h, 63));
+    device->CopyDescriptorsSimple(64, h, source->GetCPUDescriptorHandleForHeapStart(),
+                                  D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    writes += 2;
+  }
+  churn.join();
+  const uint64_t refusals = dxmt_d3d12_descriptor_refusals(device, DXMT_DESCRIPTOR_REFUSAL_ANY) - before;
+  printf("[INFO] %s: %u writes and copies over %u heaps, %llu refused\n", T, writes, kRounds,
+         (unsigned long long)refusals);
+  CHECK(T, writes > 0);
+  CHECK(T, refused(device, [&] {
+    write_descriptor(device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, {published.load()});
+  }, DXMT_DESCRIPTOR_REFUSAL_NO_HEAP));
+  source->Release();
+}
+
 struct IsolatedTest {
   const char *name;
   void (*run)(ID3D12Device *);
@@ -3650,6 +4014,11 @@ static const IsolatedTest kIsolatedTests[] = {
     {"root_signature_blob", test_root_signature_blob},
     {"list_after_allocator_reset", test_list_after_allocator_reset},
     {"write_inverted_box", test_write_inverted_box},
+    {"write_buffer_immediate_bounds", test_write_buffer_immediate_bounds},
+    {"clear_uav_rect_within_view", test_clear_uav_rect_within_view},
+    {"descriptor_heaps_kept_by_list", test_descriptor_heaps_kept_by_list},
+    {"descriptor_handle_list_and_views", test_handle_list_and_views},
+    {"descriptor_handle_heap_released_by_other_thread", test_handle_heap_released_by_other_thread},
 };
 
 // Runs `test` in a copy of this program, `--only <name>`, and takes its counts

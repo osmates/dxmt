@@ -178,12 +178,27 @@ to one:
   released heap and into the heap made after it (whose start must differ), a
   handle of another heap type, an index one past the end, far past it, run
   out of its field upward and below 0, and copies whose destination or
-  source range, whole or split, runs past its heap. Each is refused with a
-  logged reason and changes nothing; on a build that decodes a pointer from
-  the handle they crash or write outside the heap. Ordinary handle
-  arithmetic still reaches every index of a 4096-descriptor heap, copies of
-  the whole heap go through, and a UAV at the last index of a CPU-only heap,
-  copied to a shader-visible heap's last index, clears its buffer;
+  source range, whole or split, runs past its heap. Each is refused and
+  changes nothing. The test reads the device's refusal counts through
+  `dxmt_d3d12_descriptor_refusals`, by reason, as the log holds only the
+  first 32 refusals. On a build that decodes a pointer from the handle these
+  crash or write outside the heap. Ordinary handle arithmetic still reaches
+  every index of a 4096-descriptor heap, copies of the whole heap go
+  through, and a UAV at the last index of a CPU-only heap, copied to a
+  shader-visible heap's last index, clears its buffer;
+- the same forged handles (a random value, 0, a released heap's, a sampler
+  heap's, one past an RTV heap's end) beside live resources: the
+  `CreateShaderResourceView`, `CreateUnorderedAccessView` (texture and
+  buffer), `CreateConstantBufferView`, `CreateRenderTargetView` and
+  `CreateDepthStencilView` of a resource, and a list's
+  `OMSetRenderTargets` (render target and depth slots, where 0 is an empty
+  slot), `ClearRenderTargetView`, `ClearDepthStencilView` and both
+  `ClearUnorderedAccessView` calls refuse each one, a single-handle range of
+  two render targets from a one-descriptor heap is refused, and the list
+  still runs;
+- heaps made and released on one thread while another writes and copies
+  descriptors through the start it last saw: each write lands in a live
+  heap or is refused, and none crashes;
 - the same handles as an x86 guest driver holds them in a 32-bit SIZE_T: it
   gives each heap start a window of the heap's size in a 32-bit number
   space, first fit in 64 KiB granules, and translates by the window's
@@ -198,6 +213,9 @@ to one:
   window cases: 10 of the 48 heaps shared a window, as heaps 128 bytes
   apart got starts 16 apart, and every heap made after a release took the
   released one's start and so its closing window;
+- heaps bound with `SetDescriptorHeaps` outlive the application's release
+  until the list's allocator is reset, binding twice keeps one reference,
+  and the heap's handles are refused after the reset;
 - a root signature the application built: 64 DWORDs of root cost make one,
   65 constants or 33 root UAVs do not, nor a container a byte longer than
   the length passed with it, and a root parameters offset past the blob's
@@ -206,10 +224,19 @@ to one:
 - a list executed after its allocator was reset is skipped, and runs again
   once reset onto the allocator;
 - WriteToSubresource with a box whose right or bottom edge comes before its
-  left or top returns E_INVALIDARG and leaves the texture as it was.
+  left or top returns E_INVALIDARG and leaves the texture as it was;
+- `WriteBufferImmediate` into a 256-byte buffer: the last aligned word is
+  written, while destinations 3 bytes from the end, 1 byte into the last
+  word and 2 bytes in from the start are skipped. Without the check the
+  last word reads 0x33333311 and two other words change;
+- `ClearUnorderedAccessViewUint` on a view of words 16 to 31, typed and
+  raw, with a rect over the whole buffer and one starting before it: only
+  the view's words are cleared. Without the clip the clear covers words 0
+  to 63, or 0 to 19.
 
-The handle, root signature, allocator and inverted box cases run each in a
-process of their own (`d3d12_test --only <name>`), so one that crashes the library counts as a
+The handle, heap, root signature, allocator, box, `WriteBufferImmediate`
+and clear cases run each in a process of their own
+(`d3d12_test --only <name>`), so one that crashes the library counts as a
 failure and the rest still run.
 
 Its DXIL shaders are compiled offline with dxc and embedded (`shaders_dxil.h`,
