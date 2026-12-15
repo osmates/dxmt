@@ -61,9 +61,10 @@ Two threads at once set, read back and drop private data on one texture and
 on the DXGI device, each under GUIDs of its own, and every read gives what
 its thread wrote; with an unlocked store this aborts on a corrupt heap.
 `ID3D11Multithread::Enter`, nested or not, keeps another thread's count of
-200000 increments whole; a thread waiting 200 ms for another's Enter
-spends no measurable CPU on it, and its own Leave without an Enter is
-ignored rather than letting it in early, as the spinning lock did.
+200000 increments whole, whether or not `SetMultithreadProtected` asked for
+it; a thread waiting 200 ms for another's Enter spends no measurable CPU on
+it, and neither its own Leave without an Enter nor a change of the protection
+lets it in early.
 
 Tests that can take the process down run in a process of their own on macOS,
 listed in `kIsolatedTests`; `./d3d11_test --only <name>` runs one.  They cover:
@@ -83,6 +84,15 @@ listed in `kIsolatedTests`; `./d3d11_test --only <name>` runs one.  They cover:
 - textures made in large numbers, or after others were freed, which take their
   own data or zeros
 - updates above 4 GiB, the largest only with `DXMT_TEST_LARGE=1`
+- registers between stages, render targets, hull shader forks and tessellation
+  factors up to and past D3D11's limits
+- copies between formats of one family and of two, between blocks and texels,
+  and of more than the destination has room for
+- one immediate and one deferred context used from four threads each, with
+  `SetMultithreadProtected` never called
+- four deferred contexts that need variants of one shader at once
+- a command list finished with sixteen queries begun and not ended
+- a device released after a thread ended inside `ID3D11Multithread::Enter`
 
 Shaders are compiled offline with fxc (SM 5.0), or with `D3DCompile` of
 Windows' `d3dcompiler_47.dll`, which fxc uses, and embedded as DXBC

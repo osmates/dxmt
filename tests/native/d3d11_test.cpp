@@ -2046,13 +2046,15 @@ thread_cpu_ms() {
 }
 
 /* ID3D11Multithread::Enter excludes another thread, nested or not, sleeps
- * while it waits, and ignores a Leave from a thread that did not enter. */
+ * while it waits, and ignores a Leave from a thread that did not enter,
+ * whether or not protection was asked for. */
 static void
-test_multithread_enter(Ctx &c) {
-  const char *T = "multithread_enter";
+test_multithread_enter(Ctx &c, BOOL protect) {
+  const char *T = protect ? "multithread_enter" : "multithread_enter.unprotected";
   Com<ID3D11Multithread> mt;
   CHECK_HR(T, c.device->QueryInterface(__uuidof(ID3D11Multithread), (void **)&mt));
-  const BOOL was = mt->SetMultithreadProtected(TRUE);
+  const BOOL was = mt->SetMultithreadProtected(protect);
+  CHECK(T, mt->GetMultithreadProtected() == protect);
 
   long shared = 0;
   auto count = [&] {
@@ -2083,6 +2085,8 @@ test_multithread_enter(Ctx &c) {
     while (stage.load() < 1)
       std::this_thread::yield();
     mt->Leave();
+    CHECK(T, mt->SetMultithreadProtected(!protect) == protect);
+    CHECK(T, mt->GetMultithreadProtected() == !protect);
     stage = 2;
     const double cpu = thread_cpu_ms();
     const auto start = std::chrono::steady_clock::now();
@@ -3255,9 +3259,9 @@ test_program_blocks() {
       {"default", tokens({dflt, kMoveColor, kReturn})},
       {"endswitch", tokens({endswitch, kMoveColor, kReturn})},
       {"case_after_switch", tokens({switch_one, dflt, brk, endswitch, case_one, kMoveColor, kReturn})},
-      {"fork_count", tokens({{0x020000aa, 3}, kMoveColor, kReturn})},
+      {"fork_count", tokens({{0x02000099, 3}, kMoveColor, kReturn})},
       {"fork_count_in_loop",
-       tokens({kMoveColor, kReturn, {0x01000073}, label, kReturn, loop, {0x020000aa, 3}, endloop, kReturn})},
+       tokens({kMoveColor, kReturn, {0x01000073}, label, kReturn, loop, {0x02000099, 3}, endloop, kReturn})},
   };
   // A block converted wrong can loop forever on the GPU, which every other process then waits for.
   const bool draw = getenv("DXMT_TEST_DRAW_BLOCKS");
@@ -3407,6 +3411,17 @@ test_new_textures_zeroed() {
     Com<ID3D11Texture2D> fresh;
     CHECK_HR(T, c.device->CreateTexture2D(&desc, nullptr, &fresh));
     CHECK(T, readback_tex2d(c, fresh, 0, 4) == zeros);
+
+    desc.Usage = D3D11_USAGE_STAGING;
+    desc.BindFlags = 0;
+    desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    { Com<ID3D11Texture2D> filled; CHECK_HR(T, c.device->CreateTexture2D(&desc, &data, &filled)); }
+    Com<ID3D11Texture2D> staging;
+    D3D11_MAPPED_SUBRESOURCE map = {};
+    CHECK_HR(T, c.device->CreateTexture2D(&desc, nullptr, &staging));
+    CHECK_HR(T, c.ctx->Map(staging, 0, D3D11_MAP_READ, 0, &map));
+    CHECK(T, !memcmp(map.pData, zeros.data(), zeros.size()));
+    c.ctx->Unmap(staging, 0);
   }
 }
 
@@ -3470,6 +3485,373 @@ test_update_sizes() {
   CHECK(T, image.size() == 1024 && !memcmp(image.data(), row.data(), image.size()));
 }
 
+/* Registers past the last one between stages, and past the last render target. */
+static void
+test_signature_registers() {
+  const char *T = "signature_registers";
+  Ctx c;
+  if (!create_device(c))
+    return;
+  struct {
+    const char *name;
+    std::vector<uint32_t> body;
+    bool made;
+  } pixel[] = {
+      {"target_7", tokens({{0x03000065, 0x001020f2, 7}, kDeclareColor, kMoveColor, kReturn}), true},
+      {"target_8", tokens({{0x03000065, 0x001020f2, 8}, kDeclareColor, kMoveColor, kReturn}), false},
+      {"target_far", tokens({{0x03000065, 0x001020f2, 0x10000000}, kDeclareColor, kMoveColor, kReturn}), false},
+      {"target_wraps", tokens({{0x03000065, 0x001020f2, ~0u}, kDeclareColor, kMoveColor, kReturn}), false},
+      {"target_indexed", tokens({{0x04000065, 0x005020f2, 0, 0x0010000a, 0}, kDeclareColor, kMoveColor, kReturn}), false},
+      {"target_no_index", tokens({{0x02000065, 0x000020f2}, kDeclareColor, kMoveColor, kReturn}), false},
+      {"input_31", tokens({{0x03001062, 0x001010f2, 31}, kDeclareColor, kMoveColor, kReturn}), true},
+      {"input_32", tokens({{0x03001062, 0x001010f2, 32}, kDeclareColor, kMoveColor, kReturn}), false},
+      {"depth", tokens({{0x02000065, 0x0000c001}, kDeclareColor, {0x04000036, 0x0000c001, 0x00004001, 0x3f000000},
+                        kMoveColor, kReturn}), true},
+      {"coverage", tokens({{0x02000065, 0x0000f000}, kDeclareColor, {0x04000036, 0x0000f001, 0x00004001, 1},
+                           kMoveColor, kReturn}), true},
+      {"stencil", tokens({{0x02000065, 0x00029001}, kDeclareColor, {0x04000036, 0x00029001, 0x00004001, 1},
+                          kMoveColor, kReturn}), true},
+  };
+  for (auto &p : pixel) {
+    auto shader = pixel_program({p.body});
+    CHECK((std::string(T) + "." + p.name).c_str(), pixel_shader_made(c, shader) == p.made);
+  }
+  for (uint32_t reg : {31u, 32u, 0x10000000u, ~0u}) {
+    Com<ID3D11VertexShader> in, out;
+    auto input = EditedShader(dxbc_vs_pass, sizeof(dxbc_vs_pass)).declare({0x0300005f, 0x001010f2, reg});
+    auto output = EditedShader(dxbc_vs_pass, sizeof(dxbc_vs_pass)).declare({0x03000065, 0x001020f2, reg});
+    std::string name = std::string(T) + ".vertex_" + std::to_string(reg);
+    CHECK(name.c_str(), SUCCEEDED(c.device->CreateVertexShader(input.bytes.data(), input.bytes.size(), nullptr, &in)) == (reg < 32));
+    CHECK(name.c_str(), SUCCEEDED(c.device->CreateVertexShader(output.bytes.data(), output.bytes.size(), nullptr, &out)) == (reg < 32));
+  }
+  for (uint32_t reg : {31u, 32u, 0x10000000u, ~0u}) {
+    EditedShader shader(dxbc_ps_color, sizeof(dxbc_ps_color));
+    shader.at(shader.chunk_at(1) + 8 + 8 + 2 * 24 + 16) = reg; /* the last input's register */
+    CHECK((std::string(T) + ".signature_" + std::to_string(reg)).c_str(), pixel_shader_made(c, shader) == (reg < 32 || reg == ~0u));
+  }
+}
+
+/* A hull shader's thread counts and tessellation factor. */
+static void
+test_hull_limits() {
+  const char *T = "hull_limits";
+  alarm(30);
+  Ctx c;
+  if (!create_device(c))
+    return;
+  auto made = [&](std::vector<uint32_t> after_fork, float factor) {
+    EditedShader shader(dxbc_hs_tri, sizeof(dxbc_hs_tri));
+    size_t i = shader.chunk + 16;
+    while (shader.at(i) != 0x01000073) { /* hs_fork_phase */
+      if ((shader.at(i) & 0x7ff) == 0x98 && factor) /* dcl_hs_max_tessfactor */
+        memcpy(&shader.at(i + 4), &factor, 4);
+      i += (shader.at(i) >> 24 & 0x7f) * 4;
+    }
+    i += 4;
+    uint32_t *first = &shader.at(shader.chunk + 16), *fork = &shader.at(i);
+    uint32_t *end = fork + (shader.chunk + 8 + shader.at(shader.chunk + 4) - i) / 4;
+    std::vector<uint32_t> before(first, fork), after(fork, end);
+    if (!after_fork.empty() && after[0] == 0x02000099)
+      after.erase(after.begin(), after.begin() + 2);
+    shader.program(tokens({before, after_fork, after}));
+    Com<ID3D11HullShader> hs;
+    return SUCCEEDED(c.device->CreateHullShader(shader.bytes.data(), shader.bytes.size(), nullptr, &hs));
+  };
+  CHECK(T, made({}, 0));
+  CHECK("hull_limits.forks_32", made({0x02000099, 32}, 0));
+  CHECK("hull_limits.forks_33", !made({0x02000099, 33}, 0));
+  CHECK("hull_limits.forks_wrap", !made({0x02000099, 0x80000001}, 0));
+  CHECK("hull_limits.factor_64", made({}, 64));
+  for (float factor : {0.5f, -1.0f, 1e30f, HUGE_VALF, NAN})
+    CHECK("hull_limits.factor", made({}, factor));
+}
+
+/* One context used from several threads, with protection never asked for. */
+static void
+test_context_threads() {
+  const char *T = "context_threads";
+  Ctx c;
+  if (!create_device(c))
+    return;
+  D3D11_BUFFER_DESC bd = {256, D3D11_USAGE_DYNAMIC, D3D11_BIND_CONSTANT_BUFFER, D3D11_CPU_ACCESS_WRITE, 0, 0};
+  Com<ID3D11Buffer> dynamic, from, to;
+  CHECK_HR(T, c.device->CreateBuffer(&bd, nullptr, &dynamic));
+  bd = {256, D3D11_USAGE_DEFAULT, D3D11_BIND_VERTEX_BUFFER, 0, 0, 0};
+  CHECK_HR(T, c.device->CreateBuffer(&bd, nullptr, &from));
+  CHECK_HR(T, c.device->CreateBuffer(&bd, nullptr, &to));
+  D3D11_QUERY_DESC qd = {D3D11_QUERY_EVENT, 0};
+  Com<ID3D11Query> event, occlusion;
+  CHECK_HR(T, c.device->CreateQuery(&qd, &event));
+  qd.Query = D3D11_QUERY_OCCLUSION;
+  CHECK_HR(T, c.device->CreateQuery(&qd, &occlusion));
+
+  std::atomic<int> bad{0};
+  auto use = [&](ID3D11DeviceContext *ctx, bool deferred) {
+    for (int i = 0; i < 2000; i++) {
+      D3D11_MAPPED_SUBRESOURCE map = {};
+      bad += FAILED(ctx->Map(dynamic, 0, D3D11_MAP_WRITE_DISCARD, 0, &map)) || !map.pData;
+      ctx->Unmap(dynamic, 0);
+      ctx->CSSetConstantBuffers(i & 7, 1, &dynamic);
+      ctx->CopyResource(to, from);
+      if (deferred) {
+        if (i % 64 == 63) {
+          Com<ID3D11CommandList> list;
+          bad += FAILED(ctx->FinishCommandList(FALSE, &list));
+        }
+        continue;
+      }
+      ctx->Begin(occlusion);
+      ctx->End(occlusion);
+      ctx->End(event);
+      // Another thread's Begin may have reopened it.
+      UINT64 samples;
+      BOOL done;
+      ctx->GetData(occlusion, &samples, sizeof(samples), 0);
+      ctx->GetData(event, &done, sizeof(done), 0);
+      if (i % 64 == 63)
+        ctx->Flush();
+    }
+  };
+  Com<ID3D11DeviceContext> recorder;
+  CHECK_HR(T, c.device->CreateDeferredContext(0, &recorder));
+  for (ID3D11DeviceContext *ctx : {c.ctx.p, recorder.p}) {
+    std::vector<std::thread> threads;
+    for (int i = 0; i < 4; i++)
+      threads.emplace_back(use, ctx, ctx == recorder.p);
+    for (auto &thread : threads)
+      thread.join();
+  }
+  CHECK(T, bad.load() == 0, emit("[INFO] %s: %d failed calls", T, bad.load()));
+  auto img = draw_and_read(
+      c, 16, 16, kQuadFull, 6, dxbc_vs_pass, sizeof(dxbc_vs_pass), dxbc_ps_color, sizeof(dxbc_ps_color)
+  );
+  CHECK(T, img.size() == 16 * 16 * 4);
+}
+
+/* Deferred contexts on their own threads that each need a shader's variants. */
+static void
+test_variant_threads() {
+  const char *T = "variant_threads";
+  Ctx c;
+  if (!create_device(c))
+    return;
+  EditedShader coverage = pixel_program({kDeclareColor, {0x02000065, 0x0000f000}, {0x04000036, 0x0000f001, 0x00004001, 1},
+                                         kMoveColor, kReturn});
+  std::atomic<int> bad{0};
+  auto record = [&](uint32_t thread) {
+    Com<ID3D11DeviceContext> ctx;
+    Com<ID3D11CommandList> list;
+    Com<ID3D11VertexShader> vs;
+    Com<ID3D11PixelShader> ps;
+    Com<ID3D11InputLayout> layout;
+    Com<ID3D11Texture2D> rt;
+    Com<ID3D11RenderTargetView> rtv;
+    D3D11_TEXTURE2D_DESC td = {16, 16, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, {1, 0}, D3D11_USAGE_DEFAULT,
+                               D3D11_BIND_RENDER_TARGET, 0, 0};
+    if (FAILED(c.device->CreateDeferredContext(0, &ctx)) ||
+        FAILED(c.device->CreateVertexShader(dxbc_vs_pass, sizeof(dxbc_vs_pass), nullptr, &vs)) ||
+        FAILED(c.device->CreateInputLayout(kLayout, 3, dxbc_vs_pass, sizeof(dxbc_vs_pass), &layout)) ||
+        FAILED(c.device->CreatePixelShader(coverage.bytes.data(), coverage.bytes.size(), nullptr, &ps)) ||
+        FAILED(c.device->CreateTexture2D(&td, nullptr, &rt)) ||
+        FAILED(c.device->CreateRenderTargetView(rt, nullptr, &rtv))) {
+      bad++;
+      return;
+    }
+    D3D11_VIEWPORT vp = {0, 0, 16, 16, 0, 1};
+    ctx->RSSetViewports(1, &vp);
+    ctx->OMSetRenderTargets(1, &rtv, nullptr);
+    ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    ctx->IASetInputLayout(layout);
+    ctx->VSSetShader(vs, nullptr, 0);
+    ctx->PSSetShader(ps, nullptr, 0);
+    for (uint32_t i = 0; i < 64; i++) {
+      ctx->OMSetBlendState(nullptr, nullptr, 0xff000000u | (i + thread % 2 * 32));
+      ctx->Draw(3, 0);
+    }
+    bad += FAILED(ctx->FinishCommandList(FALSE, &list));
+  };
+  std::vector<std::thread> threads;
+  for (uint32_t i = 0; i < 4; i++)
+    threads.emplace_back(record, i);
+  for (auto &thread : threads)
+    thread.join();
+  CHECK(T, bad.load() == 0);
+}
+
+/* A command list finished with queries begun and not ended. */
+static void
+test_command_list_open_queries() {
+  const char *T = "command_list_open_queries";
+  Ctx c;
+  if (!create_device(c))
+    return;
+  Com<ID3D11DeviceContext> recorder;
+  CHECK_HR(T, c.device->CreateDeferredContext(0, &recorder));
+  D3D11_QUERY_DESC qd = {D3D11_QUERY_OCCLUSION, 0};
+  Com<ID3D11Query> queries[16];
+  for (auto &query : queries) {
+    CHECK_HR(T, c.device->CreateQuery(&qd, &query));
+    recorder->Begin(query);
+  }
+  Com<ID3D11CommandList> list;
+  CHECK_HR(T, recorder->FinishCommandList(FALSE, &list));
+  c.ctx->ExecuteCommandList(list, FALSE);
+  c.ctx->Flush();
+  for (auto &query : queries) {
+    UINT64 samples = 1;
+    HRESULT hr;
+    while ((hr = c.ctx->GetData(query, &samples, sizeof(samples), 0)) == S_FALSE)
+      std::this_thread::yield();
+    CHECK(T, hr == S_OK && samples == 0);
+  }
+}
+
+/* A thread that ends inside Enter doesn't hold up the device's release. */
+static void
+test_enter_kept() {
+  const char *T = "enter_kept";
+  alarm(30);
+  Sentinel sentinel;
+  Ctx own;
+  if (!create_watched_device(own, sentinel))
+    return;
+  std::thread([&] {
+    Com<ID3D11Multithread> mt;
+    own.device->QueryInterface(__uuidof(ID3D11Multithread), (void **)&mt);
+    mt->Enter();
+  }).join();
+  drop_device(own);
+  CHECK(T, !sentinel.device_alive());
+}
+
+/* What CopySubresourceRegion changes of a zeroed texture, if anything. */
+static bool
+copy_changes(
+    Ctx &c, const D3D11_TEXTURE2D_DESC &from, const D3D11_TEXTURE2D_DESC &to, const D3D11_BOX *box = nullptr, UINT x = 0,
+    UINT y = 0
+) {
+  std::vector<uint8_t> ones(64 * 64 * 16, 0x01);
+  D3D11_SUBRESOURCE_DATA init = {ones.data(), 64 * 16, 0};
+  auto filled = from, empty = to;
+  filled.CPUAccessFlags = filled.Usage == D3D11_USAGE_STAGING ? D3D11_CPU_ACCESS_WRITE : 0;
+  empty.CPUAccessFlags = empty.Usage == D3D11_USAGE_STAGING ? D3D11_CPU_ACCESS_READ : 0;
+  Com<ID3D11Texture2D> src, dst, read;
+  if (FAILED(c.device->CreateTexture2D(&filled, &init, &src)) || FAILED(c.device->CreateTexture2D(&empty, nullptr, &dst))) {
+    emit("[FAIL] copy_changes: no texture of format %u or %u", from.Format, to.Format);
+    g_fails++;
+    return false;
+  }
+  c.ctx->CopySubresourceRegion(dst, 0, x, y, 0, src, 0, box);
+  if (to.Usage != D3D11_USAGE_STAGING) {
+    empty.Usage = D3D11_USAGE_STAGING;
+    empty.BindFlags = 0;
+    empty.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    if (FAILED(c.device->CreateTexture2D(&empty, nullptr, &read)))
+      return false;
+    c.ctx->CopyResource(read, dst);
+  } else {
+    read.p = dst.p;
+    read->AddRef();
+  }
+  D3D11_MAPPED_SUBRESOURCE map = {};
+  if (FAILED(c.ctx->Map(read, 0, D3D11_MAP_READ, 0, &map)))
+    return false;
+  bool changed = false;
+  for (uint32_t i = 0; i < map.DepthPitch; i++)
+    changed |= ((uint8_t *)map.pData)[i] != 0;
+  c.ctx->Unmap(read, 0);
+  return changed;
+}
+
+/* Copies between formats that aren't of one family, and of more blocks or
+ * texels than the destination has, change nothing. */
+static void
+test_copy_formats() {
+  const char *T = "copy_formats";
+  Ctx c;
+  if (!create_device(c))
+    return;
+  auto texture = [](DXGI_FORMAT format, D3D11_USAGE usage, UINT size = 16, UINT bind = D3D11_BIND_SHADER_RESOURCE) {
+    return D3D11_TEXTURE2D_DESC{size, size, 1, 1, format, {1, 0}, usage, usage == D3D11_USAGE_STAGING ? 0 : bind, 0, 0};
+  };
+  struct {
+    const char *name;
+    DXGI_FORMAT from, to;
+    bool copied;
+  } formats[] = {
+      {"rgba8_srgb", DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, true},
+      {"rgba8_uint", DXGI_FORMAT_R8G8B8A8_TYPELESS, DXGI_FORMAT_R8G8B8A8_UINT, true},
+      {"r32_float_uint", DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_UINT, true},
+      {"bgra8_typeless", DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_TYPELESS, true},
+      {"bc1_srgb", DXGI_FORMAT_BC1_UNORM, DXGI_FORMAT_BC1_UNORM_SRGB, true},
+      {"bc7_typeless", DXGI_FORMAT_BC7_UNORM, DXGI_FORMAT_BC7_TYPELESS, true},
+      {"rgba8_bgra8", DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM, false},
+      {"rgba8_r32", DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R32_FLOAT, false},
+      {"r8_rgba32", DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R32G32B32A32_FLOAT, false},
+      {"rgba32_r8", DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_R8_UNORM, false},
+      {"bc1_bc4", DXGI_FORMAT_BC1_UNORM, DXGI_FORMAT_BC4_UNORM, false},
+      {"bc1_bc3", DXGI_FORMAT_BC1_UNORM, DXGI_FORMAT_BC3_UNORM, false},
+  };
+  for (auto &f : formats)
+    for (auto [from, to, kinds] : {std::tuple(D3D11_USAGE_STAGING, D3D11_USAGE_STAGING, "staging_staging"),
+                                   std::tuple(D3D11_USAGE_STAGING, D3D11_USAGE_DEFAULT, "staging_default"),
+                                   std::tuple(D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING, "default_staging"),
+                                   std::tuple(D3D11_USAGE_DEFAULT, D3D11_USAGE_DEFAULT, "default_default")})
+      CHECK(
+          (std::string(T) + "." + f.name + "." + kinds).c_str(),
+          copy_changes(c, texture(f.from, from), texture(f.to, to)) == f.copied
+      );
+
+  const auto bc1 = texture(DXGI_FORMAT_BC1_UNORM, D3D11_USAGE_STAGING), bc1_gpu = texture(DXGI_FORMAT_BC1_UNORM, D3D11_USAGE_DEFAULT),
+             bc3 = texture(DXGI_FORMAT_BC3_UNORM, D3D11_USAGE_DEFAULT);
+  const D3D11_BOX blocks_4 = {0, 0, 0, 16, 16, 1}, blocks_2 = {0, 0, 0, 8, 8, 1}, off_block = {2, 0, 0, 6, 4, 1},
+                  part_of_block = {0, 0, 0, 5, 4, 1}, texels_2 = {0, 0, 0, 2, 2, 1};
+  for (auto usage : {D3D11_USAGE_STAGING, D3D11_USAGE_DEFAULT}) {
+    const auto from = usage == D3D11_USAGE_STAGING ? bc1 : bc1_gpu;
+    const auto rg32 = [&](UINT size, D3D11_USAGE to = D3D11_USAGE_DEFAULT) { return texture(DXGI_FORMAT_R32G32_UINT, to, size); };
+    CHECK("copy_formats.blocks_to_texels", copy_changes(c, from, rg32(4)));
+    CHECK("copy_formats.blocks_to_texels_at", copy_changes(c, from, rg32(4), &blocks_2, 2, 2));
+    CHECK("copy_formats.blocks_past_texels", !copy_changes(c, from, rg32(2)));
+    CHECK("copy_formats.blocks_past_texels_at", !copy_changes(c, from, rg32(4), &blocks_2, 3, 0));
+    CHECK("copy_formats.blocks_past_texels_at", !copy_changes(c, from, rg32(4), &blocks_4, 0, 1));
+    CHECK("copy_formats.blocks_off_block", !copy_changes(c, from, rg32(4), &off_block));
+    CHECK("copy_formats.part_of_block", !copy_changes(c, from, rg32(4), &part_of_block));
+    CHECK("copy_formats.blocks_of_other_size", !copy_changes(c, from, texture(DXGI_FORMAT_R32G32B32A32_UINT, D3D11_USAGE_DEFAULT, 4)));
+    CHECK("copy_formats.texels_to_blocks", copy_changes(c, rg32(4, usage), bc1_gpu));
+    CHECK("copy_formats.texels_to_blocks_at", copy_changes(c, rg32(4, usage), bc1_gpu, &texels_2, 8, 8));
+    CHECK("copy_formats.texels_past_blocks", !copy_changes(c, rg32(5, usage), bc1_gpu));
+    CHECK("copy_formats.texels_past_blocks_at", !copy_changes(c, rg32(4, usage), bc1_gpu, &texels_2, 12, 0));
+    CHECK("copy_formats.texels_off_block", !copy_changes(c, rg32(4, usage), bc1_gpu, &texels_2, 2, 0));
+    CHECK("copy_formats.texels_of_other_size", !copy_changes(c, rg32(4, usage), bc3));
+  }
+
+  for (auto [from, to] : {std::pair(DXGI_FORMAT_R24G8_TYPELESS, DXGI_FORMAT_R24G8_TYPELESS),
+                          std::pair(DXGI_FORMAT_R32G8X24_TYPELESS, DXGI_FORMAT_R32G8X24_TYPELESS)}) {
+    auto ds = [&](DXGI_FORMAT format, D3D11_USAGE usage, UINT size = 16) {
+      return texture(format, usage, size, D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_SHADER_RESOURCE);
+    };
+    const D3D11_BOX half = {0, 0, 0, 8, 16, 1};
+    CHECK("copy_formats.depth_stencil", copy_changes(c, ds(from, D3D11_USAGE_STAGING), ds(to, D3D11_USAGE_DEFAULT)));
+    CHECK("copy_formats.depth_stencil_smaller", !copy_changes(c, ds(from, D3D11_USAGE_STAGING, 8), ds(to, D3D11_USAGE_DEFAULT)));
+    CHECK("copy_formats.depth_stencil_part", !copy_changes(c, ds(from, D3D11_USAGE_STAGING), ds(to, D3D11_USAGE_DEFAULT), &half));
+  }
+  CHECK("copy_formats.depth_from_color", !copy_changes(c, texture(DXGI_FORMAT_R32_UINT, D3D11_USAGE_STAGING), texture(DXGI_FORMAT_R24G8_TYPELESS, D3D11_USAGE_DEFAULT, 16, D3D11_BIND_DEPTH_STENCIL)));
+
+  auto samples = texture(DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_USAGE_DEFAULT, 16, D3D11_BIND_RENDER_TARGET);
+  samples.SampleDesc.Count = 4;
+  Com<ID3D11Texture2D> msaa, single;
+  CHECK_HR(T, c.device->CreateTexture2D(&samples, nullptr, &msaa));
+  samples.SampleDesc.Count = 1;
+  CHECK_HR(T, c.device->CreateTexture2D(&samples, nullptr, &single));
+  Com<ID3D11RenderTargetView> rtv;
+  CHECK_HR(T, c.device->CreateRenderTargetView(msaa, nullptr, &rtv));
+  const float white[4] = {1, 1, 1, 1};
+  c.ctx->ClearRenderTargetView(rtv, white);
+  c.ctx->CopyResource(single, msaa);
+  auto image = readback_tex2d(c, single, 0, 4);
+  CHECK("copy_formats.samples", image.size() == 1024 && image[0] == 0);
+}
+
 /* Each of these makes its own device and runs in a process of its own: a crash
  * is one failure and the suite goes on. */
 struct IsolatedTest {
@@ -3488,6 +3870,13 @@ static const IsolatedTest kIsolatedTests[] = {
     {"new_textures_zeroed", test_new_textures_zeroed},
     {"many_initial_textures", test_many_initial_textures},
     {"update_sizes", test_update_sizes},
+    {"signature_registers", test_signature_registers},
+    {"hull_limits", test_hull_limits},
+    {"copy_formats", test_copy_formats},
+    {"context_threads", test_context_threads},
+    {"variant_threads", test_variant_threads},
+    {"command_list_open_queries", test_command_list_open_queries},
+    {"enter_kept", test_enter_kept},
     {"child_keeps_device", test_child_keeps_device},
     {"bound_frees_device", test_bound_frees_device},
     {"release_with_pending_work", test_release_with_pending_work},
@@ -3621,7 +4010,8 @@ main(int argc, char **argv) {
   test_bytecode_limits(c);
   test_packed_422(c);
   test_private_data_threads(c);
-  test_multithread_enter(c);
+  test_multithread_enter(c, TRUE);
+  test_multithread_enter(c, FALSE);
   test_unsupported_calls(c);
   test_view_limits(c);
   test_clear_view_uav(c);
