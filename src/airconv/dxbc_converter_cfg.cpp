@@ -100,6 +100,8 @@ constexpr uint32_t kMaxTemps = 4096;
 constexpr uint32_t kMaxControlPoints = 32;
 constexpr uint32_t kMaxGeometryVertices = 1024;
 constexpr uint32_t kMaxGeometryInstances = 32;
+// Shader model 4's limit. 5 has none, but each instruction takes the converter some 20 KB.
+constexpr uint32_t kMaxInstructions = 65536;
 // Each phase of a hull shader declares its registers again.
 constexpr uint32_t kMaxRegisterDeclarations = 4096;
 // What copying functions into their callers may add, in bytes.
@@ -273,6 +275,7 @@ read_control_flow(
   BasicBlock *bb_current;
   uint32_t phase = ~0u;
   uint32_t register_declarations = 0;
+  uint32_t instructions = 0;
   std::stack<BasicBlock *> bb_endif;
   std::stack<BasicBlock *> bb_continue_target;
   std::stack<BasicBlock *> bb_break_target;
@@ -300,6 +303,8 @@ read_control_flow(
   if (Parser.Malformed())
     return {};
   while (!Parser.EndOfShader()) {
+    if (++instructions > kMaxInstructions)
+      return {};
     D3D10ShaderBinary::CInstruction Inst;
     Parser.ParseInstruction(&Inst);
     if (Parser.Malformed())

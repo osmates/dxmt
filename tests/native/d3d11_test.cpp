@@ -3962,6 +3962,14 @@ test_declared_counts() {
     CHECK("declared_counts.declarations", pixel_shader_made(c, shader) == made);
   }
 
+  for (auto [count, made] : {std::pair(60000u, true), {70000u, false}}) {
+    std::vector<uint32_t> body;
+    for (uint32_t i = 0; i < count; i++)
+      body.insert(body.end(), kMoveColor.begin(), kMoveColor.end());
+    auto shader = pixel_program({kDeclareColor, body, kReturn});
+    CHECK("declared_counts.instructions", pixel_shader_made(c, shader) == made);
+  }
+
   /* A hull shader without its input or its output control point count. */
   for (uint32_t left_out : {0u, 0x93u, 0x94u}) {
     EditedShader hull(dxbc_hs_tri, sizeof(dxbc_hs_tri));

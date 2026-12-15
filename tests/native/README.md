@@ -85,8 +85,8 @@ listed in `kIsolatedTests`; `./d3d11_test --only <name>` runs one.  They cover:
   wrong, one can hang the GPU for the whole Mac
 - pixel and compute shaders with operands they don't declare, an empty write
   mask, or an operand or an operation of another stage
-- registers, temporaries, geometry shader vertices and instances and control
-  points up to and past D3D11's limits, with the process held to 2 GB
+- registers, temporaries, instructions, geometry shader vertices and instances
+  and control points up to and past their limits, with the process held to 2 GB
 - atomics on raw and structured views of part of a buffer, inside the view and
   past its end
 - children that outlive every other reference to their device, and a device
