@@ -4116,8 +4116,10 @@ static void run_isolated(const char *self, const IsolatedTest &test) {
   }
   posix_spawn_file_actions_t actions;
   posix_spawn_file_actions_init(&actions);
-  posix_spawn_file_actions_adddup2(&actions, counts[1], 3);
+  // The read end first: when it is fd 3, closing it after the dup2 would
+  // close the counts' fd.
   posix_spawn_file_actions_addclose(&actions, counts[0]);
+  posix_spawn_file_actions_adddup2(&actions, counts[1], 3);
   char *argv[] = {(char *)self, (char *)"--only", (char *)test.name, nullptr};
   fflush(stdout);
   fflush(stderr);
