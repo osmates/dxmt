@@ -1252,6 +1252,8 @@ public:
          * one is legal; order the write with the rest of the GPU timeline by
          * blitting it into the staging buffer, like a copy into staging */
         auto [upload, upload_offset] = AllocateStagingBuffer(copy_len, 16);
+        if (!upload)
+          return;
         upload.updateContents(upload_offset, pSrcData, copy_len);
         SwitchToBlitEncoder(CommandBufferState::UpdateBlitEncoderActive);
         UseCopyDestination(staging);
@@ -1269,6 +1271,8 @@ public:
         promote_flush = true;
       } else if (auto bindable = GetResourceCommon(pDstResource)) {
         auto [staging_buffer, offset] = AllocateStagingBuffer(copy_len, 16);
+        if (!staging_buffer)
+          return;
         staging_buffer.updateContents(offset, pSrcData, copy_len);
         SwitchToBlitEncoder(CommandBufferState::UpdateBlitEncoderActive);
         EmitOP([staging_buffer, offset, dst = bindable->buffer(), copy_offset, copy_len](ArgumentEncodingContext &enc) {
@@ -3976,20 +3980,22 @@ public:
     EmitOP([staging = std::move(staging_src), dst_ = std::move(dst), cmd = std::move(cmd), bc_format, block_x,
             block_y, block_bytes, size](ArgumentEncodingContext &enc) {
       uint32_t texel_size = BCEmulatedTexelSize(bc_format);
-      uint32_t bytes_per_row = size.width * texel_size;
-      uint32_t bytes_per_image = bytes_per_row * size.height;
+      size_t bytes_per_row = (size_t)size.width * texel_size;
+      size_t bytes_per_image = bytes_per_row * size.height;
       auto [src, src_sub_offset] = enc.access(staging->buffer(), 0, staging->length, ResourceAccess::Read);
-      auto [upload, upload_offset] = enc.queue().AllocateStagingBuffer((uint64_t)bytes_per_image * size.depth, 16);
+      auto [upload, upload_offset] = enc.queue().AllocateStagingBuffer(bytes_per_image * size.depth, 16);
+      if (!upload)
+        return;
       const uint8_t *src_cpu = reinterpret_cast<const uint8_t *>(src->mappedMemory(0)) + src_sub_offset;
       auto scratch = std::unique_ptr<uint8_t[]>(new uint8_t[bytes_per_image]);
-      for (uint32_t z = 0; z < size.depth; z++) {
+      for (size_t z = 0; z < size.depth; z++) {
         const uint8_t *slice = src_cpu + (cmd.SrcOrigin.z + z) * staging->bytesPerImage +
-                               block_y * staging->bytesPerRow + block_x * block_bytes;
+                               (size_t)block_y * staging->bytesPerRow + (size_t)block_x * block_bytes;
         DecompressBC(
             bc_format, slice, staging->bytesPerRow, staging->bytesPerRow - block_x * (size_t)block_bytes,
             scratch.get(), bytes_per_row, size.width, size.height
         );
-        upload.updateContents(upload_offset + z * (uint64_t)bytes_per_image, scratch.get(), bytes_per_image);
+        upload.updateContents(upload_offset + z * bytes_per_image, scratch.get(), bytes_per_image);
       }
       auto dst_tex = enc.access(dst_, cmd.Dst.MipLevel, cmd.Dst.ArraySlice, ResourceAccess::Write);
       auto &cmd_cptex = enc.encodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_texture>();
@@ -4501,14 +4507,16 @@ public:
         /* pSrcData is BC blocks (SrcRowPitch = bytes per block row); the
          * Metal texture is uncompressed, so decompress on the way in */
         uint32_t texel_size = BCEmulatedTexelSize(cmd.DstFormat.EmulatedBC);
-        uint32_t bytes_per_row = cmd.DstSize.width * texel_size;
-        uint32_t bytes_per_image = bytes_per_row * cmd.DstSize.height;
+        size_t bytes_per_row = (size_t)cmd.DstSize.width * texel_size;
+        size_t bytes_per_image = bytes_per_row * cmd.DstSize.height;
         uint32_t src_block_rows = (cmd.DstSize.height + 3) / 4;
         /* an app-provided pitch (UpdateSubresource) can be smaller than a
          * tight block row; never read past it */
         size_t src_bytes_per_row = ((cmd.DstSize.width + 3) / 4) * (size_t)BCBlockSize(cmd.DstFormat.EmulatedBC);
         size_t src_bytes_per_row_valid = std::min<size_t>(SrcRowPitch, src_bytes_per_row);
         auto [staging_buffer, offset] = AllocateStagingBuffer(bytes_per_image * cmd.DstSize.depth, 16);
+        if (!staging_buffer)
+          return;
         /* bcdec fetches 8/16 bytes at a time; on write-combined sources
          * (the dynamic ring) each fetch is an uncached transaction, so pull
          * the compressed bytes into cacheable memory with one streaming
@@ -4522,7 +4530,7 @@ public:
           pSrcData = wc_copy.get();
         }
         auto scratch = std::unique_ptr<uint8_t[]>(new uint8_t[bytes_per_image]);
-        for (unsigned depthSlice = 0; depthSlice < cmd.DstSize.depth; depthSlice++) {
+        for (size_t depthSlice = 0; depthSlice < cmd.DstSize.depth; depthSlice++) {
           DecompressBC(
               cmd.DstFormat.EmulatedBC, ((const char *)pSrcData) + depthSlice * SrcDepthPitch, SrcRowPitch,
               src_bytes_per_row_valid, scratch.get(), bytes_per_row, cmd.DstSize.width, cmd.DstSize.height
@@ -4547,17 +4555,19 @@ public:
         });
         return;
       }
-      auto bytes_per_depth_slice = cmd.EffectiveRows * cmd.EffectiveBytesPerRow;
+      const size_t bytes_per_depth_slice = (size_t)cmd.EffectiveRows * cmd.EffectiveBytesPerRow;
       auto [staging_buffer, offset] = AllocateStagingBuffer(bytes_per_depth_slice * cmd.DstSize.depth, 16);
+      if (!staging_buffer)
+        return;
       if (cmd.EffectiveBytesPerRow == SrcRowPitch) {
-        for (unsigned depthSlice = 0; depthSlice < cmd.DstSize.depth; depthSlice++) {
+        for (size_t depthSlice = 0; depthSlice < cmd.DstSize.depth; depthSlice++) {
           auto dst_offset = offset + depthSlice * bytes_per_depth_slice;
           const char *src = ((const char *)pSrcData) + depthSlice * SrcDepthPitch;
           staging_buffer.updateContents(dst_offset, src, bytes_per_depth_slice);
         }
       } else {
-        for (unsigned depthSlice = 0; depthSlice < cmd.DstSize.depth; depthSlice++) {
-          for (unsigned row = 0; row < cmd.EffectiveRows; row++) {
+        for (size_t depthSlice = 0; depthSlice < cmd.DstSize.depth; depthSlice++) {
+          for (size_t row = 0; row < cmd.EffectiveRows; row++) {
             auto dst_offset = offset + row * cmd.EffectiveBytesPerRow + depthSlice * bytes_per_depth_slice;
             const char *src = ((const char *)pSrcData) + row * SrcRowPitch + depthSlice * SrcDepthPitch;
             staging_buffer.updateContents(dst_offset, src,  cmd.EffectiveBytesPerRow);
@@ -4584,13 +4594,15 @@ public:
       /* A STAGING texture is a buffer in D3D's own layout (block rows for BC,
        * also under BC emulation): pack the rows, then blit each one to its
        * place, ordered like any other copy into staging */
-      const uint32_t row_bytes = cmd.EffectiveBytesPerRow, rows = cmd.EffectiveRows, depth = cmd.DstSize.depth;
+      const size_t row_bytes = cmd.EffectiveBytesPerRow, rows = cmd.EffectiveRows, depth = cmd.DstSize.depth;
       const bool bc = cmd.DstFormat.Flag & MTL_DXGI_FORMAT_BC;
-      const uint32_t dst_x = (bc ? cmd.DstOrigin.x >> 2 : cmd.DstOrigin.x) * cmd.DstFormat.BytesPerTexel;
-      const uint32_t dst_y = bc ? cmd.DstOrigin.y >> 2 : cmd.DstOrigin.y;
+      const size_t dst_x = (bc ? cmd.DstOrigin.x >> 2 : cmd.DstOrigin.x) * cmd.DstFormat.BytesPerTexel;
+      const size_t dst_y = bc ? cmd.DstOrigin.y >> 2 : cmd.DstOrigin.y;
       auto [upload, upload_offset] = AllocateStagingBuffer(row_bytes * rows * depth, 16);
-      for (uint32_t z = 0; z < depth; z++)
-        for (uint32_t row = 0; row < rows; row++)
+      if (!upload)
+        return;
+      for (size_t z = 0; z < depth; z++)
+        for (size_t row = 0; row < rows; row++)
           upload.updateContents(
               upload_offset + (z * rows + row) * row_bytes,
               (const char *)pSrcData + z * SrcDepthPitch + row * SrcRowPitch, row_bytes
@@ -4600,8 +4612,8 @@ public:
       EmitOP([upload, upload_offset, dst_ = std::move(staging_dst), row_bytes, rows, depth, dst_x, dst_y,
               dst_z = cmd.DstOrigin.z](ArgumentEncodingContext &enc) {
         auto [dst, dst_sub_offset] = enc.access(dst_->buffer(), 0, dst_->length, ResourceAccess::Write);
-        for (uint32_t z = 0; z < depth; z++) {
-          for (uint32_t row = 0; row < rows; row++) {
+        for (size_t z = 0; z < depth; z++) {
+          for (size_t row = 0; row < rows; row++) {
             auto &cp = enc.encodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_buffer>();
             cp.type = WMTBlitCommandCopyFromBufferToBuffer;
             cp.copy_length = row_bytes;

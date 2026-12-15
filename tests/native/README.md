@@ -80,6 +80,7 @@ listed in `kIsolatedTests`; `./d3d11_test --only <name>` runs one.  They cover:
 - initial data whose pitch is longer than a row
 - textures made in large numbers, or after others were freed, which take their
   own data or zeros
+- updates above 4 GiB, the largest only with `DXMT_TEST_LARGE=1`
 
 Shaders are compiled offline with fxc (SM 5.0), or with `D3DCompile` of
 Windows' `d3dcompiler_47.dll`, which fxc uses, and embedded as DXBC

@@ -3435,6 +3435,39 @@ test_many_initial_textures() {
   CHECK(T, wrong == 0, emit("[INFO] %s: %d textures without their data", T, wrong));
 }
 
+/* Updates of more than 4 GiB. */
+static void
+test_update_sizes() {
+  const char *T = "update_sizes";
+  Ctx c;
+  if (!create_device(c))
+    return;
+  std::vector<uint8_t> row(16384 * 16, 0x3f);
+  {
+    // More than Metal can allocate.
+    D3D11_TEXTURE3D_DESC desc = {2048, 2048, 2048, 1, DXGI_FORMAT_R32G32B32A32_FLOAT, D3D11_USAGE_DEFAULT,
+                                 D3D11_BIND_SHADER_RESOURCE, 0, 0};
+    Com<ID3D11Texture3D> texture;
+    if (SUCCEEDED(c.device->CreateTexture3D(&desc, nullptr, &texture)))
+      c.ctx->UpdateSubresource(texture, 0, nullptr, row.data(), 0, 0);
+  }
+  if (getenv("DXMT_TEST_LARGE")) {
+    // 4 GiB, 0 in 32 bits. Takes twice that.
+    D3D11_TEXTURE2D_DESC desc = {16384, 16384, 1, 1, DXGI_FORMAT_R32G32B32A32_FLOAT, {1, 0}, D3D11_USAGE_DEFAULT,
+                                 D3D11_BIND_SHADER_RESOURCE, 0, 0};
+    Com<ID3D11Texture2D> texture;
+    if (SUCCEEDED(c.device->CreateTexture2D(&desc, nullptr, &texture)))
+      c.ctx->UpdateSubresource(texture, 0, nullptr, row.data(), 0, 0);
+  }
+  D3D11_TEXTURE2D_DESC desc = {16, 16, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, {1, 0}, D3D11_USAGE_DEFAULT,
+                               D3D11_BIND_SHADER_RESOURCE, 0, 0};
+  Com<ID3D11Texture2D> texture;
+  CHECK_HR(T, c.device->CreateTexture2D(&desc, nullptr, &texture));
+  c.ctx->UpdateSubresource(texture, 0, nullptr, row.data(), 64, 0);
+  auto image = readback_tex2d(c, texture, 0, 4);
+  CHECK(T, image.size() == 1024 && !memcmp(image.data(), row.data(), image.size()));
+}
+
 /* Each of these makes its own device and runs in a process of its own: a crash
  * is one failure and the suite goes on. */
 struct IsolatedTest {
@@ -3452,6 +3485,7 @@ static const IsolatedTest kIsolatedTests[] = {
     {"initial_row_pitch", test_initial_row_pitch},
     {"new_textures_zeroed", test_new_textures_zeroed},
     {"many_initial_textures", test_many_initial_textures},
+    {"update_sizes", test_update_sizes},
     {"child_keeps_device", test_child_keeps_device},
     {"bound_frees_device", test_bound_frees_device},
     {"release_with_pending_work", test_release_with_pending_work},
