@@ -218,6 +218,14 @@ ConvertCopySize(const D3D12_BOX &Box, uint32_t FromBlock, uint32_t ToBlock) {
   };
 }
 
+// The same size without what its last blocks have past the level, as Metal takes it.
+static WMTSize
+ClipCopySize(const CopySize &Size, uint64_t X, uint64_t Y, const D3D12_BOX &Extent) {
+  return {
+      std::min<uint64_t>(Size.width, Extent.right - X), std::min<uint64_t>(Size.height, Extent.bottom - Y), Size.depth
+  };
+}
+
 static bool
 CopyInSubresource(uint64_t X, uint64_t Y, uint64_t Z, const CopySize &Size, const D3D12_BOX &Extent, uint32_t Block) {
   // Whole blocks, but for what a level's last one covers.
@@ -1069,26 +1077,23 @@ public:
     if (texel_size != PlaneTexelSize(dst_format, dst_planar))
       return;
     const uint32_t src_block = BlockSize(src_format), dst_block = BlockSize(dst_format);
-    const auto dst_extent = GetResourceExtent(dst_desc, dst_level);
-    const auto dst_size = ConvertCopySize(SrcBox, src_block, dst_block);
-    if (!CopyInSubresource(
-            SrcBox.left, SrcBox.top, SrcBox.front, ConvertCopySize(SrcBox, 1, 1), GetResourceExtent(src_desc, src_level),
-            src_block
-        ) ||
+    const auto src_extent = GetResourceExtent(src_desc, src_level), dst_extent = GetResourceExtent(dst_desc, dst_level);
+    const auto src_size = ConvertCopySize(SrcBox, 1, 1), dst_size = ConvertCopySize(SrcBox, src_block, dst_block);
+    if (!CopyInSubresource(SrcBox.left, SrcBox.top, SrcBox.front, src_size, src_extent, src_block) ||
         !CopyInSubresource(DstX, DstY, DstZ, dst_size, dst_extent, dst_block))
       return;
 
-    const uint64_t width = SrcBox.right - SrcBox.left, height = SrcBox.bottom - SrcBox.top,
-                   depth = SrcBox.back - SrcBox.front;
+    const auto read = ClipCopySize(src_size, SrcBox.left, SrcBox.top, src_extent);
+    const auto written = ClipCopySize(dst_size, DstX, DstY, dst_extent);
     const bool planar = dst_format.PlanarCount > 1 || src_format.PlanarCount > 1;
-    if (!planar && src_block == dst_block) {
+    if (!planar && src_block == dst_block && read.width == written.width && read.height == written.height) {
       auto &cmd_cp = allocator_->EncodeBlitCommand<wmtcmd_blit_copy_from_texture_to_texture>();
       cmd_cp.type = WMTBlitCommandCopyFromTextureToTexture;
       cmd_cp.src = src->current()->texture();
       cmd_cp.src_level = src_level;
       cmd_cp.src_slice = src_slice;
       cmd_cp.src_origin = {SrcBox.left, SrcBox.top, SrcBox.front};
-      cmd_cp.src_size = {width, height, depth};
+      cmd_cp.src_size = read;
       cmd_cp.dst = dst->current()->texture();
       cmd_cp.dst_level = dst_level;
       cmd_cp.dst_slice = dst_slice;
@@ -1096,7 +1101,8 @@ public:
       return;
     }
 
-    // Metal copies between texels and blocks, and one plane alone, only through a buffer.
+    // Metal copies between texels and blocks, one plane alone, and a block some of which is past one of the levels, only
+    // through a buffer.
     if (dst_format.PlanarCount > 1 && src_format.PlanarCount > 1 && dst_planar != src_planar) {
       WARN("CopySubresource: unmatched planar"); // just in case
       return;
@@ -1108,8 +1114,9 @@ public:
       return format.PlanarCount > 1 ? (plane ? WMTBlitOptionStencilFromDepthStencil : WMTBlitOptionDepthFromDepthStencil)
                                     : WMTBlitOptionNone;
     };
-    const uint64_t bytes_per_row = align(align(width, src_block) / src_block * texel_size, 256);
-    const uint64_t bytes_per_image = align(height, src_block) / src_block * bytes_per_row;
+    const uint64_t bytes_per_row = align(align(src_size.width, src_block) / src_block * texel_size, 256);
+    const uint64_t bytes_per_image = align(src_size.height, src_block) / src_block * bytes_per_row;
+    const uint64_t depth = src_size.depth;
     auto [temp_buffer, temp_buffer_offset] = allocator_->AllocateTempBuffer(bytes_per_image * depth, 256);
     if (!temp_buffer)
       return;
@@ -1120,7 +1127,7 @@ public:
     cmd_to_tmp.level = src_level;
     cmd_to_tmp.slice = src_slice;
     cmd_to_tmp.origin = {SrcBox.left, SrcBox.top, SrcBox.front};
-    cmd_to_tmp.size = {width, height, depth};
+    cmd_to_tmp.size = read;
     cmd_to_tmp.dst = temp_buffer;
     cmd_to_tmp.offset = temp_buffer_offset;
     cmd_to_tmp.bytes_per_image = depth > 1 ? bytes_per_image : 0;
@@ -1137,11 +1144,7 @@ public:
     cmd_to_tex.level = dst_level;
     cmd_to_tex.slice = dst_slice;
     cmd_to_tex.origin = {DstX, DstY, DstZ};
-    // The last block of a level may reach past it.
-    cmd_to_tex.size = {
-        std::min<uint64_t>(dst_size.width, dst_extent.right - DstX),
-        std::min<uint64_t>(dst_size.height, dst_extent.bottom - DstY), depth
-    };
+    cmd_to_tex.size = written;
     cmd_to_tex.options = plane_option(dst_format, dst_planar);
   }
 
@@ -1227,14 +1230,13 @@ public:
         const uint64_t src_depth_pitch = dst->textureType() == WMTTextureType3D
                                    ? (pSrc->PlacedFootprint.Footprint.Height / block_width) * pSrc->PlacedFootprint.Footprint.RowPitch
                                    : 0;
+        const auto dst_size = ConvertCopySize(src_box, block_width, BlockSize(dst_format));
+        const auto dst_extent = GetResourceExtent(dst_desc, dst_level);
         if (!CopyInFootprint(
                 src_box.left, src_box.top, src_box.front, ConvertCopySize(src_box, 1, 1), pSrc->PlacedFootprint,
                 block_width, texel_size, src_depth_pitch, src->length()
             ) ||
-            !CopyInSubresource(
-                DstX, DstY, DstZ, ConvertCopySize(src_box, block_width, BlockSize(dst_format)),
-                GetResourceExtent(dst_desc, dst_level), BlockSize(dst_format)
-            ))
+            !CopyInSubresource(DstX, DstY, DstZ, dst_size, dst_extent, BlockSize(dst_format)))
           return;
 
         auto &cmd_cp = allocator_->EncodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_texture_withblitoption>();
@@ -1244,7 +1246,7 @@ public:
                             (src_box.top / block_width) * pSrc->PlacedFootprint.Footprint.RowPitch + src_box.front * src_depth_pitch;
         cmd_cp.bytes_per_row = pSrc->PlacedFootprint.Footprint.RowPitch;
         cmd_cp.bytes_per_image = src_depth_pitch;
-        cmd_cp.size = {src_box.right - src_box.left, src_box.bottom - src_box.top, src_box.back - src_box.front};
+        cmd_cp.size = ClipCopySize(dst_size, DstX, DstY, dst_extent);
         cmd_cp.dst = dst->current()->texture();
         cmd_cp.level = dst_level;
         cmd_cp.slice = dst_slice;
@@ -1289,9 +1291,9 @@ public:
         const uint64_t dst_depth_pitch = src->textureType() == WMTTextureType3D
                                    ? (pDst->PlacedFootprint.Footprint.Height / block_width) * pDst->PlacedFootprint.Footprint.RowPitch
                                    : 0;
+        const auto src_size = ConvertCopySize(src_box, 1, 1);
         if (!CopyInSubresource(
-                src_box.left, src_box.top, src_box.front, ConvertCopySize(src_box, 1, 1), full_src_box,
-                BlockSize(src_format)
+                src_box.left, src_box.top, src_box.front, src_size, full_src_box, BlockSize(src_format)
             ) ||
             !CopyInFootprint(
                 DstX, DstY, DstZ, ConvertCopySize(src_box, BlockSize(src_format), block_width), pDst->PlacedFootprint,
@@ -1305,7 +1307,7 @@ public:
         cmd_cp.level = src_level;
         cmd_cp.slice = src_slice;
         cmd_cp.origin = {src_box.left, src_box.top, src_box.front};
-        cmd_cp.size = {src_box.right - src_box.left, src_box.bottom - src_box.top, src_box.back - src_box.front};
+        cmd_cp.size = ClipCopySize(src_size, src_box.left, src_box.top, full_src_box);
         cmd_cp.dst = dst->current()->buffer();
         cmd_cp.offset = pDst->PlacedFootprint.Offset + (DstX / block_width) * texel_size +
                         (DstY / block_width) * pDst->PlacedFootprint.Footprint.RowPitch + DstZ * dst_depth_pitch;
