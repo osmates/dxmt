@@ -357,7 +357,7 @@ public:
       out->ROVsSupported = TRUE;
       out->ConservativeRasterizationTier = D3D12_CONSERVATIVE_RASTERIZATION_TIER_NOT_SUPPORTED;
       out->MaxGPUVirtualAddressBitsPerResource = 48;
-      out->StandardSwizzle64KBSupported = TRUE;
+      out->StandardSwizzle64KBSupported = FALSE;
       out->CrossNodeSharingTier = D3D12_CROSS_NODE_SHARING_TIER_NOT_SUPPORTED;
       out->CrossAdapterRowMajorTextureSupported = FALSE;
       out->VPAndRTArrayIndexFromAnyShaderFeedingRasterizerSupportedWithoutGSEmulation = TRUE;
@@ -476,6 +476,183 @@ public:
       out->Support2 = (D3D12_FORMAT_SUPPORT2)~without2;
       return S_OK;
     }
+    case D3D12_FEATURE_COMMAND_QUEUE_PRIORITY: {
+      if (DataSize != sizeof(D3D12_FEATURE_DATA_COMMAND_QUEUE_PRIORITY))
+        return E_INVALIDARG;
+      auto *out = reinterpret_cast<D3D12_FEATURE_DATA_COMMAND_QUEUE_PRIORITY *>(pFeatureData);
+      // Every queue runs at Metal's one priority, whatever its description asks.
+      switch (out->CommandListType) {
+      case D3D12_COMMAND_LIST_TYPE_DIRECT:
+      case D3D12_COMMAND_LIST_TYPE_COMPUTE:
+      case D3D12_COMMAND_LIST_TYPE_COPY:
+        out->PriorityForTypeIsSupported = out->Priority == D3D12_COMMAND_QUEUE_PRIORITY_NORMAL;
+        break;
+      default:
+        out->PriorityForTypeIsSupported = FALSE;
+        break;
+      }
+      return S_OK;
+    }
+    case D3D12_FEATURE_D3D12_OPTIONS5: {
+      if (DataSize != sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS5))
+        return E_INVALIDARG;
+      auto *out = reinterpret_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS5 *>(pFeatureData);
+      out->SRVOnlyTiledResourceTier3 = FALSE;
+      out->RenderPassesTier = D3D12_RENDER_PASS_TIER_0;
+      out->RaytracingTier = D3D12_RAYTRACING_TIER_NOT_SUPPORTED;
+      return S_OK;
+    }
+    case D3D12_FEATURE_D3D12_OPTIONS6: {
+      if (DataSize != sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS6))
+        return E_INVALIDARG;
+      auto *out = reinterpret_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS6 *>(pFeatureData);
+      out->AdditionalShadingRatesSupported = FALSE;
+      out->PerPrimitiveShadingRateSupportedWithViewportIndexing = FALSE;
+      out->VariableShadingRateTier = D3D12_VARIABLE_SHADING_RATE_TIER_NOT_SUPPORTED;
+      out->ShadingRateImageTileSize = 0;
+      out->BackgroundProcessingSupported = FALSE;
+      return S_OK;
+    }
+    case D3D12_FEATURE_D3D12_OPTIONS8: {
+      if (DataSize != sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS8))
+        return E_INVALIDARG;
+      auto *out = reinterpret_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS8 *>(pFeatureData);
+      out->UnalignedBlockTexturesSupported = FALSE;
+      return S_OK;
+    }
+    case D3D12_FEATURE_D3D12_OPTIONS9: {
+      if (DataSize != sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS9))
+        return E_INVALIDARG;
+      auto *out = reinterpret_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS9 *>(pFeatureData);
+      out->MeshShaderPipelineStatsSupported = FALSE;
+      out->MeshShaderSupportsFullRangeRenderTargetArrayIndex = FALSE;
+      out->AtomicInt64OnTypedResourceSupported = FALSE;
+      out->AtomicInt64OnGroupSharedSupported = FALSE;
+      out->DerivativesInMeshAndAmplificationShadersSupported = FALSE;
+      out->WaveMMATier = D3D12_WAVE_MMA_TIER_NOT_SUPPORTED;
+      return S_OK;
+    }
+    case D3D12_FEATURE_D3D12_OPTIONS10: {
+      if (DataSize != sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS10))
+        return E_INVALIDARG;
+      auto *out = reinterpret_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS10 *>(pFeatureData);
+      out->VariableRateShadingSumCombinerSupported = FALSE;
+      out->MeshShaderPerPrimitiveShadingRateSupported = FALSE;
+      return S_OK;
+    }
+    case D3D12_FEATURE_D3D12_OPTIONS11: {
+      if (DataSize != sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS11))
+        return E_INVALIDARG;
+      auto *out = reinterpret_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS11 *>(pFeatureData);
+      out->AtomicInt64OnDescriptorHeapResourceSupported = FALSE;
+      return S_OK;
+    }
+    case D3D12_FEATURE_D3D12_OPTIONS13: {
+      if (DataSize != sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS13))
+        return E_INVALIDARG;
+      auto *out = reinterpret_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS13 *>(pFeatureData);
+      out->UnrestrictedBufferTextureCopyPitchSupported = FALSE;
+      out->UnrestrictedVertexElementAlignmentSupported = FALSE;
+      out->InvertedViewportHeightFlipsYSupported = FALSE;
+      out->InvertedViewportDepthFlipsZSupported = FALSE;
+      out->TextureCopyBetweenDimensionsSupported = FALSE;
+      out->AlphaBlendFactorSupported = FALSE;
+      return S_OK;
+    }
+    case D3D12_FEATURE_D3D12_OPTIONS14: {
+      if (DataSize != sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS14))
+        return E_INVALIDARG;
+      auto *out = reinterpret_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS14 *>(pFeatureData);
+      out->AdvancedTextureOpsSupported = FALSE;
+      out->WriteableMSAATexturesSupported = FALSE;
+      out->IndependentFrontAndBackStencilRefMaskSupported = FALSE;
+      return S_OK;
+    }
+    case D3D12_FEATURE_D3D12_OPTIONS15: {
+      if (DataSize != sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS15))
+        return E_INVALIDARG;
+      auto *out = reinterpret_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS15 *>(pFeatureData);
+      out->TriangleFanSupported = FALSE;
+      out->DynamicIndexBufferStripCutSupported = FALSE;
+      return S_OK;
+    }
+    case D3D12_FEATURE_D3D12_OPTIONS17: {
+      if (DataSize != sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS17))
+        return E_INVALIDARG;
+      auto *out = reinterpret_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS17 *>(pFeatureData);
+      out->NonNormalizedCoordinateSamplersSupported = FALSE;
+      out->ManualWriteTrackingResourceSupported = FALSE;
+      return S_OK;
+    }
+    case D3D12_FEATURE_D3D12_OPTIONS18: {
+      if (DataSize != sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS18))
+        return E_INVALIDARG;
+      auto *out = reinterpret_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS18 *>(pFeatureData);
+      out->RenderPassesValid = FALSE;
+      return S_OK;
+    }
+    case D3D12_FEATURE_PROTECTED_RESOURCE_SESSION_SUPPORT: {
+      if (DataSize != sizeof(D3D12_FEATURE_DATA_PROTECTED_RESOURCE_SESSION_SUPPORT))
+        return E_INVALIDARG;
+      auto *out = reinterpret_cast<D3D12_FEATURE_DATA_PROTECTED_RESOURCE_SESSION_SUPPORT *>(pFeatureData);
+      if (out->NodeIndex > 0)
+        return E_INVALIDARG;
+      out->Support = D3D12_PROTECTED_RESOURCE_SESSION_SUPPORT_FLAG_NONE;
+      return S_OK;
+    }
+    case D3D12_FEATURE_PROTECTED_RESOURCE_SESSION_TYPE_COUNT: {
+      if (DataSize != sizeof(D3D12_FEATURE_DATA_PROTECTED_RESOURCE_SESSION_TYPE_COUNT))
+        return E_INVALIDARG;
+      auto *out = reinterpret_cast<D3D12_FEATURE_DATA_PROTECTED_RESOURCE_SESSION_TYPE_COUNT *>(pFeatureData);
+      if (out->NodeIndex > 0)
+        return E_INVALIDARG;
+      out->Count = 0;
+      return S_OK;
+    }
+    case D3D12_FEATURE_PROTECTED_RESOURCE_SESSION_TYPES: {
+      if (DataSize != sizeof(D3D12_FEATURE_DATA_PROTECTED_RESOURCE_SESSION_TYPES))
+        return E_INVALIDARG;
+      auto *out = reinterpret_cast<D3D12_FEATURE_DATA_PROTECTED_RESOURCE_SESSION_TYPES *>(pFeatureData);
+      // pTypes holds Count entries, which TYPE_COUNT gives as none.
+      if (out->NodeIndex > 0 || out->Count)
+        return E_INVALIDARG;
+      return S_OK;
+    }
+    case D3D12_FEATURE_EXISTING_HEAPS: {
+      if (DataSize != sizeof(D3D12_FEATURE_DATA_EXISTING_HEAPS))
+        return E_INVALIDARG;
+      auto *out = reinterpret_cast<D3D12_FEATURE_DATA_EXISTING_HEAPS *>(pFeatureData);
+      out->Supported = FALSE;
+      return S_OK;
+    }
+    case D3D12_FEATURE_SERIALIZATION: {
+      if (DataSize != sizeof(D3D12_FEATURE_DATA_SERIALIZATION))
+        return E_INVALIDARG;
+      auto *out = reinterpret_cast<D3D12_FEATURE_DATA_SERIALIZATION *>(pFeatureData);
+      if (out->NodeIndex > 0)
+        return E_INVALIDARG;
+      out->HeapSerializationTier = D3D12_HEAP_SERIALIZATION_TIER_0;
+      return S_OK;
+    }
+    case D3D12_FEATURE_CROSS_NODE: {
+      if (DataSize != sizeof(D3D12_FEATURE_DATA_CROSS_NODE))
+        return E_INVALIDARG;
+      auto *out = reinterpret_cast<D3D12_FEATURE_DATA_CROSS_NODE *>(pFeatureData);
+      out->SharingTier = D3D12_CROSS_NODE_SHARING_TIER_NOT_SUPPORTED;
+      out->AtomicShaderInstructions = FALSE;
+      return S_OK;
+    }
+    case D3D12_FEATURE_DISPLAYABLE: {
+      if (DataSize != sizeof(D3D12_FEATURE_DATA_DISPLAYABLE))
+        return E_INVALIDARG;
+      auto *out = reinterpret_cast<D3D12_FEATURE_DATA_DISPLAYABLE *>(pFeatureData);
+      out->DisplayableTexture = FALSE;
+      out->SharedResourceCompatibilityTier = D3D12_SHARED_RESOURCE_COMPATIBILITY_TIER_0;
+      return S_OK;
+    }
+    case D3D12_FEATURE_QUERY_META_COMMAND:
+      // EnumerateMetaCommands lists none, so no CommandId names one.
+      return E_INVALIDARG;
     default:
       break;
     }
