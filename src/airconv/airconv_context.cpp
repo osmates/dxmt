@@ -25,6 +25,7 @@
 #include "llvm/Transforms/Utils/Mem2Reg.h"
 
 #include "airconv_context.hpp"
+#include "airconv_error.hpp"
 
 #include "air_msad.h"
 #include "air_samplepos.h"
@@ -65,6 +66,16 @@ void initializeModule(llvm::Module &M) {
   M.addModuleFlag(Module::ModFlagBehavior::Max, "air.max_samplers", 16);
 
 };
+
+llvm::Error
+verifyConvertedModule(llvm::Module &M) {
+  std::string Message;
+  llvm::raw_string_ostream OS(Message);
+  if (!llvm::verifyModule(M, &OS))
+    return llvm::Error::success();
+  OS.flush();
+  return llvm::make_error<UnsupportedFeature>("air: the converted program is not valid IR: " + Message.substr(0, 512));
+}
 
 static std::atomic_flag llvm_overwrite = false;
 

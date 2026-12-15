@@ -1332,6 +1332,10 @@ AIRCONV_API int SM50Compile(
   if (shader_info.use_samplepos)
     linkSamplePos(*pModule);
 
+  if (auto err = verifyConvertedModule(*pModule)) {
+    errorOut << llvm::toString(std::move(err));
+    SM50_RETURN_ERROR(errorObj, ppError, 1);
+  }
   runOptimizationPasses(*pModule);
 
   // Serialize AIR
@@ -1392,6 +1396,10 @@ AIRCONV_API int SM50CompileTessellationPipelineHull(
     linkSamplePos(*pModule);
   linkTessellation(*pModule);
 
+  if (auto err = verifyConvertedModule(*pModule)) {
+    errorOut << llvm::toString(std::move(err));
+    SM50_RETURN_ERROR(errorObj, ppError, 1);
+  }
   runOptimizationPasses(*pModule);
 
   // Serialize AIR
@@ -1453,6 +1461,10 @@ AIRCONV_API int SM50CompileTessellationPipelineDomain(
     linkSamplePos(*pModule);
   linkTessellation(*pModule);
   
+  if (auto err = verifyConvertedModule(*pModule)) {
+    errorOut << llvm::toString(std::move(err));
+    SM50_RETURN_ERROR(errorObj, ppError, 1);
+  }
   runOptimizationPasses(*pModule);
 
   // Serialize AIR
@@ -1512,6 +1524,10 @@ AIRCONV_API int SM50CompileGeometryPipelineVertex(
   if (shader_info.use_samplepos)
     linkSamplePos(*pModule);
 
+  if (auto err = verifyConvertedModule(*pModule)) {
+    errorOut << llvm::toString(std::move(err));
+    SM50_RETURN_ERROR(errorObj, ppError, 1);
+  }
   runOptimizationPasses(*pModule);
 
   // Serialize AIR
@@ -1572,6 +1588,10 @@ AIRCONV_API int SM50CompileGeometryPipelineGeometry(
   if (shader_info.use_samplepos)
     linkSamplePos(*pModule);
   
+  if (auto err = verifyConvertedModule(*pModule)) {
+    errorOut << llvm::toString(std::move(err));
+    SM50_RETURN_ERROR(errorObj, ppError, 1);
+  }
   runOptimizationPasses(*pModule);
 
   // Serialize AIR

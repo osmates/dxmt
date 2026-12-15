@@ -78,19 +78,34 @@ to one:
   claimed, and a 6.2 compute program from `cs_raw_sm62.hlsl`, whose byte
   address buffer access is DXIL's `RawBufferLoad` and `RawBufferStore`,
   making a pipeline that turns each of 256 words into 3 * word + 1;
-- 6.2's raw, structured (float3, 12 bytes) and atomic buffer access from
-  `cs_bounds_sm62.hlsl`, through table views shorter than their buffers:
-  inside the views each word changes as the program says, a load past the
-  SRV's end gives 0, and a store or an atomic past the UAV's end changes
-  nothing;
+- 6.2's raw, structured (float3, 12 bytes), atomic and four-word raw buffer
+  access from `cs_bounds_sm62.hlsl`, through table views shorter than their
+  buffers: inside the views each word changes as the program says, a load
+  past the SRV's end gives 0, a store or an atomic past the UAV's end changes
+  nothing, and a four-word load or store over a view's end keeps the words
+  inside it;
+- buffer views as the device makes them: a view with a first element starts
+  there, one starting past its buffer's end, by a first element whose byte
+  offset is past 32 bits too, reads 0 and takes no writes, and one longer than
+  its buffer stops at the buffer's end, leaving the buffer placed after it in
+  the same heap as it was;
+- programs written by hand from `cs_raw_sm62` whose `dx.op` declarations are
+  not DXIL's (`cs_crafted_*.ll`): `createHandle` with its opcode alone,
+  `rawBufferStore` with a float index, and `rawBufferStore.i32` with an i64
+  value; the converter refuses each, and the unchanged one runs.
+  `dxil_assemble.cpp`, built against DXMT's LLVM, prints a container's
+  program (`--dis`) and makes a container of a program's text;
 - 6.1's pixel shader inputs from `ps_sm61.hlsl`: SV_ViewID drawing as 0, as
   no pipeline has view instancing, and SV_Barycentrics and
   GetAttributeAtVertex, which the device does not offer, making no pipeline
   against a vertex shader that writes their COLOR0, which the next case draws
   with as the control;
 - 6.2's 32-bit denormal modes from `cs_denorm_sm62.hlsl`: each makes a
-  pipeline, as 6.2 has no capability bit for them, and "ftz" flushes the
-  smallest normal halved to 0 on Apple GPUs;
+  pipeline, as 6.2 has no capability bit for them, and runs with the GPU's
+  own handling, as Metal may flush denormals and has no control for it.
+  "ftz" must give 0 for the smallest normal halved on a GPU that flushes,
+  which "preserve" shows; a GPU that keeps denormals keeps them for "ftz"
+  too, which the test reports;
 - a pixel shader input the vertex shader writes and the pixel shader leaves
   unread, whose DXIL from Windows' `dxilconv.dll` gives it no interpolation
   mode, as D3D9On12's texture coordinates without a texture get

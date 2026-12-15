@@ -3,6 +3,7 @@
 #include "../airconv_error.hpp"
 #include "../dxbc_converter.hpp"
 #include "dxil_constants.hpp"
+#include "dxil_signatures.hpp"
 
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallPtrSet.h"
@@ -15,6 +16,7 @@
 #include "llvm/Support/Error.h"
 #include "llvm/Support/raw_ostream.h"
 
+#include <cstring>
 #include <string>
 #include <utility>
 
@@ -26,6 +28,109 @@ namespace dxmt::dxil {
 llvm::Error
 unsupported(llvm::StringRef what) {
   return llvm::make_error<dxmt::UnsupportedFeature>(what);
+}
+
+static bool
+IsStructOf(Type *T, std::initializer_list<Type *> Elements) {
+  auto *ST = dyn_cast<StructType>(T);
+  return ST && !ST->isOpaque() && !ST->isPacked() && ST->elements().equals(ArrayRef<Type *>(Elements));
+}
+
+static bool
+IsOverloadAllowed(Type *T, const char *Overloads) {
+  char Letter = T->isHalfTy()       ? 'h'
+                : T->isFloatTy()    ? 'f'
+                : T->isDoubleTy()   ? 'd'
+                : T->isIntegerTy(1) ? '1'
+                : T->isIntegerTy(8) ? '8'
+                : T->isIntegerTy(16) ? 'w'
+                : T->isIntegerTy(32) ? 'i'
+                : T->isIntegerTy(64) ? 'l'
+                                     : 0;
+  return Letter && strchr(Overloads, Letter);
+}
+
+static bool
+IsCBufRetOf(Type *T, Type *Overload) {
+  auto *ST = dyn_cast<StructType>(T);
+  unsigned Bits = Overload->getScalarSizeInBits();
+  unsigned Count = Bits == 16 ? 8 : Bits == 32 ? 4 : Bits == 64 ? 2 : 0;
+  if (!ST || ST->isOpaque() || ST->isPacked() || !Count || ST->getNumElements() != Count)
+    return false;
+  return llvm::all_of(ST->elements(), [&](Type *E) { return E == Overload; });
+}
+
+llvm::Expected<uint32_t>
+CheckDxilOpCall(const CallInst &Call) {
+  auto *FT = Call.getFunctionType();
+  if (FT->isVarArg() || FT->getNumParams() < 1 || Call.arg_size() != FT->getNumParams())
+    return unsupported("dxil: dxil op without an opcode");
+  auto *OpConstant = dyn_cast<ConstantInt>(Call.getArgOperand(0));
+  if (!OpConstant || !OpConstant->getType()->isIntegerTy(32))
+    return unsupported("dxil: non-constant dxil op");
+  uint32_t Op = OpConstant->getZExtValue();
+  auto *Signature = DxilOpSignatureOf(Op);
+  if (!Signature)
+    return unsupported("dxil: unknown dxil op " + std::to_string(Op));
+  StringRef Types(Signature->Types);
+  if (Types.contains('?'))
+    return unsupported("dxil: dxil op " + std::to_string(Op) + ", which the converter does not take");
+  if (Types.size() != FT->getNumParams() + 1)
+    return unsupported(
+        "dxil: dxil op " + std::to_string(Op) + " with " + std::to_string(FT->getNumParams()) + " operands, not " +
+        std::to_string(Types.size() - 1)
+    );
+
+  auto TypeAt = [&](size_t I) { return I == 0 ? FT->getReturnType() : FT->getParamType(I - 1); };
+  Type *Overload = nullptr;
+  for (size_t I = 0; I < Types.size() && !Overload; I++) {
+    if (Types[I] == 'o')
+      Overload = TypeAt(I);
+    else if ((Types[I] == 'r' || Types[I] == 'c') && isa<StructType>(TypeAt(I)) &&
+             cast<StructType>(TypeAt(I))->getNumElements() > 0)
+      Overload = cast<StructType>(TypeAt(I))->getElementType(0);
+  }
+  if (Overload && !IsOverloadAllowed(Overload, Signature->Overloads))
+    return unsupported("dxil: dxil op " + std::to_string(Op) + " with an overload DXIL does not allow");
+
+  auto &C = Call.getContext();
+  auto *I32 = Type::getInt32Ty(C);
+  auto *F32 = Type::getFloatTy(C);
+  for (size_t I = 0; I < Types.size(); I++) {
+    Type *T = TypeAt(I);
+    bool Matches;
+    switch (Types[I]) {
+    // clang-format off
+    case 'v': Matches = T->isVoidTy(); break;
+    case 'o': Matches = T == Overload; break;
+    case '1': Matches = T->isIntegerTy(1); break;
+    case '8': Matches = T->isIntegerTy(8); break;
+    case 'w': Matches = T->isIntegerTy(16); break;
+    case 'i': Matches = T->isIntegerTy(32); break;
+    case 'l': Matches = T->isIntegerTy(64); break;
+    case 'h': Matches = T->isHalfTy(); break;
+    case 'f': Matches = T->isFloatTy(); break;
+    case 'd': Matches = T->isDoubleTy(); break;
+    case 'R': Matches = IsStructOf(T, {Type::getInt8PtrTy(C)}); break;
+    case 'D': Matches = IsStructOf(T, {I32, I32, I32, I32}); break;
+    case 'P': Matches = IsStructOf(T, {F32, F32}); break;
+    case 'C': Matches = IsStructOf(T, {I32, Type::getInt1Ty(C)}); break;
+    case 'T':
+    case 'S': Matches = IsStructOf(T, {I32, I32}); break;
+    case 'F': Matches = IsStructOf(T, {I32, I32, I32, I32}); break;
+    case 'r': Matches = Overload && IsStructOf(T, {Overload, Overload, Overload, Overload, I32}); break;
+    case 'c': Matches = Overload && IsCBufRetOf(T, Overload); break;
+    default: Matches = false; break;
+    // clang-format on
+    }
+    if (!Matches && I == 0)
+      return unsupported("dxil: dxil op " + std::to_string(Op) + " with the wrong return type");
+    if (!Matches)
+      return unsupported(
+          "dxil: dxil op " + std::to_string(Op) + " with the wrong type of operand " + std::to_string(I - 1)
+      );
+  }
+  return Op;
 }
 
 std::optional<uint32_t>
@@ -844,16 +949,9 @@ Converter::TranslateCall(llvm::CallInst &Call) {
 
 llvm::Expected<llvm::Value *>
 Converter::EmitDxilOp(CallInst &Call) {
-  if (Call.arg_size() < 1)
-    return unsupported("dxil: dxil op without an opcode");
-  auto Op = asU32(Call.getArgOperand(0));
+  auto Op = CheckDxilOpCall(Call);
   if (!Op)
-    return unsupported("dxil: non-constant dxil op");
-  if (Call.arg_size() < DxilOpOperandCount(*Op))
-    return unsupported(
-        "dxil: dxil op " + std::to_string(*Op) + " with " + std::to_string(Call.arg_size()) + " operands, not " +
-        std::to_string(DxilOpOperandCount(*Op))
-    );
+    return Op.takeError();
 
   switch (auto OpId = *Op) {
   case kOpCreateHandle:

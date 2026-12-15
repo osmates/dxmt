@@ -89,6 +89,11 @@ resolve_handle(const llvm::Value *handle) {
     if (auto *callee = ci->getCalledFunction()) {
       StringRef name = callee->getName();
       if (name == "dx.op.createHandle") {
+        auto op = CheckDxilOpCall(*ci);
+        if (!op)
+          return op.takeError();
+        if (*op != kOpCreateHandle)
+          return unsupported("dxil: dx.op.createHandle called as dxil op " + std::to_string(*op));
         auto res_class = asU32(ci->getArgOperand(1));
         auto range = asU32(ci->getArgOperand(2));
         if (!res_class || !range)
@@ -938,7 +943,7 @@ initialize_shader(dxmt::dxbc::SM50ShaderInternal *shader, const Info &info) {
   const EntryPoint &entry = info.entry_points.front();
 
   // Shader model 6.2 lets a program ask for 32-bit denormals kept, which it has no capability bit for, so such a
-  // program runs as any other, with the GPU's own handling; programs run here have flushed them. Said once.
+  // program runs as any other, with the GPU's own handling: Metal may flush denormals and has no control for it.
   if (entry.function && entry.function->hasFnAttribute("fp32-denorm-mode") &&
       entry.function->getFnAttribute("fp32-denorm-mode").getValueAsString() == "preserve") {
     static std::once_flag said;
@@ -1100,20 +1105,11 @@ initialize_shader(dxmt::dxbc::SM50ShaderInternal *shader, const Info &info) {
       auto *callee = ci->getCalledFunction();
       if (!callee || !callee->getName().startswith("dx.op."))
         continue;
-      if (ci->arg_size() < 1)
-        continue;
-      auto opcode = asU32(ci->getArgOperand(0));
+      auto opcode = CheckDxilOpCall(*ci);
       if (!opcode)
-        continue;
-      // The emitters read operands at fixed places, which the op's declaration may not have.
-      if (ci->arg_size() < DxilOpOperandCount(*opcode))
-        return llvm::make_error<UnsupportedFeature>(
-            "dxil: dxil op " + std::to_string(*opcode) + " with " + std::to_string(ci->arg_size()) + " operands"
-        );
+        return opcode.takeError();
 
       auto record_usage = [&](bool read, bool written, bool sampled, bool compared) -> llvm::Error {
-        if (ci->arg_size() < 2)
-          return llvm::make_error<UnsupportedFeature>("dxil: resource op " + std::to_string(*opcode) + " without a handle");
         auto key = resolve_handle(ci->getArgOperand(1));
         if (!key)
           return key.takeError();

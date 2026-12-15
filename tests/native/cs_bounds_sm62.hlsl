@@ -26,3 +26,9 @@ void atomic(uint id : SV_DispatchThreadID) {
   uint previous;
   raw_out.InterlockedCompareExchange(id * 4, before + 1000, before + 2000, previous);
 }
+
+// Four words at a time: a load or a store that runs over a view's end keeps the words inside it.
+[RootSignature(RS)] [numthreads(64, 1, 1)]
+void raw4(uint id : SV_DispatchThreadID) {
+  raw_out.Store4(id * 16, raw_in.Load4(id * 16) + 1000);
+}

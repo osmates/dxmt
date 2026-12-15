@@ -30,6 +30,9 @@ enum class ThreadBuiltin : uint32_t {
 
 llvm::Error unsupported(llvm::StringRef what);
 
+// The opcode of a dx.op call whose callee's type is DXIL's for that operation, from DXC's op table.
+llvm::Expected<uint32_t> CheckDxilOpCall(const llvm::CallInst &Call);
+
 class Converter {
 public:
   Converter(const EntryPoint &entry, dxmt::dxbc::context &ctx);

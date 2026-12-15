@@ -360,28 +360,4 @@ constexpr uint32_t kAtomicOpUMin = 6;
 constexpr uint32_t kAtomicOpUMax = 7;
 constexpr uint32_t kAtomicOpExchange = 8;
 
-// The operands, opcode included, of the operations whose emitters read operands at fixed places; 1 for any other,
-// which reads only what its own checks allow.
-constexpr uint32_t DxilOpOperandCount(uint32_t Op) {
-  switch (Op) {
-  case kOpBufferLoad:
-    return 4;
-  case kOpBufferStore:
-    return 9;
-  case kOpRawBufferLoad:
-    return 6;
-  case kOpRawBufferStore:
-    return 10;
-  case kOpAtomicBinOp:
-  case kOpAtomicCmpXchg:
-    return 7;
-  case kOpTextureLoad:
-    return 9;
-  case kOpTextureStore:
-    return 10;
-  default:
-    return 1;
-  }
-}
-
 } // namespace dxmt::dxil

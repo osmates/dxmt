@@ -16,12 +16,31 @@
  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
  */
 
+#include <algorithm>
+
 #include "d3d12_device.hpp"
 #include "d3d12_pageable.hpp"
 #include "com/com_pointer.hpp"
 #include "dxmt_format.hpp"
 
 namespace dxmt {
+
+// A view's elements within a buffer of `Bytes`, in 64 bits: a view running past the end is cut at it, and one that
+// starts at or past the end, or that BufferSlice cannot hold, is false, for a null descriptor.
+static bool
+SliceWithin(uint64_t Bytes, uint64_t FirstElement, uint64_t ElementCount, uint64_t Stride, BufferSlice &Slice) {
+  if (!Stride || FirstElement >= Bytes / Stride)
+    return false;
+  ElementCount = std::min(ElementCount, Bytes / Stride - FirstElement);
+  uint64_t Offset = FirstElement * Stride, Length = ElementCount * Stride;
+  if (Offset > UINT32_MAX || Length > UINT32_MAX)
+    return false;
+  Slice.firstElement = (uint32_t)FirstElement;
+  Slice.elementCount = (uint32_t)ElementCount;
+  Slice.byteOffset = (uint32_t)Offset;
+  Slice.byteLength = (uint32_t)Length;
+  return true;
+}
 
 class MTLD3D12Buffer : public MTLD3D12Pageable<MTLD3D12Resource> {
   D3D12_RESOURCE_DESC desc_;
@@ -175,10 +194,8 @@ public:
 
     if (ViewDesc.Format == DXGI_FORMAT_UNKNOWN || ViewDesc.Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW) {
       UINT Stride = (ViewDesc.Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW) ? 4 : ViewDesc.Buffer.StructureByteStride;
-      Slice.firstElement = ViewDesc.Buffer.FirstElement;
-      Slice.elementCount = ViewDesc.Buffer.NumElements;
-      Slice.byteOffset = Slice.firstElement * Stride;
-      Slice.byteLength = Slice.elementCount * Stride;
+      if (!SliceWithin(desc_.Width, ViewDesc.Buffer.FirstElement, ViewDesc.Buffer.NumElements, Stride, Slice))
+        return Heap->AddShaderResourceView(Index, &ViewDesc);
       return Heap->AddShaderResourceView(Index, buffer.ptr(), Slice);
     }
 
@@ -188,10 +205,10 @@ public:
       return E_FAIL;
     }
     BufferViewDescriptor view_descriptor{Format.PixelFormat};
-    Slice.firstElement = ViewDesc.Buffer.FirstElement;
-    Slice.elementCount = ViewDesc.Buffer.NumElements;
-    Slice.byteOffset = Format.BytesPerTexel * ViewDesc.Buffer.FirstElement;
-    Slice.byteLength = Format.BytesPerTexel * ViewDesc.Buffer.NumElements;
+    if (!SliceWithin(
+            desc_.Width, ViewDesc.Buffer.FirstElement, ViewDesc.Buffer.NumElements, Format.BytesPerTexel, Slice
+        ))
+      return Heap->AddShaderResourceView(Index, &ViewDesc);
 
     auto view = buffer->createView(view_descriptor);
     return Heap->AddShaderResourceView(Index, buffer.ptr(), view, Slice);
@@ -219,14 +236,13 @@ public:
 
     if (ViewDesc.Format == DXGI_FORMAT_UNKNOWN || ViewDesc.Buffer.Flags & D3D12_BUFFER_UAV_FLAG_RAW) {
       UINT Stride = (ViewDesc.Buffer.Flags & D3D12_BUFFER_UAV_FLAG_RAW) ? 4 : ViewDesc.Buffer.StructureByteStride;
-      Slice.firstElement = ViewDesc.Buffer.FirstElement;
-      Slice.elementCount = ViewDesc.Buffer.NumElements;
-      Slice.byteOffset = Slice.firstElement * Stride;
-      Slice.byteLength = Slice.elementCount * Stride;
-      if (!pCounter)
+      if (!SliceWithin(desc_.Width, ViewDesc.Buffer.FirstElement, ViewDesc.Buffer.NumElements, Stride, Slice))
+        return Heap->AddUnorderedAccessView(Index, &ViewDesc);
+      auto Counter = static_cast<MTLD3D12Buffer *>(pCounter);
+      // A counter must lie within its buffer; one that does not is left out, as a view without one.
+      if (!Counter || (uint64_t)ViewDesc.Buffer.CounterOffsetInBytes + 4 > Counter->desc_.Width)
         return Heap->AddUnorderedAccessView(Index, buffer.ptr(), Slice, nullptr, 0);
 
-      auto Counter = static_cast<MTLD3D12Buffer *>(pCounter);
       return Heap->AddUnorderedAccessView(
           Index, buffer.ptr(), Slice, Counter->buffer.ptr(), ViewDesc.Buffer.CounterOffsetInBytes
       );
@@ -238,10 +254,10 @@ public:
       return E_FAIL;
     }
     BufferViewDescriptor view_descriptor{Format.PixelFormat};
-    Slice.firstElement = ViewDesc.Buffer.FirstElement;
-    Slice.elementCount = ViewDesc.Buffer.NumElements;
-    Slice.byteOffset = Format.BytesPerTexel * ViewDesc.Buffer.FirstElement;
-    Slice.byteLength = Format.BytesPerTexel * ViewDesc.Buffer.NumElements;
+    if (!SliceWithin(
+            desc_.Width, ViewDesc.Buffer.FirstElement, ViewDesc.Buffer.NumElements, Format.BytesPerTexel, Slice
+        ))
+      return Heap->AddUnorderedAccessView(Index, &ViewDesc);
 
     auto view = buffer->createView(view_descriptor);
     return Heap->AddUnorderedAccessView(Index, buffer.ptr(), view, Slice);
