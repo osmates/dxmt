@@ -23,6 +23,7 @@
 #include "util_math.hpp"
 #include "wsi_platform.hpp"
 #include <cassert>
+#include <cstring>
 #include <mutex>
 #ifdef __APPLE__
 #include <sys/mman.h>
@@ -96,10 +97,14 @@ BufferAllocation::BufferAllocation(WMT::Device device, const WMTBufferInfo &info
     placed_buffer = wsi::aligned_malloc(info_.length, DXMT_PAGE_SIZE);
     info_.memory.set(placed_buffer);
   }
-  if (!flags_.test(BufferAllocationFlag::Recycled) || placed_buffer || !TakeRecycledBuffer(info_, obj_))
+  const bool recycled = flags_.test(BufferAllocationFlag::Recycled) && !placed_buffer && TakeRecycledBuffer(info_, obj_);
+  if (!recycled)
     obj_ = device.newBuffer(info_);
   gpuAddress_ = info_.gpu_address;
   mappedMemory_ = info_.memory.get_accessible_or_null();
+  // One process can serve several, and Metal's own buffers come zeroed.
+  if (recycled && mappedMemory_)
+    memset(mappedMemory_, 0, info_.length);
 };
 
 BufferAllocation::BufferAllocation(
