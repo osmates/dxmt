@@ -389,11 +389,15 @@ public:
           auto encoder = cmdbuf.computeCommandEncoder(false);
           encoder.waitForFence(fence_);
 
-          {
+          // Metal takes at most 4 KB of bytes in one command.
+          constexpr size_t kBatch = 4096 / sizeof(OcclusionQueryResolveInfo);
+          for (size_t first = 0; first < data->info.size(); first += kBatch) {
+            const size_t count = std::min(data->info.size() - first, kBatch);
+
             wmtcmd_compute_setbytes cmd_setbytes;
             cmd_setbytes.index = 0;
-            cmd_setbytes.bytes.set(data->info.data());
-            cmd_setbytes.length = data->info.size() * sizeof(OcclusionQueryResolveInfo);
+            cmd_setbytes.bytes.set(data->info.data() + first);
+            cmd_setbytes.length = count * sizeof(OcclusionQueryResolveInfo);
             cmd_setbytes.type = WMTComputeCommandSetBytes;
 
             wmtcmd_compute_setbuffer cmd_setbuffer;
@@ -403,6 +407,7 @@ public:
             cmd_setbuffer.buffer = visibility_buffer;
             cmd_setbuffer.offset = 0;
 
+            // The threadgroup size holds for one encodeCommands call.
             wmtcmd_compute_setpso cmd_setpso;
             cmd_setbuffer.next.set(&cmd_setpso);
             cmd_setpso.type = WMTComputeCommandSetPSO;
@@ -412,7 +417,7 @@ public:
             wmtcmd_compute_dispatch cmd_dispatch;
             cmd_setpso.next.set(&cmd_dispatch);
             cmd_dispatch.type = WMTComputeCommandDispatch;
-            cmd_dispatch.size = {data->info.size(), 1, 1};
+            cmd_dispatch.size = {count, 1, 1};
 
             cmd_dispatch.next.set(nullptr);
             encoder.encodeCommands((wmtcmd_compute_nop *)&cmd_setbytes);
@@ -438,6 +443,8 @@ public:
 
   HRESULT STDMETHODCALLTYPE
   Signal(ID3D12Fence *pFence, UINT64 Value) {
+    if (!pFence)
+      return E_INVALIDARG;
     auto scope = StartCommitting();
     auto &cmdbuf = scope.inflight.cmdbuf;
     static_cast<MTLD3D12Fence *>(pFence)->fence->signal(cmdbuf, Value);
@@ -446,6 +453,8 @@ public:
 
   HRESULT STDMETHODCALLTYPE
   Wait(ID3D12Fence *pFence, UINT64 Value) {
+    if (!pFence)
+      return E_INVALIDARG;
     auto scope = StartCommitting();
     auto &cmdbuf = scope.inflight.cmdbuf;
     static_cast<MTLD3D12Fence *>(pFence)->fence->wait(cmdbuf, Value);
