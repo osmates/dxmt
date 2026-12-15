@@ -369,6 +369,6 @@ bool IsCpuVisibleHeap(const D3D12_HEAP_PROPERTIES *pHeapProps);
 // Mips times array slices times planes.
 UINT GetSubresourceCount(const D3D12_RESOURCE_DESC &Desc);
 
-bool IsD3D12BoxInBounds(D3D12_BOX &box, D3D12_BOX &bounds);
+bool IsD3D12BoxInBounds(const D3D12_BOX &box, const D3D12_BOX &bounds);
 
 } // namespace dxmt

@@ -314,7 +314,13 @@ hands it to one:
   heap is released before the list closes;
 - a list that records more than 256 MB, with a bundle executed 1024 times or
   one `ResolveQueryData` of 2^23 queries, fails to close, the process grows
-  by no more than that, and the allocator takes the next list after a reset;
+  by no more than that, the allocator takes the next list after a reset, and
+  the list itself resets and draws again;
+- a list whose `Close` failed over a query with a begin or an end alone, the
+  heap released after it, resets and counts the samples of its next query;
+- 8 allocators released without a `Reset`, each with a list that drew into a
+  16 MB target of its own, closed or still open, leave the device's memory
+  use as it was;
 - descriptor heaps of D3D12's most descriptors are made, 1,000,000 views or
   2,048 samplers for shaders and 0xFFFFF otherwise, and one more is refused.
   A heap that gets no memory returns E_OUTOFMEMORY;
@@ -392,6 +398,16 @@ hands it to one:
   on a heap of timestamps stay inside it;
 - eight threads make views of one texture and one buffer and record clears
   through them, and every level of every slice ends with its own colour;
+- `CopyTextureRegion` between colour textures, blocks, depth and stencil
+  planes and buffer footprints: pairs of one texel size land, the others
+  change nothing, and the buffer placed after the footprint's stays as it was;
+- copies out of a 4x texture: none into a buffer or a single-sampled texture,
+  by `CopyTextureRegion` or `CopyResource`, all of it into another 4x texture,
+  and a 4x texture of depth and stencil is counted as an unsupported copy;
+- textures up to Direct3D 12's sizes, slices and levels are made, 0 levels as
+  the full chain, and one more of each is refused. Every level of square, long,
+  3D and 1D textures takes `WriteToSubresource`, one past the last doesn't, nor
+  do multisampled and depth-stencil textures;
 - a pipeline without a root signature uses its shader's own, and one whose
   shader has none either isn't made; a root signature over 64 DWORDs is refused;
 - a descriptor never written in a CPU-only heap, copied to a shader-visible

@@ -2,7 +2,7 @@
 #include <windows.h>
 #include <d3d11.h>
 #include <d3d12.h>
-#include <dxgi1_2.h>
+#include <dxgi1_4.h>
 
 #include <directx-native/dxn_shared.h>
 
@@ -5924,9 +5924,537 @@ static void test_list_outgrows_allocator(ID3D12Device *device) {
     CHECK(T, SUCCEEDED(other.list->Reset(one.allocator, nullptr)));
     CHECK(T, SUCCEEDED(other.list->Close()));
     CHECK(T, SUCCEEDED(other.list->Reset(other.allocator, nullptr)));
+    // The list that failed to close starts over like any other.
+    CHECK(T, SUCCEEDED(one.allocator->Reset()) && SUCCEEDED(one.list->Reset(one.allocator, nullptr)));
+    quad.bind(one.list);
+    one.list->DrawInstanced(4, 1, 0, 0);
+    CHECK(T, one.run());
   }
   for (IUnknown *object : {(IUnknown *)to, (IUnknown *)queries, (IUnknown *)bundle, (IUnknown *)allocator})
     object->Release();
+}
+
+// A list whose Close fails can be reset, and then knows nothing of the queries it had, or of their released heap.
+static void test_list_reset_after_failed_close(ID3D12Device *device) {
+  const char *T = "list_reset_after_failed_close";
+  Quad quad(device);
+  CHECK(T, quad.ok());
+  if (!quad.ok())
+    return;
+  for (bool begun : {true, false}) {
+    OneList one(device);
+    D3D12_QUERY_HEAP_DESC qd = {D3D12_QUERY_HEAP_TYPE_OCCLUSION, 4};
+    ID3D12QueryHeap *first = nullptr, *queries = nullptr;
+    device->CreateQueryHeap(&qd, __uuidof(ID3D12QueryHeap), (void **)&first);
+    device->CreateQueryHeap(&qd, __uuidof(ID3D12QueryHeap), (void **)&queries);
+    auto *back = make_buffer(device, D3D12_HEAP_TYPE_READBACK, sizeof(UINT64));
+    CHECK(T, one.ok() && first && queries && back);
+    if (!one.ok() || !first || !queries || !back)
+      return;
+    quad.bind(one.list);
+    if (begun)
+      one.list->BeginQuery(first, D3D12_QUERY_TYPE_OCCLUSION, 0);
+    one.list->DrawInstanced(4, 1, 0, 0);
+    if (!begun)
+      one.list->EndQuery(first, D3D12_QUERY_TYPE_OCCLUSION, 0);
+    CHECK(T, FAILED(one.list->Close()));
+    first->Release();
+    CHECK(T, SUCCEEDED(one.allocator->Reset()));
+    CHECK(T, SUCCEEDED(one.list->Reset(one.allocator, nullptr)));
+    quad.bind(one.list);
+    one.list->BeginQuery(queries, D3D12_QUERY_TYPE_OCCLUSION, 0);
+    one.list->DrawInstanced(4, 1, 0, 0);
+    one.list->EndQuery(queries, D3D12_QUERY_TYPE_OCCLUSION, 0);
+    one.list->ResolveQueryData(queries, D3D12_QUERY_TYPE_OCCLUSION, 0, 1, back, 0);
+    CHECK(T, one.run());
+    UINT64 *samples = nullptr;
+    CHECK(T, SUCCEEDED(back->Map(0, nullptr, (void **)&samples)) && *samples == 64 * 64);
+    queries->Release();
+    back->Release();
+  }
+}
+
+// An allocator released without a Reset gives back what its lists recorded, whether they closed or not.
+static void test_allocator_released(ID3D12Device *device) {
+  const char *T = "allocator_released";
+  constexpr UINT kRounds = 8;
+  IDXGIFactory4 *factory = nullptr;
+  IDXGIAdapter3 *adapter = nullptr;
+  CreateDXGIFactory1(__uuidof(IDXGIFactory4), (void **)&factory);
+  if (factory)
+    factory->EnumAdapterByLuid(device->GetAdapterLuid(), __uuidof(IDXGIAdapter3), (void **)&adapter);
+  Quad quad(device);
+  CHECK(T, adapter && quad.ok());
+  if (!adapter || !quad.ok())
+    return;
+  auto used = [&] {
+    DXGI_QUERY_VIDEO_MEMORY_INFO info = {};
+    adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info);
+    return (int64_t)info.CurrentUsage;
+  };
+  auto *targets = make_heap(device, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, false);
+  const auto rtv = targets->GetCPUDescriptorHandleForHeapStart();
+  for (bool closed : {true, false}) {
+    const int64_t before = used();
+    for (UINT i = 0; i < kRounds; i++) {
+      OneList one(device);
+      auto *target = make_texture_array(device, 2048, 2048, 1, 1, 1, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+      if (!one.ok() || !target)
+        return;
+      device->CreateRenderTargetView(target, nullptr, rtv);
+      quad.bind(one.list);
+      one.list->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+      one.list->ClearRenderTargetView(rtv, kRed, 0, nullptr);
+      one.list->DrawInstanced(4, 1, 0, 0);
+      if (closed)
+        CHECK(T, one.run());
+      target->Release();
+    }
+    device->CreateRenderTargetView(quad.target, nullptr, rtv);
+    const int64_t grown = used() - before;
+    printf("[INFO] %s: %u lists %s, %lld MB\n", T, kRounds, closed ? "run" : "left open", (long long)(grown >> 20));
+    CHECK(T, grown < 48ll << 20);
+  }
+  for (IUnknown *object : {(IUnknown *)targets, (IUnknown *)adapter, (IUnknown *)factory})
+    object->Release();
+}
+
+// A texture has the levels its description says, so an update names only levels Metal has.
+static void test_texture_limits(ID3D12Device *device) {
+  const char *T = "texture_limits";
+  const auto d1 = D3D12_RESOURCE_DIMENSION_TEXTURE1D, d2 = D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+             d3 = D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+  const auto rgba8 = DXGI_FORMAT_R8G8B8A8_UNORM;
+  auto make = [&](D3D12_RESOURCE_DIMENSION dimension, UINT64 width, UINT height, UINT16 depth, UINT16 mips,
+                  DXGI_FORMAT format, UINT samples, D3D12_RESOURCE_FLAGS flags) {
+    D3D12_RESOURCE_DESC td = {};
+    td.Dimension = dimension;
+    td.Width = width;
+    td.Height = height;
+    td.DepthOrArraySize = depth;
+    td.MipLevels = mips;
+    td.Format = format;
+    td.SampleDesc.Count = samples;
+    td.Flags = flags;
+    D3D12_HEAP_PROPERTIES cpu = {D3D12_HEAP_TYPE_CUSTOM, D3D12_CPU_PAGE_PROPERTY_WRITE_BACK, D3D12_MEMORY_POOL_L0};
+    ID3D12Resource *texture = nullptr;
+    device->CreateCommittedResource(&cpu, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                    __uuidof(ID3D12Resource), (void **)&texture);
+    // Windows gives an invalid description no size.
+    CHECK(T, (device->GetResourceAllocationInfo(0, 1, &td).SizeInBytes == UINT64_MAX) == !texture);
+    return texture;
+  };
+
+  const struct {
+    const char *name;
+    D3D12_RESOURCE_DIMENSION dimension;
+    UINT64 width;
+    UINT height;
+    UINT16 depth, mips, levels; // no levels: refused
+    UINT samples = 1;
+  } made[] = {
+      {"16x16, 31 levels", d2, 16, 16, 1, 31, 0},
+      {"16x16, 6 levels", d2, 16, 16, 1, 6, 0},
+      {"16x16, 5 levels", d2, 16, 16, 1, 5, 5},
+      {"16x16, the full chain", d2, 16, 16, 1, 0, 5},
+      {"3 slices of 16x16, the full chain", d2, 16, 16, 3, 0, 5},
+      {"64 slices of 16x16, 7 levels", d2, 16, 16, 64, 7, 0},
+      {"256x4, 9 levels", d2, 256, 4, 1, 9, 9},
+      {"256x4, 10 levels", d2, 256, 4, 1, 10, 0},
+      {"32x16x8, 6 levels", d3, 32, 16, 8, 6, 6},
+      {"32x16x8, 7 levels", d3, 32, 16, 8, 7, 0},
+      {"4x4x64, the full chain", d3, 4, 4, 64, 0, 7},
+      {"64 wide, 7 levels", d1, 64, 1, 1, 7, 7},
+      {"64 wide, 8 levels", d1, 64, 1, 1, 8, 0},
+      {"4 samples", d2, 16, 16, 1, 1, 1, 4},
+      {"4 samples, the full chain", d2, 16, 16, 1, 0, 1, 4},
+      {"4 samples, 2 levels", d2, 16, 16, 1, 2, 0, 4},
+      {"16384 wide 1D", d1, 16384, 1, 1, 1, 1},
+      {"16385 wide 1D", d1, 16385, 1, 1, 1, 0},
+      {"2 high 1D", d1, 64, 2, 1, 1, 0},
+      {"1D of 4 samples", d1, 64, 1, 1, 1, 0, 4},
+      {"2049 slices of 1D", d1, 4, 1, 2049, 1, 0},
+      {"16384x1", d2, 16384, 1, 1, 1, 1},
+      {"1x16384", d2, 1, 16384, 1, 1, 1},
+      {"16385x1", d2, 16385, 1, 1, 1, 0},
+      {"1x16385", d2, 1, 16385, 1, 1, 0},
+      {"2^32 + 16 wide", d2, (1ull << 32) + 16, 16, 1, 1, 0},
+      {"2048 slices", d2, 4, 4, 2048, 1, 1},
+      {"2049 slices", d2, 4, 4, 2049, 1, 0},
+      {"2048x1x1", d3, 2048, 1, 1, 1, 1},
+      {"2049x1x1", d3, 2049, 1, 1, 1, 0},
+      {"1x2049x1", d3, 1, 2049, 1, 1, 0},
+      {"1x1x2048", d3, 1, 1, 2048, 1, 1},
+      {"1x1x2049", d3, 1, 1, 2049, 1, 0},
+      {"3D of 4 samples", d3, 4, 4, 4, 1, 0, 4},
+      {"0 wide", d2, 0, 16, 1, 1, 0},
+      {"0 high", d2, 16, 0, 1, 1, 0},
+      {"0 slices", d2, 16, 16, 0, 1, 0},
+  };
+  for (const auto &c : made) {
+    auto *texture = make(c.dimension, c.width, c.height, c.depth, c.mips, rgba8, c.samples,
+                         c.samples > 1 ? D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET : D3D12_RESOURCE_FLAG_NONE);
+    const UINT levels = texture ? texture->GetDesc().MipLevels : 0;
+    if (levels != c.levels)
+      printf("[INFO] %s: %s has %u levels\n", T, c.name, levels);
+    CHECK(T, levels == c.levels);
+    if (texture)
+      texture->Release();
+  }
+
+  std::vector<uint8_t> texels(256 * 4 * 8, 0x5a), back(texels.size());
+  const struct {
+    const char *name;
+    D3D12_RESOURCE_DIMENSION dimension;
+    UINT width, height;
+    UINT16 depth;
+    UINT count; // of subresources
+  } updated[] = {
+      {"16x16", d2, 16, 16, 1, 5},       {"3 slices of 16x16", d2, 16, 16, 3, 15}, {"256x4", d2, 256, 4, 1, 9},
+      {"32x16x8", d3, 32, 16, 8, 6}, {"64 wide", d1, 64, 1, 1, 7},             {"2 slices of 1D", d1, 64, 1, 2, 14},
+  };
+  for (const auto &c : updated) {
+    auto *texture = make(c.dimension, c.width, c.height, c.depth, 0, rgba8, 1, D3D12_RESOURCE_FLAG_NONE);
+    CHECK(T, texture);
+    if (!texture)
+      continue;
+    for (UINT i = 0; i < c.count; i++) {
+      CHECK(T, SUCCEEDED(texture->WriteToSubresource(i, nullptr, texels.data(), 256 * 4, 256 * 4)));
+      back.assign(back.size(), 0);
+      CHECK(T, SUCCEEDED(texture->ReadFromSubresource(back.data(), 256 * 4, 256 * 4, i, nullptr)) &&
+                   !memcmp(back.data(), texels.data(), 4));
+    }
+    const D3D12_BOX one = {0, 0, 0, 1, 1, 1};
+    for (UINT i : {c.count, c.count + 1, 2 * c.count, 30u, ~0u}) {
+      CHECK(T, texture->WriteToSubresource(i, &one, texels.data(), 4, 4) == E_INVALIDARG);
+      CHECK(T, texture->ReadFromSubresource(back.data(), 4, 4, i, &one) == E_INVALIDARG);
+    }
+    texture->Release();
+  }
+
+  const struct {
+    DXGI_FORMAT format;
+    UINT samples;
+    D3D12_RESOURCE_FLAGS flags;
+  } refused[] = {
+      {rgba8, 4, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET},
+      {DXGI_FORMAT_D32_FLOAT, 1, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL},
+      {DXGI_FORMAT_R32_TYPELESS, 1, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL},
+      {DXGI_FORMAT_R24G8_TYPELESS, 1, D3D12_RESOURCE_FLAG_NONE},
+      {DXGI_FORMAT_R32G8X24_TYPELESS, 1, D3D12_RESOURCE_FLAG_NONE},
+      {DXGI_FORMAT_D32_FLOAT, 1, D3D12_RESOURCE_FLAG_NONE},
+      {DXGI_FORMAT_D16_UNORM, 1, D3D12_RESOURCE_FLAG_NONE},
+  };
+  for (const auto &c : refused) {
+    auto *texture = make(d2, 16, 16, 1, 1, c.format, c.samples, c.flags);
+    CHECK(T, texture);
+    if (!texture)
+      continue;
+    for (UINT i : {0u, 1u}) {
+      CHECK(T, texture->WriteToSubresource(i, nullptr, texels.data(), 256, 0) == E_INVALIDARG);
+      CHECK(T, texture->ReadFromSubresource(back.data(), 256, 0, i, nullptr) == E_INVALIDARG);
+    }
+    texture->Release();
+  }
+  // Colour of the same texel sizes is written.
+  for (auto format : {DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R16_TYPELESS}) {
+    auto *texture = make(d2, 16, 16, 1, 1, format, 1, D3D12_RESOURCE_FLAG_NONE);
+    CHECK(T, texture && SUCCEEDED(texture->WriteToSubresource(0, nullptr, texels.data(), 256, 0)));
+    if (texture)
+      texture->Release();
+  }
+}
+
+// Two buffers next to each other in one heap, with an upload and a readback buffer four times the size of one.
+struct Neighbours {
+  static constexpr UINT64 kSize = 65536;
+  ID3D12Heap *heap = nullptr;
+  ID3D12Resource *first = nullptr, *second = nullptr, *upload = nullptr, *back = nullptr;
+  uint8_t *up = nullptr, *down = nullptr;
+
+  explicit Neighbours(ID3D12Device *device) {
+    D3D12_HEAP_DESC hd = {2 * kSize, {D3D12_HEAP_TYPE_DEFAULT}, 0, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS};
+    device->CreateHeap(&hd, __uuidof(ID3D12Heap), (void **)&heap);
+    upload = make_buffer(device, D3D12_HEAP_TYPE_UPLOAD, 4 * kSize);
+    back = make_buffer(device, D3D12_HEAP_TYPE_READBACK, 4 * kSize);
+    if (!heap || !upload || !back)
+      return;
+    D3D12_RESOURCE_DESC bd = upload->GetDesc();
+    bd.Width = kSize;
+    for (auto **buffer : {&first, &second})
+      device->CreatePlacedResource(heap, buffer == &first ? 0 : kSize, &bd, D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                   __uuidof(ID3D12Resource), (void **)buffer);
+    upload->Map(0, nullptr, (void **)&up);
+    back->Map(0, nullptr, (void **)&down);
+    if (!ok())
+      return;
+    // Numbers a depth plane keeps, then zeros for the first buffer, then 0xb0 for the second.
+    for (UINT i = 0; i < kSize / 4; i++)
+      ((float *)up)[i] = (i % 64 + 1) / 64.0f;
+    memset(up + kSize, 0, kSize);
+    memset(up + 2 * kSize, 0xb0, kSize);
+  }
+
+  ~Neighbours() {
+    for (IUnknown *object :
+         {(IUnknown *)first, (IUnknown *)second, (IUnknown *)heap, (IUnknown *)upload, (IUnknown *)back})
+      if (object)
+        object->Release();
+  }
+
+  bool ok() const { return first && second && up && down; }
+
+  void reset(ID3D12GraphicsCommandList *list) const {
+    list->CopyBufferRegion(first, 0, upload, kSize, kSize);
+    list->CopyBufferRegion(second, 0, upload, 2 * kSize, kSize);
+  }
+
+  // To `down`, after the first kSize bytes.
+  void read(ID3D12GraphicsCommandList *list) const {
+    list->CopyBufferRegion(back, kSize, first, 0, kSize);
+    list->CopyBufferRegion(back, 2 * kSize, second, 0, kSize);
+  }
+
+  // The bytes of the second buffer that changed.
+  UINT past() const { return kSize - std::count(down + 2 * kSize, down + 3 * kSize, 0xb0); }
+};
+
+// A copy between formats of two texel sizes is left out: Metal sizes it by the texture, so it would leave the buffer
+// the footprint fits in. One between two formats of the same size moves the bytes.
+static void test_copy_texel_sizes(ID3D12Device *device) {
+  const char *T = "copy_texel_sizes";
+  constexpr UINT64 kSize = Neighbours::kSize;
+  struct Plane {
+    DXGI_FORMAT format;
+    UINT plane, size;
+    UINT texels = 64, rows = 1;
+  };
+  const Plane rgba32 = {DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 16}, rgba8 = {DXGI_FORMAT_R8G8B8A8_UNORM, 0, 4},
+              r32 = {DXGI_FORMAT_R32_FLOAT, 0, 4}, r8 = {DXGI_FORMAT_R8_UINT, 0, 1},
+              bc1 = {DXGI_FORMAT_BC1_UNORM, 0, 8, 64, 4}, d32 = {DXGI_FORMAT_D32_FLOAT, 0, 4},
+              depth = {DXGI_FORMAT_D32_FLOAT_S8X24_UINT, 0, 4},
+              stencil = {DXGI_FORMAT_D32_FLOAT_S8X24_UINT, 1, 1}, depth24 = {DXGI_FORMAT_R24G8_TYPELESS, 0, 4},
+              r32t = {DXGI_FORMAT_R32_TYPELESS, 0, 4}, r8t = {DXGI_FORMAT_R8_TYPELESS, 0, 1};
+  auto own = [&](const Plane &p) {
+    return p.format == depth.format || p.format == depth24.format ? (p.plane ? r8t : r32t) : p;
+  };
+  auto bytes = [](const Plane &p) { return p.format == DXGI_FORMAT_BC1_UNORM ? 16 * p.size : p.texels * p.size; };
+  auto texture_of = [&](const Plane &p) {
+    const bool is_depth = p.format == depth.format || p.format == d32.format || p.format == depth24.format;
+    return make_texture(device, p.format, is_depth ? D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL : D3D12_RESOURCE_FLAG_NONE);
+  };
+  auto in_texture = [](ID3D12Resource *texture, const Plane &p) {
+    D3D12_TEXTURE_COPY_LOCATION at = {texture, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+    at.SubresourceIndex = p.plane;
+    return at;
+  };
+  auto in_buffer = [](ID3D12Resource *buffer, UINT64 offset, const Plane &p) {
+    D3D12_TEXTURE_COPY_LOCATION at = {buffer, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
+    at.PlacedFootprint = {offset, {p.format, p.texels, p.rows, 1, 1024}};
+    return at;
+  };
+
+  Neighbours buffer(device);
+  CHECK(T, buffer.ok());
+  if (!buffer.ok())
+    return;
+  auto *upload = buffer.upload, *back = buffer.back, *first = buffer.first;
+  const uint8_t *up = buffer.up, *down = buffer.down;
+
+  // 'n' for the numbers, '0' for zeros, 'b' with a byte of the second buffer, '?' for anything else.
+  auto kind = [&](const uint8_t *data, size_t size) {
+    if (!memcmp(data, up, size))
+      return 'n';
+    if (!memcmp(data, up + kSize, size))
+      return '0';
+    return memchr(data, 0xb0, size) ? 'b' : '?';
+  };
+
+  const struct {
+    const char *name;
+    Plane from, to;
+    bool copied;
+  } textures[] = {
+      {"rgba32 to depth", rgba32, depth, false},
+      {"depth to rgba32", depth, rgba32, false},
+      {"r8 to depth", r8, depth, false},
+      {"stencil to r32", stencil, r32, false},
+      {"r32 to stencil", r32, stencil, false},
+      {"rgba32 to rgba8", rgba32, rgba8, false},
+      {"rgba8 to rgba32", rgba8, rgba32, false},
+      {"bc1 to rgba8", bc1, rgba8, false},
+      {"depth to stencil", depth, stencil, false},
+      {"r32 to depth", r32, depth, true},
+      {"depth to r32", depth, r32, true},
+      {"r8 to stencil", r8, stencil, true},
+      {"stencil to r8", stencil, r8, true},
+      {"depth to depth", depth, depth, true},
+      {"stencil to stencil", stencil, stencil, true},
+      {"depth to a 24-bit depth", depth, depth24, true},
+      {"rgba8 to r32", rgba8, r32, true},
+  };
+  for (const auto &t : textures) {
+    OneList one(device);
+    auto *from = texture_of(t.from), *to = texture_of(t.to);
+    CHECK(T, one.ok() && from && to);
+    if (!one.ok() || !from || !to)
+      continue;
+    const auto source = in_texture(from, t.from), target = in_texture(to, t.to);
+    const auto numbers = in_buffer(upload, 0, own(t.from)), zeros = in_buffer(upload, kSize, own(t.to)),
+               out = in_buffer(back, 0, own(t.to));
+    const D3D12_BOX box = {0, 0, 0, t.from.texels, t.from.rows, 1}, to_box = {0, 0, 0, t.to.texels, t.to.rows, 1};
+    one.list->CopyTextureRegion(&source, 0, 0, 0, &numbers, nullptr);
+    one.list->CopyTextureRegion(&target, 0, 0, 0, &zeros, nullptr);
+    one.list->CopyTextureRegion(&target, 0, 0, 0, &source, &box);
+    one.list->CopyTextureRegion(&out, 0, 0, 0, &target, &to_box);
+    memset(buffer.down, 0xee, kSize);
+    const char got = one.run() ? kind(down, bytes(t.to)) : '!';
+    if (got != (t.copied ? 'n' : '0'))
+      printf("[INFO] %s: %s, %c\n", T, t.name, got);
+    CHECK(T, got == (t.copied ? 'n' : '0'));
+    from->Release();
+    to->Release();
+  }
+
+  const struct {
+    const char *name;
+    Plane texture, footprint;
+    bool copied;
+  } buffers[] = {
+      {"rgba32 as r8", rgba32, r8, false},     {"rgba32 as rgba8", rgba32, rgba8, false},
+      {"rgba8 as r8", rgba8, r8, false},       {"rgba8 as rgba32", rgba8, rgba32, false},
+      {"depth as r8", depth, r8, false},       {"stencil as r32", stencil, r32, false},
+      {"depth as rgba32", depth, rgba32, false}, {"d32 as r8", d32, r8, false},
+      {"rgba32", rgba32, rgba32, true},        {"rgba8 as r32", rgba8, r32, true},
+      {"depth as r32", depth, r32t, true},     {"stencil as r8", stencil, r8t, true},
+      {"depth as r24g8", depth24, depth24, true}, {"d32 as r32", d32, r32, true},
+      {"bc1", bc1, bc1, true},
+  };
+  for (const auto &t : buffers) {
+    const UINT64 end = kSize - 1024 + (bytes(t.footprint) < 512 ? 512 : 0);
+    auto *texture = texture_of(t.texture);
+    OneList out(device), in(device);
+    CHECK(T, out.ok() && in.ok() && texture);
+    if (!out.ok() || !in.ok() || !texture)
+      continue;
+    const auto subresource = in_texture(texture, t.texture);
+    const auto numbers = in_buffer(upload, 0, own(t.texture)), zeros = in_buffer(upload, kSize, own(t.texture)),
+               at_end = in_buffer(first, end, t.footprint), read = in_buffer(back, 0, own(t.texture));
+    const D3D12_BOX box = {0, 0, 0, t.texture.texels, t.texture.rows, 1};
+    // Out to the end of the first buffer.
+    out.list->CopyTextureRegion(&subresource, 0, 0, 0, &numbers, nullptr);
+    buffer.reset(out.list);
+    out.list->CopyTextureRegion(&at_end, 0, 0, 0, &subresource, &box);
+    buffer.read(out.list);
+    const bool out_ran = out.run();
+    const char written = out_ran ? kind(down + kSize + end, bytes(t.footprint)) : '!';
+    const UINT past = buffer.past();
+    // In from there.
+    in.list->CopyTextureRegion(&subresource, 0, 0, 0, &zeros, nullptr);
+    in.list->CopyBufferRegion(first, end, upload, 0, kSize - end);
+    in.list->CopyTextureRegion(&subresource, 0, 0, 0, &at_end, nullptr);
+    in.list->CopyTextureRegion(&read, 0, 0, 0, &subresource, &box);
+    const char taken = in.run() ? kind(down, bytes(t.texture)) : '!';
+    const char expected = t.copied ? 'n' : '0';
+    if (written != expected || taken != expected || past)
+      printf("[INFO] %s: %s, out %c with %u bytes past the buffer, in %c\n", T, t.name, written, past, taken);
+    CHECK(T, written == expected && !past);
+    CHECK(T, taken == expected);
+    texture->Release();
+  }
+}
+
+// Metal copies every sample of a texel: to a buffer, or to a texture with fewer, that would be more than there is room
+// for. One texture of four samples still copies to another.
+static void test_copy_multisampled(ID3D12Device *device) {
+  const char *T = "copy_multisampled";
+  constexpr UINT64 kSize = Neighbours::kSize;
+  const auto target = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+  Neighbours buffer(device);
+  auto *from = make_texture_array(device, 64, 64, 1, 1, 4, target);
+  auto *to = make_texture_array(device, 64, 64, 1, 1, 4, target);
+  auto *single = make_texture_array(device, 64, 64, 1, 1, 1, target);
+  auto *targets = make_heap(device, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 3, false);
+  CHECK(T, buffer.ok() && from && to && single && targets);
+  if (!buffer.ok() || !from || !to || !single || !targets)
+    return;
+  auto rtv = [&](UINT i) {
+    return at(device, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, targets->GetCPUDescriptorHandleForHeapStart(), i);
+  };
+  UINT views = 0;
+  for (auto *texture : {from, to, single})
+    device->CreateRenderTargetView(texture, nullptr, rtv(views++));
+  auto whole = [](ID3D12Resource *resource) {
+    return D3D12_TEXTURE_COPY_LOCATION{resource, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+  };
+  const auto source = whole(from);
+
+  OneList out(device);
+  CHECK(T, out.ok());
+  D3D12_TEXTURE_COPY_LOCATION at_end = {buffer.first, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
+  at_end.PlacedFootprint = {kSize - 16 * 256, {DXGI_FORMAT_R8G8B8A8_UNORM, 64, 16, 1, 256}};
+  const D3D12_BOX box = {0, 0, 0, 64, 16, 1};
+  out.list->ClearRenderTargetView(rtv(0), kRed, 0, nullptr);
+  buffer.reset(out.list);
+  out.list->CopyTextureRegion(&at_end, 0, 0, 0, &source, &box);
+  buffer.read(out.list);
+  CHECK(T, out.run());
+  CHECK(T, (UINT64)std::count(buffer.down + kSize, buffer.down + 2 * kSize, 0) == kSize);
+  CHECK(T, !buffer.past());
+
+  std::vector<UINT> texels;
+  auto all = [&](UINT texel) {
+    return texels.size() == 64 * 64 && std::count(texels.begin(), texels.end(), texel) == 64 * 64;
+  };
+  for (bool region : {true, false}) {
+    CHECK(T, texels_after(device, single, 0,
+                          [&](ID3D12GraphicsCommandList *list) {
+                            const auto dst = whole(single);
+                            list->ClearRenderTargetView(rtv(0), kRed, 0, nullptr);
+                            list->ClearRenderTargetView(rtv(2), kGreen, 0, nullptr);
+                            if (region)
+                              list->CopyTextureRegion(&dst, 0, 0, 0, &source, nullptr);
+                            else
+                              list->CopyResource(single, from);
+                          },
+                          texels) &&
+                 all(kGreenTexel));
+    CHECK(T, texels_after(device, single, 0,
+                          [&](ID3D12GraphicsCommandList *list) {
+                            const auto dst = whole(to);
+                            list->ClearRenderTargetView(rtv(0), kRed, 0, nullptr);
+                            list->ClearRenderTargetView(rtv(1), kGreen, 0, nullptr);
+                            if (region)
+                              list->CopyTextureRegion(&dst, 0, 0, 0, &source, nullptr);
+                            else
+                              list->CopyResource(to, from);
+                            list->ResolveSubresource(single, 0, to, 0, DXGI_FORMAT_R8G8B8A8_UNORM);
+                          },
+                          texels) &&
+                 all(kRedTexel));
+  }
+
+  // Depth goes through a buffer, so its samples have nowhere to go.
+  D3D12_RESOURCE_DESC dd = from->GetDesc();
+  dd.Format = DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
+  dd.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+  D3D12_HEAP_PROPERTIES heap = {D3D12_HEAP_TYPE_DEFAULT};
+  ID3D12Resource *depth[2] = {};
+  for (auto &texture : depth)
+    device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &dd, D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                    __uuidof(ID3D12Resource), (void **)&texture);
+  OneList last(device);
+  CHECK(T, depth[0] && depth[1] && last.ok());
+  if (depth[0] && depth[1] && last.ok()) {
+    const auto dst = whole(depth[0]), src = whole(depth[1]);
+    CHECK(T, unsupported(DXMT_UNSUPPORTED_COPY,
+                         [&] { last.list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr); }));
+    CHECK(T, last.run());
+  }
+  for (IUnknown *object : {(IUnknown *)depth[0], (IUnknown *)depth[1], (IUnknown *)from, (IUnknown *)to,
+                           (IUnknown *)single, (IUnknown *)targets})
+    if (object)
+      object->Release();
 }
 
 // D3D12 holds a heap shaders read to 1,000,000 views or 2,048 samplers. One that finds no memory says so.
@@ -6101,6 +6629,11 @@ static const IsolatedTest kIsolatedTests[] = {
     {"many_queries", test_many_queries},
     {"queue_null_fence", test_queue_null_fence},
     {"list_outgrows_allocator", test_list_outgrows_allocator},
+    {"list_reset_after_failed_close", test_list_reset_after_failed_close},
+    {"allocator_released", test_allocator_released},
+    {"copy_texel_sizes", test_copy_texel_sizes},
+    {"copy_multisampled", test_copy_multisampled},
+    {"texture_limits", test_texture_limits},
     {"descriptor_heap_limits", test_descriptor_heap_limits},
     {"command_signature_limits", test_command_signature_limits},
 };

@@ -494,7 +494,7 @@ GetSubresourceCount(const D3D12_RESOURCE_DESC &Desc) {
 }
 
 bool
-IsD3D12BoxInBounds(D3D12_BOX &box, D3D12_BOX &bounds) {
+IsD3D12BoxInBounds(const D3D12_BOX &box, const D3D12_BOX &bounds) {
   if (box.left > box.right || box.top > box.bottom || box.front > box.back)
     return false;
   if (box.left < bounds.left)

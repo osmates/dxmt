@@ -110,40 +110,47 @@ MTLD3D12CommandAllocatorImpl::QueryInterface(REFIID riid, void **ppvObject) {
   return E_NOINTERFACE;
 }
 
+void
+MTLD3D12CommandAllocatorImpl::DestroyPasses() {
+  InvalidateCurrentPass();
+  for (auto &encoder_list : encoder_lists_) {
+    EncoderData *pass = encoder_list.next;
+    while (pass) {
+      EncoderData *next = pass->next;
+      switch (pass->type) {
+      case EncoderType::Null:
+        break;
+      case EncoderType::Clear:
+        static_cast<ClearEncoderData *>(pass)->~ClearEncoderData();
+        break;
+      case EncoderType::Render:
+        static_cast<RenderEncoderData *>(pass)->~RenderEncoderData();
+        break;
+      case EncoderType::Blit:
+        static_cast<BlitEncoderData *>(pass)->~BlitEncoderData();
+        break;
+      case EncoderType::Compute:
+        static_cast<ComputeEncoderData *>(pass)->~ComputeEncoderData();
+        break;
+      case EncoderType::Resolve:
+        static_cast<ResolveEncoderData *>(pass)->~ResolveEncoderData();
+        break;
+      case EncoderType::OcclusionQueryResolve:
+        static_cast<OcclusionQueryResolveEncoderData *>(pass)->~OcclusionQueryResolveEncoderData();
+        break;
+      }
+      pass = next;
+    }
+  }
+  encoder_lists_.clear();
+}
+
 HRESULT STDMETHODCALLTYPE
 MTLD3D12CommandAllocatorImpl::Reset() {
   if (encoder_last)
     return E_FAIL;
 
-  for (auto &encoder_list : encoder_lists_) {
-    EncoderData *next = encoder_list.next;
-    while (next) {
-      switch (next->type) {
-      case EncoderType::Null:
-        break;
-      case EncoderType::Clear:
-        reinterpret_cast<ClearEncoderData *>(next)->~ClearEncoderData();
-        break;
-      case EncoderType::Render:
-        reinterpret_cast<RenderEncoderData *>(next)->~RenderEncoderData();
-        break;
-      case EncoderType::Blit:
-        reinterpret_cast<BlitEncoderData *>(next)->~BlitEncoderData();
-        break;
-      case EncoderType::Compute:
-        reinterpret_cast<ComputeEncoderData *>(next)->~ComputeEncoderData();
-        break;
-      case EncoderType::Resolve:
-        reinterpret_cast<ResolveEncoderData *>(next)->~ResolveEncoderData();
-        break;
-      case EncoderType::OcclusionQueryResolve:
-        reinterpret_cast<OcclusionQueryResolveEncoderData *>(next)->~OcclusionQueryResolveEncoderData();
-        break;
-      }
-      next = next->next;
-    }
-  }
-  encoder_lists_.clear();
+  DestroyPasses();
 
   for (auto ptr : spilled_cpu_heap_)
     free(ptr);

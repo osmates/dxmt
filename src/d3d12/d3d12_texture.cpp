@@ -28,8 +28,31 @@
 
 namespace dxmt {
 
+static bool
+IsWithinTextureLimits(const D3D12_RESOURCE_DESC &Desc) {
+  if (!Desc.Width || !Desc.Height || !Desc.DepthOrArraySize)
+    return false;
+  switch (Desc.Dimension) {
+  case D3D12_RESOURCE_DIMENSION_TEXTURE1D:
+    return Desc.Width <= D3D12_REQ_TEXTURE1D_U_DIMENSION && Desc.Height == 1 && Desc.SampleDesc.Count == 1 &&
+           Desc.DepthOrArraySize <= D3D12_REQ_TEXTURE1D_ARRAY_AXIS_DIMENSION;
+  case D3D12_RESOURCE_DIMENSION_TEXTURE2D:
+    return std::max<UINT64>(Desc.Width, Desc.Height) <= D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION &&
+           Desc.DepthOrArraySize <= D3D12_REQ_TEXTURE2D_ARRAY_AXIS_DIMENSION;
+  case D3D12_RESOURCE_DIMENSION_TEXTURE3D:
+    return std::max<UINT64>({Desc.Width, Desc.Height, Desc.DepthOrArraySize}) <=
+               D3D12_REQ_TEXTURE3D_U_V_OR_W_DIMENSION &&
+           Desc.SampleDesc.Count == 1;
+  default:
+    return false;
+  }
+}
+
 HRESULT
 PopulateWMTTextureInfo(WMT::Device Device, WMTTextureInfo &InfoOut, const D3D12_RESOURCE_DESC &Desc) {
+  if (!IsWithinTextureLimits(Desc))
+    return E_INVALIDARG;
+
   MTL_DXGI_FORMAT_DESC Format;
   HRESULT hr = MTLQueryDXGIFormat(Device, Desc.Format, Format);
   if (FAILED(hr))
@@ -106,9 +129,11 @@ PopulateWMTTextureInfo(WMT::Device Device, WMTTextureInfo &InfoOut, const D3D12_
   }
   }
 
-  InfoOut.mipmap_level_count = 32 - __builtin_clz(InfoOut.width | InfoOut.height | InfoOut.depth);
-  if (Desc.MipLevels)
-    InfoOut.mipmap_level_count = std::min<uint32_t>(InfoOut.mipmap_level_count, Desc.MipLevels);
+  const uint32_t full_chain =
+      InfoOut.sample_count > 1 ? 1 : 32 - __builtin_clz(InfoOut.width | InfoOut.height | InfoOut.depth);
+  if (Desc.MipLevels > full_chain)
+    return E_INVALIDARG;
+  InfoOut.mipmap_level_count = Desc.MipLevels ? Desc.MipLevels : full_chain;
   if (!MTLFitsTexelGroups(
           Format, Desc.Width, InfoOut.array_length, InfoOut.mipmap_level_count,
           Desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D || InfoOut.sample_count > 1,
@@ -404,39 +429,45 @@ public:
            (!(box.bottom & 3) || box.bottom == mip.bottom);
   }
 
+  // Where a CPU copy goes, S_FALSE for an empty box. Windows takes no multisampled or depth-stencil texture either.
+  HRESULT
+  FindCpuCopy(UINT Subresource, const D3D12_BOX *pBox, D3D12_BOX &Box, uint32_t &Level, uint32_t &Slice) {
+    MTL_DXGI_FORMAT_DESC Format;
+    if (FAILED(MTLQueryDXGIFormat(device_->GetMTLDevice(), desc_.Format, Format)))
+      return E_INVALIDARG;
+    if ((desc_.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) || desc_.SampleDesc.Count > 1 ||
+        (Format.Flag & (MTL_DXGI_FORMAT_DEPTH_PLANER | MTL_DXGI_FORMAT_STENCIL_PLANER)))
+      return E_INVALIDARG;
+    if (Subresource >= GetSubresourceCount(desc_))
+      return E_INVALIDARG;
+    uint32_t Plane = 0;
+    DecomposeSubresource(desc_, Subresource, &Level, &Slice, &Plane);
+    if (Plane || Level >= texture->miplevelCount() || Slice >= texture->arrayLength())
+      return E_INVALIDARG;
+
+    const D3D12_BOX full_box = GetResourceExtent(desc_, Level);
+    Box = pBox ? *pBox : full_box;
+    if (!IsD3D12BoxInBounds(Box, full_box))
+      return E_INVALIDARG;
+    if (Box.left == Box.right || Box.top == Box.bottom || Box.front == Box.back)
+      return S_FALSE;
+    return IsBoxOnBlocks(Box, full_box, Format) ? S_OK : E_INVALIDARG;
+  }
+
   virtual HRESULT STDMETHODCALLTYPE
   WriteToSubresource(
       UINT DstSubresource, const D3D12_BOX *pDstBox, const void *pSrcData, UINT SrcRowPitch, UINT SrcSlicePitch
   ) {
-    if (desc_.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE3D)
-      SrcSlicePitch = 0;
-    if (desc_.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
+    if (!pSrcData)
       return E_INVALIDARG;
-    if (!pSrcData || DstSubresource >= GetSubresourceCount(desc_))
-      return E_INVALIDARG;
-    uint32_t Level = 0, Slice = 0, Plane = 0;
-    DecomposeSubresource(desc_, DstSubresource, &Level, &Slice, &Plane);
-    if (Plane)
-      return E_INVALIDARG;
-    D3D12_BOX full_box = GetResourceExtent(desc_, Level);
-    D3D12_BOX box = pDstBox ? *pDstBox : full_box;
-
-    if (!IsD3D12BoxInBounds(box, full_box))
-      return E_INVALIDARG;
-
-    if (box.left == box.right || box.top == box.bottom || box.front == box.back)
-      return S_OK;
-
-    MTL_DXGI_FORMAT_DESC Format;
-    if (FAILED(MTLQueryDXGIFormat(device_->GetMTLDevice(), desc_.Format, Format)))
-      return E_INVALIDARG;
-
-    if (!IsBoxOnBlocks(box, full_box, Format))
-      return E_INVALIDARG;
-
+    D3D12_BOX box;
+    uint32_t level = 0, slice = 0;
+    HRESULT hr = FindCpuCopy(DstSubresource, pDstBox, box, level, slice);
+    if (hr != S_OK)
+      return FAILED(hr) ? hr : S_OK;
     texture->current()->texture().replaceRegion(
-        {box.left, box.top, box.front}, {box.right - box.left, box.bottom - box.top, box.back - box.front}, Level,
-        Slice, pSrcData, SrcRowPitch, SrcSlicePitch
+        {box.left, box.top, box.front}, {box.right - box.left, box.bottom - box.top, box.back - box.front}, level,
+        slice, pSrcData, SrcRowPitch, desc_.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? SrcSlicePitch : 0
     );
     return S_OK;
   };
@@ -445,35 +476,16 @@ public:
   ReadFromSubresource(
       void *pDstData, UINT DstRowPitch, UINT DstSlicePitch, UINT SrcSubresource, const D3D12_BOX *pSrcBox
   ) {
-    if (desc_.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE3D)
-      DstSlicePitch = 0;
-    if (desc_.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
+    if (!pDstData)
       return E_INVALIDARG;
-    if (!pDstData || SrcSubresource >= GetSubresourceCount(desc_))
-      return E_INVALIDARG;
-    uint32_t Level = 0, Slice = 0, Plane = 0;
-    DecomposeSubresource(desc_, SrcSubresource, &Level, &Slice, &Plane);
-    if (Plane)
-      return E_INVALIDARG;
-    D3D12_BOX full_box = GetResourceExtent(desc_, Level);
-    D3D12_BOX box = pSrcBox ? *pSrcBox : full_box;
-
-    if (!IsD3D12BoxInBounds(box, full_box))
-      return E_INVALIDARG;
-
-    if (box.left == box.right || box.top == box.bottom || box.front == box.back)
-      return S_OK;
-
-    MTL_DXGI_FORMAT_DESC Format;
-    if (FAILED(MTLQueryDXGIFormat(device_->GetMTLDevice(), desc_.Format, Format)))
-      return E_INVALIDARG;
-
-    if (!IsBoxOnBlocks(box, full_box, Format))
-      return E_INVALIDARG;
-
+    D3D12_BOX box;
+    uint32_t level = 0, slice = 0;
+    HRESULT hr = FindCpuCopy(SrcSubresource, pSrcBox, box, level, slice);
+    if (hr != S_OK)
+      return FAILED(hr) ? hr : S_OK;
     texture->current()->texture().getBytes(
-        {box.left, box.top, box.front}, {box.right - box.left, box.bottom - box.top, box.back - box.front}, Level,
-        Slice, pDstData, DstRowPitch, DstSlicePitch
+        {box.left, box.top, box.front}, {box.right - box.left, box.bottom - box.top, box.back - box.front}, level,
+        slice, pDstData, DstRowPitch, desc_.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? DstSlicePitch : 0
     );
     return S_OK;
   };
