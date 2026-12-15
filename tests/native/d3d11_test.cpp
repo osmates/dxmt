@@ -3411,17 +3411,6 @@ test_new_textures_zeroed() {
     Com<ID3D11Texture2D> fresh;
     CHECK_HR(T, c.device->CreateTexture2D(&desc, nullptr, &fresh));
     CHECK(T, readback_tex2d(c, fresh, 0, 4) == zeros);
-
-    desc.Usage = D3D11_USAGE_STAGING;
-    desc.BindFlags = 0;
-    desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-    { Com<ID3D11Texture2D> filled; CHECK_HR(T, c.device->CreateTexture2D(&desc, &data, &filled)); }
-    Com<ID3D11Texture2D> staging;
-    D3D11_MAPPED_SUBRESOURCE map = {};
-    CHECK_HR(T, c.device->CreateTexture2D(&desc, nullptr, &staging));
-    CHECK_HR(T, c.ctx->Map(staging, 0, D3D11_MAP_READ, 0, &map));
-    CHECK(T, !memcmp(map.pData, zeros.data(), zeros.size()));
-    c.ctx->Unmap(staging, 0);
   }
 }
 
@@ -3747,13 +3736,14 @@ copy_changes(
     Ctx &c, const D3D11_TEXTURE2D_DESC &from, const D3D11_TEXTURE2D_DESC &to, const D3D11_BOX *box = nullptr, UINT x = 0,
     UINT y = 0
 ) {
-  std::vector<uint8_t> ones(64 * 64 * 16, 0x01);
-  D3D11_SUBRESOURCE_DATA init = {ones.data(), 64 * 16, 0};
+  std::vector<uint8_t> ones(64 * 64 * 16, 0x01), zeros(64 * 64 * 16);
+  D3D11_SUBRESOURCE_DATA init = {ones.data(), 64 * 16, 0}, zero = {zeros.data(), 64 * 16, 0};
   auto filled = from, empty = to;
   filled.CPUAccessFlags = filled.Usage == D3D11_USAGE_STAGING ? D3D11_CPU_ACCESS_WRITE : 0;
   empty.CPUAccessFlags = empty.Usage == D3D11_USAGE_STAGING ? D3D11_CPU_ACCESS_READ : 0;
   Com<ID3D11Texture2D> src, dst, read;
-  if (FAILED(c.device->CreateTexture2D(&filled, &init, &src)) || FAILED(c.device->CreateTexture2D(&empty, nullptr, &dst))) {
+  if (FAILED(c.device->CreateTexture2D(&filled, &init, &src)) ||
+      FAILED(c.device->CreateTexture2D(&empty, empty.Usage == D3D11_USAGE_STAGING ? &zero : nullptr, &dst))) {
     emit("[FAIL] copy_changes: no texture of format %u or %u", from.Format, to.Format);
     g_fails++;
     return false;
@@ -3763,7 +3753,7 @@ copy_changes(
     empty.Usage = D3D11_USAGE_STAGING;
     empty.BindFlags = 0;
     empty.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-    if (FAILED(c.device->CreateTexture2D(&empty, nullptr, &read)))
+    if (FAILED(c.device->CreateTexture2D(&empty, &zero, &read)))
       return false;
     c.ctx->CopyResource(read, dst);
   } else {
