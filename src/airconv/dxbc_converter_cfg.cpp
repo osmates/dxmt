@@ -77,7 +77,8 @@ declares_valid_register(const D3D10ShaderBinary::COperandBase &op, D3D10_SB_TOKE
   case D3D11_SB_OPERAND_TYPE_INPUT_PATCH_CONSTANT:
     break;
   default:
-    return true;
+    // What isn't a register, such as a depth output, has no index.
+    return !op.m_IndexDimension;
   }
   const bool render_target = shader_type == D3D10_SB_PIXEL_SHADER && op.m_Type == D3D10_SB_OPERAND_TYPE_OUTPUT;
   const uint32_t limit = render_target ? 8 : 32;
@@ -94,6 +95,13 @@ declares_valid_register(const D3D10ShaderBinary::COperandBase &op, D3D10_SB_TOKE
   return true;
 }
 
+// D3D11's limits on what a program declares.
+constexpr uint32_t kMaxTemps = 4096;
+constexpr uint32_t kMaxControlPoints = 32;
+constexpr uint32_t kMaxGeometryVertices = 1024;
+constexpr uint32_t kMaxGeometryInstances = 32;
+// Each phase of a hull shader declares its registers again.
+constexpr uint32_t kMaxRegisterDeclarations = 4096;
 // What copying functions into their callers may add, in bytes.
 constexpr size_t kMaxInlinedSize = 16 << 20;
 // D3D11 allows calls to nest this deep, and none to reach themselves.
@@ -208,6 +216,10 @@ uses_declared_registers(
     if (!stage_has_operand(stage, O.OperandType(), O.OperandIndexDimension()))
       return false;
     switch (O.OperandType()) {
+    case D3D10_SB_OPERAND_TYPE_TEMP:
+      if (O.RegIndex(0) >= kMaxTemps)
+        return false;
+      break;
     case D3D10_SB_OPERAND_TYPE_INDEXABLE_TEMP:
       if (!indexable_temps.contains(O.RegIndex(0)))
         return false;
@@ -229,6 +241,7 @@ uses_declared_registers(
         continue;
       auto *index = O.OperandIndex(dim);
       if (!stage_has_operand(stage, index->m_RelRegType, 0) ||
+          (index->m_RelRegType == D3D10_SB_OPERAND_TYPE_TEMP && index->m_RelIndex >= kMaxTemps) ||
           (index->m_RelRegType == D3D10_SB_OPERAND_TYPE_INDEXABLE_TEMP && !indexable_temps.contains(index->m_RelIndex)))
         return false;
     }
@@ -259,6 +272,7 @@ read_control_flow(
 
   BasicBlock *bb_current;
   uint32_t phase = ~0u;
+  uint32_t register_declarations = 0;
   std::stack<BasicBlock *> bb_endif;
   std::stack<BasicBlock *> bb_continue_target;
   std::stack<BasicBlock *> bb_break_target;
@@ -712,15 +726,15 @@ read_control_flow(
       break;
     }
     case D3D10_SB_OPCODE_DCL_TEMPS: {
-      if (phase != ~0u) {
-        assert(shader_info.phases.size() > phase);
-        shader_info.phases[phase].tempRegisterCount = Inst.m_TempsDecl.NumTemps;
-        break;
-      }
-      shader_info.tempRegisterCount = Inst.m_TempsDecl.NumTemps;
+      if (Inst.m_TempsDecl.NumTemps > kMaxTemps)
+        return {};
+      auto &temps = phase != ~0u ? shader_info.phases[phase].tempRegisterCount : shader_info.tempRegisterCount;
+      temps = std::max<uint32_t>(temps, Inst.m_TempsDecl.NumTemps);
       break;
     }
     case D3D10_SB_OPCODE_DCL_INDEXABLE_TEMP: {
+      if (Inst.m_IndexableTempDecl.NumRegisters > kMaxTemps)
+        return {};
       if (phase != ~0u) {
         assert(shader_info.phases.size() > phase);
         shader_info.phases[phase].indexableTempRegisterCounts[Inst.m_IndexableTempDecl.IndexableTempNumber] =
@@ -785,7 +799,8 @@ read_control_flow(
     case D3D10_SB_OPCODE_DCL_OUTPUT_SGV:
     case D3D10_SB_OPCODE_DCL_OUTPUT_SIV:
     case D3D10_SB_OPCODE_DCL_OUTPUT: {
-      if (!declares_valid_register(Inst.m_Operands[0], sm50_shader->shader_type))
+      if (!declares_valid_register(Inst.m_Operands[0], sm50_shader->shader_type) ||
+          ++register_declarations > kMaxRegisterDeclarations)
         return {};
       handle_signature(inputParser, outputParser, Inst, sm50_shader, phase);
       break;
@@ -811,9 +826,13 @@ read_control_flow(
       sm50_shader->gs_output_topology = Inst.m_OutputTopologyDecl.Topology;
       break;
     case D3D10_SB_OPCODE_DCL_MAX_OUTPUT_VERTEX_COUNT:
+      if (Inst.m_GSMaxOutputVertexCountDecl.MaxOutputVertexCount > kMaxGeometryVertices)
+        return {};
       sm50_shader->gs_max_vertex_output = Inst.m_GSMaxOutputVertexCountDecl.MaxOutputVertexCount;
       break;
     case D3D11_SB_OPCODE_DCL_GS_INSTANCE_COUNT:
+      if (!Inst.m_GSInstanceCountDecl.InstanceCount || Inst.m_GSInstanceCountDecl.InstanceCount > kMaxGeometryInstances)
+        return {};
       sm50_shader->gs_instance_count = Inst.m_GSInstanceCountDecl.InstanceCount;
       break;
     case D3D11_SB_OPCODE_DCL_STREAM:
@@ -888,6 +907,12 @@ read_control_flow(
       break;
     }
   }
+
+  // Without its declarations a hull shader has ~0 control points.
+  if (sm50_shader->shader_type == D3D11_SB_HULL_SHADER &&
+      (sm50_shader->input_control_point_count > kMaxControlPoints ||
+       sm50_shader->output_control_point_count > kMaxControlPoints))
+    return {};
 
   if (bb_current != bb_return) {
     bb_current->target = BasicBlockUnconditionalBranch{bb_return};

@@ -1008,7 +1008,8 @@ AIRCONV_API int SM50Initialize(
   auto has_valid_registers = [](const CSignatureParser &signature) {
     const D3D11_SIGNATURE_PARAMETER *parameters;
     signature.GetParameters(&parameters);
-    return std::all_of(parameters, parameters + signature.GetNumParameters(), [](auto &parameter) {
+    // 32 registers of 4 components, and the few without one.
+    return signature.GetNumParameters() <= 256 && std::all_of(parameters, parameters + signature.GetNumParameters(), [](auto &parameter) {
       return parameter.Register < 32 || parameter.Register == ~0u;
     });
   };

@@ -221,8 +221,18 @@ convert_dxbc_geometry_shader(
 
   IOHelper io(air, function, types, resource_map);
 
+  // Each emit writes every output, and functions are copied into their callers.
+  constexpr size_t kMaxOutputWrites = 1 << 18;
+  size_t output_writes = 0;
+  auto writes_fit = [&]() {
+    output_writes += 1 + gs_output_handlers.size() + pShaderInternal->clip_distance_scalars.size();
+    return output_writes <= kMaxOutputWrites;
+  };
+
   if (topology == air::MeshOutputTopology::Triangle) {
     resource_map.call_emit = [&]() {
+      if (!writes_fit())
+        return;
       auto current_write_vertex = builder.CreateLoad(types._int, next_write_vertex);
       auto current_vertex_offset = builder.CreateLoad(types._int, vertex_offset);
       auto current_vertex_with_offset = builder.CreateAdd(current_vertex_offset, current_write_vertex);
@@ -273,6 +283,8 @@ convert_dxbc_geometry_shader(
     };
   } else if (topology == air::MeshOutputTopology::Line) {
     resource_map.call_emit = [&]() {
+      if (!writes_fit())
+        return;
       auto current_write_vertex = builder.CreateLoad(types._int, next_write_vertex);
       builder.CreateStore(builder.CreateAdd(one_const, current_write_vertex), next_write_vertex);
 
@@ -315,6 +327,8 @@ convert_dxbc_geometry_shader(
     };
   } else {
     resource_map.call_emit = [&]() {
+      if (!writes_fit())
+        return;
       // only one accumulator to maintain, simple one ~
       auto current_write_vertex = builder.CreateLoad(types._int, next_write_vertex);
       builder.CreateStore(builder.CreateAdd(one_const, current_write_vertex), next_write_vertex);
@@ -501,6 +515,8 @@ convert_dxbc_geometry_shader(
   if (auto err = real_entry.takeError()) {
     return err;
   }
+  if (output_writes > kMaxOutputWrites)
+    return llvm::make_error<UnsupportedFeature>("too many vertices emitted by a geometry shader");
   builder.CreateBr(real_entry.get());
   builder.SetInsertPoint(epilogue_bb);
 
