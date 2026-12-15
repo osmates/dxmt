@@ -497,11 +497,11 @@ public:
     return align(16 * (32 - __builtin_clz(slot_mask)), 16);
   }
 
-  std::tuple<uint64_t, uint64_t>
+  std::tuple<GPUHeapSlice, uint64_t>
   PopulateVertexBufferTable(uint32_t Count) {
     auto slot_mask = pso_graphics_ ? pso_graphics_->slot_mask : 0;
     if (!slot_mask)
-      return {0, 0};
+      return {allocator_->AllocateGPUHeap(0, 16), 0};
     uint32_t max_slot = 32 - __builtin_clz(slot_mask);
     struct VERTEX_BUFFER_ENTRY {
       uint64_t buffer_handle;
@@ -510,10 +510,10 @@ public:
     };
     auto stride = align(sizeof(VERTEX_BUFFER_ENTRY) * max_slot, 16);
 
-    auto [mapped, offset] = allocator_->AllocateGPUHeap(stride * Count, 16);
+    auto table = allocator_->AllocateGPUHeap(stride * Count, 16);
 
     for (unsigned i = 0; i < Count; i++) {
-      VERTEX_BUFFER_ENTRY *entries = (VERTEX_BUFFER_ENTRY *)(reinterpret_cast<char *>(mapped) + i * stride);
+      VERTEX_BUFFER_ENTRY *entries = (VERTEX_BUFFER_ENTRY *)(reinterpret_cast<char *>(table.mapped) + i * stride);
       for (unsigned slot = 0, index = 0; slot < max_slot; slot++) {
         if (!(slot_mask & (1 << slot)))
           continue;
@@ -524,7 +524,7 @@ public:
       };
     }
 
-    return {offset, stride};
+    return {table, stride};
   }
 
   DrawCallStatus
@@ -633,17 +633,17 @@ public:
                                              : DrawCallStatus::Ordinary;
 
     if (dirty_state_.test(DirtyState::VertexBuffer)) {
-      auto [Offset, Stride] = PopulateVertexBufferTable(1);
+      auto [Table, Stride] = PopulateVertexBufferTable(1);
       if (Stride) {
         auto &cmd_vsvb = allocator_->EncodeRenderCommand<wmtcmd_render_setbuffer>();
         cmd_vsvb.type = WMTRenderCommandSetVertexBuffer;
-        cmd_vsvb.buffer = allocator_->gpu_heap_buffer_;
-        cmd_vsvb.offset = Offset;
+        cmd_vsvb.buffer = Table.buffer;
+        cmd_vsvb.offset = Table.offset;
         cmd_vsvb.index = SM50_BINDING_INDEX_VERTEX_BUFFER;
         auto &cmd_osvb = allocator_->EncodeRenderCommand<wmtcmd_render_setbuffer>();
         cmd_osvb.type = WMTRenderCommandSetObjectBuffer;
-        cmd_osvb.buffer = allocator_->gpu_heap_buffer_;
-        cmd_osvb.offset = Offset;
+        cmd_osvb.buffer = Table.buffer;
+        cmd_osvb.offset = Table.offset;
         cmd_osvb.index = SM50_BINDING_INDEX_VERTEX_BUFFER;
       }
       dirty_state_.clr(DirtyState::VertexBuffer);
@@ -651,26 +651,26 @@ public:
 
     if (dirty_state_.test(DirtyState::GraphicsRootArguments) && !SkipResourceBinding) {
       if (rootsig_graphics_) {
-        auto Offset = EncodeRootArgument(rootsig_graphics_.ptr(), rootarg_graphics_staging_);
+        auto Arguments = EncodeRootArgument(rootsig_graphics_.ptr(), rootarg_graphics_staging_);
         auto &cmd_vsargbuf = allocator_->EncodeRenderCommand<wmtcmd_render_setbuffer>();
         cmd_vsargbuf.type = WMTRenderCommandSetVertexBuffer;
-        cmd_vsargbuf.buffer = allocator_->gpu_heap_buffer_;
-        cmd_vsargbuf.offset = Offset;
+        cmd_vsargbuf.buffer = Arguments.buffer;
+        cmd_vsargbuf.offset = Arguments.offset;
         cmd_vsargbuf.index = SM50_BINDING_INDEX_ROOT_ARGUMENTS;
         auto &cmd_fsargbuf = allocator_->EncodeRenderCommand<wmtcmd_render_setbuffer>();
         cmd_fsargbuf.type = WMTRenderCommandSetFragmentBuffer;
-        cmd_fsargbuf.buffer = allocator_->gpu_heap_buffer_;
-        cmd_fsargbuf.offset = Offset;
+        cmd_fsargbuf.buffer = Arguments.buffer;
+        cmd_fsargbuf.offset = Arguments.offset;
         cmd_fsargbuf.index = SM50_BINDING_INDEX_ROOT_ARGUMENTS;
         auto &cmd_osargbuf = allocator_->EncodeRenderCommand<wmtcmd_render_setbuffer>();
         cmd_osargbuf.type = WMTRenderCommandSetObjectBuffer;
-        cmd_osargbuf.buffer = allocator_->gpu_heap_buffer_;
-        cmd_osargbuf.offset = Offset;
+        cmd_osargbuf.buffer = Arguments.buffer;
+        cmd_osargbuf.offset = Arguments.offset;
         cmd_osargbuf.index = SM50_BINDING_INDEX_ROOT_ARGUMENTS;
         auto &cmd_msargbuf = allocator_->EncodeRenderCommand<wmtcmd_render_setbuffer>();
         cmd_msargbuf.type = WMTRenderCommandSetMeshBuffer;
-        cmd_msargbuf.buffer = allocator_->gpu_heap_buffer_;
-        cmd_msargbuf.offset = Offset;
+        cmd_msargbuf.buffer = Arguments.buffer;
+        cmd_msargbuf.offset = Arguments.offset;
         cmd_msargbuf.index = SM50_BINDING_INDEX_ROOT_ARGUMENTS;
       }
       dirty_state_.clr(DirtyState::GraphicsRootArguments);
@@ -678,26 +678,26 @@ public:
 
     if (dirty_state_.test(DirtyState::GraphicsRootSignature) && !SkipResourceBinding) {
       if (rootsig_graphics_) {
-        auto Offset = EncodeStaticSamplers(rootsig_graphics_.ptr());
+        auto Arguments = EncodeStaticSamplers(rootsig_graphics_.ptr());
         auto &cmd_vsargbuf = allocator_->EncodeRenderCommand<wmtcmd_render_setbuffer>();
         cmd_vsargbuf.type = WMTRenderCommandSetVertexBuffer;
-        cmd_vsargbuf.buffer = allocator_->gpu_heap_buffer_;
-        cmd_vsargbuf.offset = Offset;
+        cmd_vsargbuf.buffer = Arguments.buffer;
+        cmd_vsargbuf.offset = Arguments.offset;
         cmd_vsargbuf.index = SM50_BINDING_INDEX_STATIC_SAMPLERS;
         auto &cmd_fsargbuf = allocator_->EncodeRenderCommand<wmtcmd_render_setbuffer>();
         cmd_fsargbuf.type = WMTRenderCommandSetFragmentBuffer;
-        cmd_fsargbuf.buffer = allocator_->gpu_heap_buffer_;
-        cmd_fsargbuf.offset = Offset;
+        cmd_fsargbuf.buffer = Arguments.buffer;
+        cmd_fsargbuf.offset = Arguments.offset;
         cmd_fsargbuf.index = SM50_BINDING_INDEX_STATIC_SAMPLERS;
         auto &cmd_osargbuf = allocator_->EncodeRenderCommand<wmtcmd_render_setbuffer>();
         cmd_osargbuf.type = WMTRenderCommandSetObjectBuffer;
-        cmd_osargbuf.buffer = allocator_->gpu_heap_buffer_;
-        cmd_osargbuf.offset = Offset;
+        cmd_osargbuf.buffer = Arguments.buffer;
+        cmd_osargbuf.offset = Arguments.offset;
         cmd_osargbuf.index = SM50_BINDING_INDEX_STATIC_SAMPLERS;
         auto &cmd_msargbuf = allocator_->EncodeRenderCommand<wmtcmd_render_setbuffer>();
         cmd_msargbuf.type = WMTRenderCommandSetMeshBuffer;
-        cmd_msargbuf.buffer = allocator_->gpu_heap_buffer_;
-        cmd_msargbuf.offset = Offset;
+        cmd_msargbuf.buffer = Arguments.buffer;
+        cmd_msargbuf.offset = Arguments.offset;
         cmd_msargbuf.index = SM50_BINDING_INDEX_STATIC_SAMPLERS;
       }
       dirty_state_.clr(DirtyState::GraphicsRootSignature);
@@ -784,8 +784,8 @@ public:
 
     BumpVisibilityResultOffset();
     if (status == DrawCallStatus::Geometry) {
-      auto [Ptr, Offset] = allocator_->AllocateGPUHeap(sizeof(DXMT_DRAW_DYNAMIC_IB_ARGUMENTS), 32);
-      DXMT_DRAW_DYNAMIC_IB_ARGUMENTS *draw_argument = reinterpret_cast<DXMT_DRAW_DYNAMIC_IB_ARGUMENTS *>(Ptr);
+      auto Arguments = allocator_->AllocateGPUHeap(sizeof(DXMT_DRAW_DYNAMIC_IB_ARGUMENTS), 32);
+      auto *draw_argument = reinterpret_cast<DXMT_DRAW_DYNAMIC_IB_ARGUMENTS *>(Arguments.mapped);
       draw_argument->StartVertexOrIndexLocation = StartVertexLocation;
       draw_argument->VertexOrIndexCountPerInstance = VertexCountPerInstance;
       draw_argument->InstanceCount = InstanceCount;
@@ -799,8 +799,8 @@ public:
 
       auto &cmd_update_draw_args = allocator_->EncodeRenderCommand<wmtcmd_render_setbuffer>();
       cmd_update_draw_args.type = WMTRenderCommandSetObjectBuffer;
-      cmd_update_draw_args.buffer = allocator_->gpu_heap_buffer_;
-      cmd_update_draw_args.offset = Offset;
+      cmd_update_draw_args.buffer = Arguments.buffer;
+      cmd_update_draw_args.offset = Arguments.offset;
       cmd_update_draw_args.index = SM50_BINDING_INDEX_DRAW_ARGUMENTS;
 
       auto &cmd = allocator_->EncodeRenderCommand<wmtcmd_render_draw_meshthreadgroups>();
@@ -812,8 +812,12 @@ public:
     }
 
     if (status == DrawCallStatus::Tessellation) {
-      auto [Ptr, Offset] = allocator_->AllocateGPUHeap(sizeof(DXMT_DRAW_DYNAMIC_IB_ARGUMENTS), 32);
-      DXMT_DRAW_DYNAMIC_IB_ARGUMENTS *draw_argument = reinterpret_cast<DXMT_DRAW_DYNAMIC_IB_ARGUMENTS *>(Ptr);
+      auto PatchCountPerInstance = cp_count ? VertexCountPerInstance / cp_count : 0;
+      if (!PatchCountPerInstance)
+        return;
+
+      auto Arguments = allocator_->AllocateGPUHeap(sizeof(DXMT_DRAW_DYNAMIC_IB_ARGUMENTS), 32);
+      auto *draw_argument = reinterpret_cast<DXMT_DRAW_DYNAMIC_IB_ARGUMENTS *>(Arguments.mapped);
       draw_argument->StartVertexOrIndexLocation = StartVertexLocation;
       draw_argument->VertexOrIndexCountPerInstance = VertexCountPerInstance;
       draw_argument->InstanceCount = InstanceCount;
@@ -822,15 +826,14 @@ public:
       draw_argument->IndexFormat = DXGI_FORMAT_UNKNOWN;
       draw_argument->IndexBuffer = 0;
 
-      auto PatchCountPerInstance = VertexCountPerInstance / cp_count;
       auto PatchPerGroup = 32 / pso_graphics_->tess_threads_per_patch;
       auto ThreadsPerPatch = pso_graphics_->tess_threads_per_patch;
       auto PatchPerObjectInstance = (PatchCountPerInstance - 1) / PatchPerGroup + 1;
 
       auto &cmd_update_draw_args = allocator_->EncodeRenderCommand<wmtcmd_render_setbuffer>();
       cmd_update_draw_args.type = WMTRenderCommandSetObjectBuffer;
-      cmd_update_draw_args.buffer = allocator_->gpu_heap_buffer_;
-      cmd_update_draw_args.offset = Offset;
+      cmd_update_draw_args.buffer = Arguments.buffer;
+      cmd_update_draw_args.offset = Arguments.offset;
       cmd_update_draw_args.index = SM50_BINDING_INDEX_DRAW_ARGUMENTS;
 
       auto &cmd = allocator_->EncodeRenderCommand<wmtcmd_render_draw_meshthreadgroups>();
@@ -869,8 +872,8 @@ public:
 
     BumpVisibilityResultOffset();
     if (status == DrawCallStatus::Geometry) {
-      auto [Ptr, Offset] = allocator_->AllocateGPUHeap(sizeof(DXMT_DRAW_DYNAMIC_IB_ARGUMENTS), 32);
-      DXMT_DRAW_DYNAMIC_IB_ARGUMENTS *draw_argument = reinterpret_cast<DXMT_DRAW_DYNAMIC_IB_ARGUMENTS *>(Ptr);
+      auto Arguments = allocator_->AllocateGPUHeap(sizeof(DXMT_DRAW_DYNAMIC_IB_ARGUMENTS), 32);
+      auto *draw_argument = reinterpret_cast<DXMT_DRAW_DYNAMIC_IB_ARGUMENTS *>(Arguments.mapped);
       draw_argument->VertexOrIndexCountPerInstance = IndexCountPerInstance;
       draw_argument->InstanceCount = InstanceCount;
       draw_argument->StartVertexOrIndexLocation = StartVertexLocation;
@@ -884,8 +887,8 @@ public:
 
       auto &cmd_update_draw_args = allocator_->EncodeRenderCommand<wmtcmd_render_setbuffer>();
       cmd_update_draw_args.type = WMTRenderCommandSetObjectBuffer;
-      cmd_update_draw_args.buffer = allocator_->gpu_heap_buffer_;
-      cmd_update_draw_args.offset = Offset;
+      cmd_update_draw_args.buffer = Arguments.buffer;
+      cmd_update_draw_args.offset = Arguments.offset;
       cmd_update_draw_args.index = SM50_BINDING_INDEX_DRAW_ARGUMENTS;
 
       auto &cmd = allocator_->EncodeRenderCommand<wmtcmd_render_draw_meshthreadgroups>();
@@ -897,8 +900,12 @@ public:
     }
 
     if (status == DrawCallStatus::Tessellation) {
-      auto [Ptr, Offset] = allocator_->AllocateGPUHeap(sizeof(DXMT_DRAW_DYNAMIC_IB_ARGUMENTS), 64);
-      DXMT_DRAW_DYNAMIC_IB_ARGUMENTS *draw_argument = reinterpret_cast<DXMT_DRAW_DYNAMIC_IB_ARGUMENTS *>(Ptr);
+      auto PatchCountPerInstance = cp_count ? IndexCountPerInstance / cp_count : 0;
+      if (!PatchCountPerInstance)
+        return;
+
+      auto Arguments = allocator_->AllocateGPUHeap(sizeof(DXMT_DRAW_DYNAMIC_IB_ARGUMENTS), 64);
+      auto *draw_argument = reinterpret_cast<DXMT_DRAW_DYNAMIC_IB_ARGUMENTS *>(Arguments.mapped);
       draw_argument->VertexOrIndexCountPerInstance = IndexCountPerInstance;
       draw_argument->InstanceCount = InstanceCount;
       draw_argument->StartVertexOrIndexLocation = StartVertexLocation;
@@ -907,15 +914,14 @@ public:
       draw_argument->IndexFormat = index_type == WMTIndexTypeUInt16 ? DXGI_FORMAT_R16_UINT : DXGI_FORMAT_R32_UINT;
       draw_argument->IndexBuffer = index_buffer_address;
 
-      auto PatchCountPerInstance = IndexCountPerInstance / cp_count;
       auto PatchPerGroup = 32 / pso_graphics_->tess_threads_per_patch;
       auto ThreadsPerPatch = pso_graphics_->tess_threads_per_patch;
       auto PatchPerObjectInstance = (PatchCountPerInstance - 1) / PatchPerGroup + 1;
 
       auto &cmd_update_draw_args = allocator_->EncodeRenderCommand<wmtcmd_render_setbuffer>();
       cmd_update_draw_args.type = WMTRenderCommandSetObjectBuffer;
-      cmd_update_draw_args.buffer = allocator_->gpu_heap_buffer_;
-      cmd_update_draw_args.offset = Offset;
+      cmd_update_draw_args.buffer = Arguments.buffer;
+      cmd_update_draw_args.offset = Arguments.offset;
       cmd_update_draw_args.index = SM50_BINDING_INDEX_DRAW_ARGUMENTS;
 
       auto &cmd = allocator_->EncodeRenderCommand<wmtcmd_render_draw_meshthreadgroups>();
@@ -938,23 +944,23 @@ public:
     cmd_draw.base_instance = StartInstanceLocation;
   };
 
-  uint64_t
+  GPUHeapSlice
   EncodeRootArgument(MTLD3D12RootSignature *pRootSig, uint64_t const pStaging[64], UINT Count = 1) {
-    auto [Ptr, Offset] = allocator_->AllocateGPUHeap(sizeof(uint64_t) * pRootSig->UploadQwords * Count, 64);
+    auto arguments = allocator_->AllocateGPUHeap(sizeof(uint64_t) * pRootSig->UploadQwords * Count, 64);
     for (unsigned i = 0; i < Count; i++)
       memcpy(
-          reinterpret_cast<uint64_t *>(Ptr) + i * pRootSig->UploadQwords, pStaging,
+          reinterpret_cast<uint64_t *>(arguments.mapped) + i * pRootSig->UploadQwords, pStaging,
           pRootSig->UploadQwords * sizeof(uint64_t)
       );
-    return Offset;
+    return arguments;
   }
 
-  uint64_t
+  GPUHeapSlice
   EncodeStaticSamplers(MTLD3D12RootSignature *pRootSig) {
     auto static_sampler_encode_size = sizeof(uint64_t) * pRootSig->NumStaticSamplers * 4;
-    auto [Ptr, Offset] = allocator_->AllocateGPUHeap(static_sampler_encode_size, 64);
-    memcpy(Ptr, pRootSig->EncodedStaticSamplers, static_sampler_encode_size);
-    return Offset;
+    auto samplers = allocator_->AllocateGPUHeap(static_sampler_encode_size, 64);
+    memcpy(samplers.mapped, pRootSig->EncodedStaticSamplers, static_sampler_encode_size);
+    return samplers;
   }
 
   bool
@@ -979,11 +985,11 @@ public:
 
     if (dirty_state_.test(DirtyState::ComputeRootArguments) && !SkipResourceBinding) {
       if (rootsig_compute_) {
-        auto Offset = EncodeRootArgument(rootsig_compute_.ptr(), rootarg_compute_staging_);
+        auto Arguments = EncodeRootArgument(rootsig_compute_.ptr(), rootarg_compute_staging_);
         auto &cmd_argbuf = allocator_->EncodeComputeCommand<wmtcmd_compute_setbuffer>();
         cmd_argbuf.type = WMTComputeCommandSetBuffer;
-        cmd_argbuf.buffer = allocator_->gpu_heap_buffer_;
-        cmd_argbuf.offset = Offset;
+        cmd_argbuf.buffer = Arguments.buffer;
+        cmd_argbuf.offset = Arguments.offset;
         cmd_argbuf.index = SM50_BINDING_INDEX_ROOT_ARGUMENTS;
       }
       dirty_state_.clr(DirtyState::ComputeRootArguments);
@@ -991,11 +997,11 @@ public:
 
     if (dirty_state_.test(DirtyState::ComputeRootSignature) && !SkipResourceBinding) {
       if (rootsig_compute_) {
-        auto Offset = EncodeStaticSamplers(rootsig_compute_.ptr());
+        auto Arguments = EncodeStaticSamplers(rootsig_compute_.ptr());
         auto &cmd_argbuf = allocator_->EncodeComputeCommand<wmtcmd_compute_setbuffer>();
         cmd_argbuf.type = WMTComputeCommandSetBuffer;
-        cmd_argbuf.buffer = allocator_->gpu_heap_buffer_;
-        cmd_argbuf.offset = Offset;
+        cmd_argbuf.buffer = Arguments.buffer;
+        cmd_argbuf.offset = Arguments.offset;
         cmd_argbuf.index = SM50_BINDING_INDEX_STATIC_SAMPLERS;
       }
       dirty_state_.clr(DirtyState::ComputeRootSignature);
@@ -1918,7 +1924,7 @@ public:
     auto CheckedFlags = Flags & DepthStencilPlanarFlags(AttachmentDesc.Texture->pixelFormat(AttachmentDesc.View));
     if (!CheckedFlags)
       return;
-    if (Rects) {
+    if (RectCount) {
       EndCommandListPass();
       allocator_->Retain(AttachmentDesc.Texture);
       allocator_->clear_rtv_.begin(AttachmentDesc.Texture, AttachmentDesc.View, 0, CheckedFlags);
@@ -1962,7 +1968,7 @@ public:
     }
     if (!AttachmentDesc.Texture || !Color || (RectCount && !Rects))
       return;
-    if (Rects) {
+    if (RectCount) {
       EndCommandListPass();
       allocator_->Retain(AttachmentDesc.Texture);
       allocator_->clear_rtv_.begin(AttachmentDesc.Texture, AttachmentDesc.View, AttachmentDesc.DepthPlane);
@@ -2232,13 +2238,8 @@ public:
       return;
     if (sig->CommandType == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED && !sig->UpdateIndexBuffer && !index_buffer)
       return;
-    // Every per-command array is carved from the allocator's GPU heap in one piece.
-    uint64_t per_command = std::max<uint64_t>(
-        {sizeof(DXMT_DRAW_DYNAMIC_IB_ARGUMENTS), sizeof(D3D12_DISPATCH_ARGUMENTS),
-         rootsig ? sizeof(uint64_t) * rootsig->UploadQwords : 0, VertexBufferTableStride()}
-    );
-    if ((uint64_t)MaxCommandCount * per_command > kGPUHeapSize) {
-      ERR("ExecuteIndirect: ", MaxCommandCount, " commands do not fit the argument heap, refused");
+    if (MaxCommandCount > kMaxIndirectCommands) {
+      ERR("ExecuteIndirect: ", MaxCommandCount, " commands, over ", kMaxIndirectCommands, ", refused");
       return;
     }
     allocator_->Retain(arg_buffer->buffer);
@@ -2254,6 +2255,8 @@ public:
     if (sig->CommandType == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH) {
       if (!PreDispatch(sig->UpdateRootArguments))
         return;
+      if (!ReserveIndirectArguments(sig->UpdateRootArguments ? rootsig : nullptr, 0, MaxCommandCount))
+        return;
 
       auto cmd = allocator_->EncodeIndirectComputeCommand(sig, pso_compute_.ptr(), MaxCommandCount);
       if (!cmd) {
@@ -2264,11 +2267,10 @@ public:
       cmd->argument_buffer = ArgBufferAddress;
 
       if (sig->UpdateRootArguments) {
-        cmd->rootsig_qwords = EncodeRootArgument(rootsig_compute_.ptr(), rootarg_compute_staging_, MaxCommandCount);
-        cmd->rootsig_qwords += allocator_->gpu_heap_buffer_address_;
+        cmd->rootsig_qwords =
+            EncodeRootArgument(rootsig_compute_.ptr(), rootarg_compute_staging_, MaxCommandCount).address;
         cmd->rootsig_qwords_stride = rootsig_compute_->UploadQwords;
-        cmd->static_samplers = EncodeStaticSamplers(rootsig_compute_.ptr());
-        cmd->static_samplers += allocator_->gpu_heap_buffer_address_;
+        cmd->static_samplers = EncodeStaticSamplers(rootsig_compute_.ptr()).address;
       }
 
       return;
@@ -2279,8 +2281,15 @@ public:
       return;
     bool encode_binding = sig->UpdateRootArguments || sig->UpdateIndexBuffer || sig->UpdateVertexBuffers ||
                           pso_graphics_->is_geometry || pso_graphics_->is_tess;
+    if (pso_graphics_->is_tess && !cp_count)
+      return;
     DrawCallStatus status = PreDraw(encode_binding);
     if (status == DrawCallStatus::Invalid)
+      return;
+    uint64_t per_command = encode_binding ? VertexBufferTableStride() : 0;
+    if (status != DrawCallStatus::Ordinary)
+      per_command += sizeof(DXMT_DRAW_DYNAMIC_IB_ARGUMENTS) + sizeof(D3D12_DISPATCH_ARGUMENTS);
+    if (!ReserveIndirectArguments(encode_binding ? rootsig : nullptr, per_command, MaxCommandCount))
       return;
 
     BumpVisibilityResultOffset();
@@ -2309,92 +2318,105 @@ public:
     if (status != DrawCallStatus::Ordinary) {
       if (!device_->mesh_icb_supported)
         return ExecuteIndirectMeshUnroll(cmd, MaxCommandCount);
-      auto [Unused, Offset] = allocator_->AllocateGPUHeap(sizeof(DXMT_DRAW_DYNAMIC_IB_ARGUMENTS) * MaxCommandCount, 32);
-      cmd->dyn_ib_args = allocator_->gpu_heap_buffer_address_ + Offset;
+      cmd->dyn_ib_args =
+          allocator_->AllocateGPUHeap(sizeof(DXMT_DRAW_DYNAMIC_IB_ARGUMENTS) * MaxCommandCount, 32).address;
     }
     if (!encode_binding)
       return;
-    cmd->rootsig_qwords = EncodeRootArgument(rootsig_graphics_.ptr(), rootarg_graphics_staging_, MaxCommandCount);
-    cmd->rootsig_qwords += allocator_->gpu_heap_buffer_address_;
+    cmd->rootsig_qwords =
+        EncodeRootArgument(rootsig_graphics_.ptr(), rootarg_graphics_staging_, MaxCommandCount).address;
     cmd->rootsig_qwords_stride = rootsig_graphics_->UploadQwords;
-    cmd->static_samplers = EncodeStaticSamplers(rootsig_graphics_.ptr());
-    cmd->static_samplers += allocator_->gpu_heap_buffer_address_;
-    auto [VBOffset, VBStride] = PopulateVertexBufferTable(MaxCommandCount);
-    cmd->vertex_buffer = allocator_->gpu_heap_buffer_address_ + VBOffset;
+    cmd->static_samplers = EncodeStaticSamplers(rootsig_graphics_.ptr()).address;
+    auto [VertexTables, VBStride] = PopulateVertexBufferTable(MaxCommandCount);
+    cmd->vertex_buffer = VertexTables.address;
     cmd->vertex_argbuf_stride = VBStride;
   };
 
+  // The resolver binds one buffer and reaches the rest by address, so what a call allocates has to share it.
+  bool
+  ReserveIndirectArguments(MTLD3D12RootSignature *pRootSig, uint64_t PerCommand, UINT MaxCommandCount) {
+    constexpr uint64_t kAlignments = 6 * 64;
+    uint64_t size = sizeof(IndirectRenderCommandData) + kAlignments;
+    if (pRootSig) {
+      PerCommand += sizeof(uint64_t) * pRootSig->UploadQwords;
+      size += sizeof(uint64_t) * 4 * pRootSig->NumStaticSamplers;
+    }
+    if (allocator_->ReserveGPUHeap(size + PerCommand * MaxCommandCount))
+      return true;
+    ERR("ExecuteIndirect: no room for the arguments of ", MaxCommandCount, " commands, refused");
+    return false;
+  }
+
   void
   ExecuteIndirectMeshUnroll(IndirectRenderCommandData *cmd, UINT MaxCommandCount) {
-    auto [_, IBArgOffset] = allocator_->AllocateGPUHeap(sizeof(DXMT_DRAW_DYNAMIC_IB_ARGUMENTS) * MaxCommandCount, 32);
-    cmd->dyn_ib_args = allocator_->gpu_heap_buffer_address_ + IBArgOffset;
-    auto [__, DrawArgOffset] = allocator_->AllocateGPUHeap(sizeof(D3D12_DISPATCH_ARGUMENTS) * MaxCommandCount, 32);
-    cmd->static_samplers = allocator_->gpu_heap_buffer_address_ + DrawArgOffset;
-    auto RAOffset = EncodeRootArgument(rootsig_graphics_.ptr(), rootarg_graphics_staging_, MaxCommandCount);
-    cmd->rootsig_qwords = RAOffset;
-    cmd->rootsig_qwords += allocator_->gpu_heap_buffer_address_;
+    auto IBArgs = allocator_->AllocateGPUHeap(sizeof(DXMT_DRAW_DYNAMIC_IB_ARGUMENTS) * MaxCommandCount, 32);
+    cmd->dyn_ib_args = IBArgs.address;
+    auto DrawArgs = allocator_->AllocateGPUHeap(sizeof(D3D12_DISPATCH_ARGUMENTS) * MaxCommandCount, 32);
+    cmd->static_samplers = DrawArgs.address;
+    auto RootArgs = EncodeRootArgument(rootsig_graphics_.ptr(), rootarg_graphics_staging_, MaxCommandCount);
+    cmd->rootsig_qwords = RootArgs.address;
     cmd->rootsig_qwords_stride = rootsig_graphics_->UploadQwords;
-    auto [VBOffset, VBStride] = PopulateVertexBufferTable(MaxCommandCount);
-    cmd->vertex_buffer = allocator_->gpu_heap_buffer_address_ + VBOffset;
+    auto [VertexTables, VBStride] = PopulateVertexBufferTable(MaxCommandCount);
+    cmd->vertex_buffer = VertexTables.address;
     cmd->vertex_argbuf_stride = VBStride;
 
     {
-      auto SSOffset = EncodeStaticSamplers(rootsig_graphics_.ptr());
+      auto Samplers = EncodeStaticSamplers(rootsig_graphics_.ptr());
       auto &cmd_fsargbuf = allocator_->EncodeRenderCommand<wmtcmd_render_setbuffer>();
       cmd_fsargbuf.type = WMTRenderCommandSetFragmentBuffer;
-      cmd_fsargbuf.buffer = allocator_->gpu_heap_buffer_;
-      cmd_fsargbuf.offset = SSOffset;
+      cmd_fsargbuf.buffer = Samplers.buffer;
+      cmd_fsargbuf.offset = Samplers.offset;
       cmd_fsargbuf.index = SM50_BINDING_INDEX_STATIC_SAMPLERS;
       auto &cmd_osargbuf = allocator_->EncodeRenderCommand<wmtcmd_render_setbuffer>();
       cmd_osargbuf.type = WMTRenderCommandSetObjectBuffer;
-      cmd_osargbuf.buffer = allocator_->gpu_heap_buffer_;
-      cmd_osargbuf.offset = SSOffset;
+      cmd_osargbuf.buffer = Samplers.buffer;
+      cmd_osargbuf.offset = Samplers.offset;
       cmd_osargbuf.index = SM50_BINDING_INDEX_STATIC_SAMPLERS;
       auto &cmd_msargbuf = allocator_->EncodeRenderCommand<wmtcmd_render_setbuffer>();
       cmd_msargbuf.type = WMTRenderCommandSetMeshBuffer;
-      cmd_msargbuf.buffer = allocator_->gpu_heap_buffer_;
-      cmd_msargbuf.offset = SSOffset;
+      cmd_msargbuf.buffer = Samplers.buffer;
+      cmd_msargbuf.offset = Samplers.offset;
       cmd_msargbuf.index = SM50_BINDING_INDEX_STATIC_SAMPLERS;
     }
 
     for (unsigned i = 0; i < MaxCommandCount; i++) {
 
-      auto IBArgOffsetLocal = IBArgOffset + i * sizeof(DXMT_DRAW_DYNAMIC_IB_ARGUMENTS);
-      auto VBOffsetLocal = VBOffset + i * VBStride;
-      auto RAOffsetLocal = RAOffset + i * sizeof(uint64_t) * rootsig_graphics_->UploadQwords;
+      auto IBArgOffsetLocal = IBArgs.offset + i * sizeof(DXMT_DRAW_DYNAMIC_IB_ARGUMENTS);
+      auto VBOffsetLocal = VertexTables.offset + i * VBStride;
+      auto RAOffsetLocal = RootArgs.offset + i * sizeof(uint64_t) * rootsig_graphics_->UploadQwords;
 
       auto &cmd_osvb = allocator_->EncodeRenderCommand<wmtcmd_render_setbuffer>();
       cmd_osvb.type = WMTRenderCommandSetObjectBuffer;
-      cmd_osvb.buffer = allocator_->gpu_heap_buffer_;
+      cmd_osvb.buffer = VertexTables.buffer;
       cmd_osvb.offset = VBOffsetLocal;
       cmd_osvb.index = SM50_BINDING_INDEX_VERTEX_BUFFER;
 
       auto &cmd_osdrawarg = allocator_->EncodeRenderCommand<wmtcmd_render_setbuffer>();
       cmd_osdrawarg.type = WMTRenderCommandSetObjectBuffer;
-      cmd_osdrawarg.buffer = allocator_->gpu_heap_buffer_;
+      cmd_osdrawarg.buffer = IBArgs.buffer;
       cmd_osdrawarg.offset = IBArgOffsetLocal;
       cmd_osdrawarg.index = SM50_BINDING_INDEX_DRAW_ARGUMENTS;
 
       auto &cmd_fsargbuf = allocator_->EncodeRenderCommand<wmtcmd_render_setbuffer>();
       cmd_fsargbuf.type = WMTRenderCommandSetFragmentBuffer;
-      cmd_fsargbuf.buffer = allocator_->gpu_heap_buffer_;
+      cmd_fsargbuf.buffer = RootArgs.buffer;
       cmd_fsargbuf.offset = RAOffsetLocal;
       cmd_fsargbuf.index = SM50_BINDING_INDEX_ROOT_ARGUMENTS;
       auto &cmd_osargbuf = allocator_->EncodeRenderCommand<wmtcmd_render_setbuffer>();
       cmd_osargbuf.type = WMTRenderCommandSetObjectBuffer;
-      cmd_osargbuf.buffer = allocator_->gpu_heap_buffer_;
+      cmd_osargbuf.buffer = RootArgs.buffer;
       cmd_osargbuf.offset = RAOffsetLocal;
       cmd_osargbuf.index = SM50_BINDING_INDEX_ROOT_ARGUMENTS;
       auto &cmd_msargbuf = allocator_->EncodeRenderCommand<wmtcmd_render_setbuffer>();
       cmd_msargbuf.type = WMTRenderCommandSetMeshBuffer;
-      cmd_msargbuf.buffer = allocator_->gpu_heap_buffer_;
+      cmd_msargbuf.buffer = RootArgs.buffer;
       cmd_msargbuf.offset = RAOffsetLocal;
       cmd_msargbuf.index = SM50_BINDING_INDEX_ROOT_ARGUMENTS;
 
       auto &cmd_mesh = allocator_->EncodeRenderCommand<wmtcmd_render_draw_meshthreadgroups_indirect>();
       cmd_mesh.type = WMTRenderCommandDrawMeshThreadgroupsIndirect;
-      cmd_mesh.indirect_args_buffer = allocator_->gpu_heap_buffer_;
-      cmd_mesh.indirect_args_offset = DrawArgOffset + i * sizeof(D3D12_DISPATCH_ARGUMENTS);
+      cmd_mesh.indirect_args_buffer = DrawArgs.buffer;
+      cmd_mesh.indirect_args_offset = DrawArgs.offset + i * sizeof(D3D12_DISPATCH_ARGUMENTS);
       if (pso_graphics_->is_geometry) {
         auto [vertex_per_warp, _] = get_gs_vertex_count(topology_);
         cmd_mesh.object_threadgroup_size = {vertex_per_warp, 1, 1};
@@ -2478,10 +2500,15 @@ public:
     FIXME: mode is deliberately ignored for now
     TODO(fence): needs guarantee of this blit pass waiting all previous commands
     */
-    if (!pParams || (uint64_t)Count * sizeof(uint32_t) > kGPUHeapSize || !PreBlit())
+    if (!pParams || !Count || !PreBlit())
       return;
+    const uint64_t size = Count * sizeof(uint32_t);
+    if (!allocator_->ReserveGPUHeap(size + 16)) {
+      ERR("WriteBufferImmediate: no room for ", Count, " values, refused");
+      return;
+    }
 
-    auto [Mapped, Offset] = allocator_->AllocateGPUHeap(Count * sizeof(uint32_t), 16);
+    auto values = allocator_->AllocateGPUHeap(size, 16);
     for (unsigned i = 0; i < Count; i++) {
       uint64_t DstOffset;
       if (pParams[i].Dest & 3)
@@ -2491,12 +2518,12 @@ public:
         continue;
       allocator_->Retain(Dst);
 
-      reinterpret_cast<uint32_t *>(Mapped)[i] = pParams[i].Value;
+      reinterpret_cast<uint32_t *>(values.mapped)[i] = pParams[i].Value;
       auto &cmd_cp = allocator_->EncodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_buffer>();
       cmd_cp.type = WMTBlitCommandCopyFromBufferToBuffer;
-      cmd_cp.src = allocator_->gpu_heap_buffer_;
+      cmd_cp.src = values.buffer;
       cmd_cp.dst = Dst;
-      cmd_cp.src_offset = Offset + i * sizeof(uint32_t);
+      cmd_cp.src_offset = values.offset + i * sizeof(uint32_t);
       cmd_cp.dst_offset = DstOffset;
       cmd_cp.copy_length = sizeof(uint32_t);
     }

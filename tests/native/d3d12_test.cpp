@@ -14,6 +14,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <dlfcn.h>
 #include <functional>
 #include <libproc.h>
 #include <new>
@@ -26,6 +27,12 @@
 #include <thread>
 #include <unistd.h>
 #include <vector>
+
+// windows.h and the Objective-C runtime each have a BOOL.
+#define BOOL OBJC_BOOL
+#include <objc/message.h>
+#include <objc/runtime.h>
+#undef BOOL
 
 extern char **environ;
 
@@ -6339,6 +6346,52 @@ struct Quad {
   }
 };
 
+enum class Stages { Plain, Geometry, Tessellation };
+static const char *const kStageNames[] = {"vertex shader", "geometry shader", "tessellation"};
+
+// Draws a position and a colour, each from a slot of its own, into a 64x64 R8G8B8A8 target. `add` sums the colours.
+struct VertexPipeline {
+  ID3D12PipelineState *pso = nullptr;
+
+  VertexPipeline(ID3D12Device *device, ID3D12RootSignature *rs, UINT position_slot, UINT colour_slot,
+                 Stages stages = Stages::Plain, bool add = false) {
+    const auto vs = with_texcoord_inputs(dxil_vs_crafted_usage_mask, dxil_vs_crafted_usage_mask_len);
+    const D3D12_INPUT_ELEMENT_DESC layout[] = {{"TEXCOORD", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, position_slot, 0},
+                                               {"TEXCOORD", 1, DXGI_FORMAT_R32G32B32A32_FLOAT, colour_slot, 0}};
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC desc = {};
+    desc.pRootSignature = rs;
+    desc.InputLayout = {layout, 2};
+    desc.VS = {vs.data(), vs.size()};
+    desc.PS = {dxil_ps_crafted_usage_mask, dxil_ps_crafted_usage_mask_len};
+    if (stages == Stages::Geometry)
+      desc.GS = {dxil_gs_crafted_usage_mask, dxil_gs_crafted_usage_mask_len};
+    if (stages == Stages::Tessellation) {
+      desc.HS = {dxil_hs_crafted_usage_mask, dxil_hs_crafted_usage_mask_len};
+      desc.DS = {dxil_ds_crafted_usage_mask, dxil_ds_crafted_usage_mask_len};
+    }
+    auto &blend = desc.BlendState.RenderTarget[0];
+    blend.BlendEnable = add;
+    blend.SrcBlend = blend.DestBlend = blend.SrcBlendAlpha = blend.DestBlendAlpha = D3D12_BLEND_ONE;
+    blend.BlendOp = blend.BlendOpAlpha = D3D12_BLEND_OP_ADD;
+    blend.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+    desc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+    desc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+    desc.RasterizerState.DepthClipEnable = TRUE;
+    desc.SampleMask = UINT_MAX;
+    desc.PrimitiveTopologyType = stages == Stages::Tessellation ? D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH
+                                                                : D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    desc.NumRenderTargets = 1;
+    desc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+    desc.SampleDesc.Count = 1;
+    device->CreateGraphicsPipelineState(&desc, __uuidof(ID3D12PipelineState), (void **)&pso);
+  }
+
+  ~VertexPipeline() {
+    if (pso)
+      pso->Release();
+  }
+};
+
 // Makes one call of every kind on `list`, each with arguments a recording list takes.
 static void call_everything(ID3D12Device *device, ID3D12GraphicsCommandList *list, const Quad &quad, ID3D12Resource *to,
                             ID3D12Resource *from) {
@@ -6569,7 +6622,8 @@ static uint64_t footprint() {
 }
 
 // A list that outgrows what its allocator keeps fails to close, and the memory stops growing there: a bundle
-// replayed over and over and a resolve of a large query heap are each one small call.
+// replayed over and over and a resolve of a large query heap are each one small call, and draws with 512 bytes of
+// arguments each are many.
 static void test_list_outgrows_allocator(ID3D12Device *device) {
   const char *T = "list_outgrows_allocator";
   constexpr UINT kDraws = 16384, kQueries = 1u << 23;
@@ -6585,8 +6639,9 @@ static void test_list_outgrows_allocator(ID3D12Device *device) {
   ID3D12QueryHeap *queries = nullptr;
   device->CreateQueryHeap(&qd, __uuidof(ID3D12QueryHeap), (void **)&queries);
   auto *to = make_buffer(device, D3D12_HEAP_TYPE_DEFAULT, kQueries * sizeof(UINT64));
-  CHECK(T, one.ok() && other.ok() && quad.ok() && bundle && queries && to);
-  if (!one.ok() || !other.ok() || !quad.ok() || !bundle || !queries || !to)
+  VertexPipeline wide(device, quad.rs, 0, 31);
+  CHECK(T, one.ok() && other.ok() && quad.ok() && wide.pso && bundle && queries && to);
+  if (!one.ok() || !other.ok() || !quad.ok() || !wide.pso || !bundle || !queries || !to)
     return;
   for (UINT i = 0; i < kDraws; i++)
     bundle->DrawInstanced(4, 1, 0, 0);
@@ -6602,6 +6657,16 @@ static void test_list_outgrows_allocator(ID3D12Device *device) {
            one.list->ExecuteBundle(bundle);
        }},
       {"queries", [&] { one.list->ResolveQueryData(queries, D3D12_QUERY_TYPE_OCCLUSION, 0, kQueries, to, 0); }},
+      {"arguments",
+       [&] {
+         quad.bind(one.list);
+         one.list->SetPipelineState(wide.pso);
+         const D3D12_VERTEX_BUFFER_VIEW view = {to->GetGPUVirtualAddress(), 64, 16};
+         for (UINT i = 0; i < 600000; i++) {
+           one.list->IASetVertexBuffers(0, 1, &view);
+           one.list->DrawInstanced(4, 1, 0, 0);
+         }
+       }},
   };
   for (auto &c : cases) {
     OneList big(device);
@@ -7572,6 +7637,503 @@ static void test_draw_without_indices(ID3D12Device *device) {
       object->Release();
 }
 
+// The vertices of VertexPipeline's draws: a quad, or a patch, over the target, 0xff669933 or green, and indices.
+struct VertexData {
+  ID3D12Resource *buffer = nullptr;
+  char *mapped = nullptr;
+
+  static constexpr UINT kColour = 256, kGreenColour = 512, kIndices16 = 768, kIndices32 = 1024, kZeros = 1280,
+                        kArguments = 2048;
+
+  VertexData(ID3D12Device *device, Stages stages) {
+    buffer = make_buffer(device, D3D12_HEAP_TYPE_UPLOAD, 4096);
+    if (!buffer || FAILED(buffer->Map(0, nullptr, (void **)&mapped)) || !mapped)
+      return;
+    memset(mapped, 0, 4096);
+    const float quad[4][4] = {{-1, 1, 0, 1}, {1, 1, 0, 1}, {-1, -1, 0, 1}, {1, -1, 0, 1}},
+                patch[4][4] = {{-1, 1, 0, 1}, {3, 1, 0, 1}, {-1, -3, 0, 1}}, colour[4] = {0.2f, 0.6f, 0.4f, 1};
+    memcpy(mapped, stages == Stages::Tessellation ? patch : quad, sizeof(quad));
+    for (UINT i = 0; i < 4; i++) {
+      memcpy(mapped + kColour + i * 16, colour, 16);
+      memcpy(mapped + kGreenColour + i * 16, kGreen, 16);
+      ((UINT16 *)(mapped + kIndices16))[i] = i;
+      ((UINT *)(mapped + kIndices32))[i] = i;
+    }
+  }
+
+  ~VertexData() {
+    if (buffer)
+      buffer->Release();
+  }
+
+  D3D12_VERTEX_BUFFER_VIEW vertices(UINT at) const { return {buffer->GetGPUVirtualAddress() + at, 64, 16}; }
+};
+
+static bool every_texel(const std::vector<UINT> &texels, UINT want) {
+  return !texels.empty() && std::all_of(texels.begin(), texels.end(), [&](UINT t) { return t == want; });
+}
+
+// A vertex buffer an indirect command brings goes to the slot it names, also when the pipeline leaves slots out, and
+// one for a slot the pipeline doesn't use changes nothing.
+static void test_indirect_vertex_buffers(ID3D12Device *device) {
+  const char *T = "indirect_vertex_buffers";
+  struct Command {
+    D3D12_VERTEX_BUFFER_VIEW view;
+    D3D12_DRAW_ARGUMENTS draw;
+  };
+  auto signature = [&](UINT slot) {
+    D3D12_INDIRECT_ARGUMENT_DESC arguments[2] = {{D3D12_INDIRECT_ARGUMENT_TYPE_VERTEX_BUFFER_VIEW},
+                                                 {D3D12_INDIRECT_ARGUMENT_TYPE_DRAW}};
+    arguments[0].VertexBuffer.Slot = slot;
+    D3D12_COMMAND_SIGNATURE_DESC desc = {sizeof(Command), 2, arguments};
+    ID3D12CommandSignature *made = nullptr;
+    device->CreateCommandSignature(&desc, nullptr, __uuidof(ID3D12CommandSignature), (void **)&made);
+    return made;
+  };
+  Quad quad(device);
+  ID3D12CommandSignature *used = signature(5), *unused = signature(7);
+  CHECK(T, quad.ok() && used && unused);
+  if (!quad.ok() || !used || !unused)
+    return;
+  for (auto stages : {Stages::Plain, Stages::Geometry, Stages::Tessellation}) {
+    VertexPipeline pipeline(device, quad.rs, 2, 5, stages);
+    VertexData data(device, stages);
+    CHECK(T, pipeline.pso && data.mapped);
+    if (!pipeline.pso || !data.mapped)
+      continue;
+    const UINT count = stages == Stages::Tessellation ? 3 : 4;
+    for (bool brings : {true, false}) {
+      const Command commands[2] = {{data.vertices(brings ? data.kColour : data.kGreenColour), {count, brings, 0, 0}},
+                                   {data.vertices(brings ? data.kColour : data.kGreenColour), {count, 1, 0, 0}}};
+      memcpy(data.mapped + data.kArguments, commands, sizeof(commands));
+      std::vector<UINT> texels;
+      const bool ran = texels_after(device, quad.target, 0, [&](ID3D12GraphicsCommandList *list) {
+        quad.bind(list);
+        list->SetPipelineState(pipeline.pso);
+        if (stages == Stages::Tessellation)
+          list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_3_CONTROL_POINT_PATCHLIST);
+        const auto positions = data.vertices(0), colours = data.vertices(brings ? data.kGreenColour : data.kColour);
+        list->IASetVertexBuffers(2, 1, &positions);
+        list->IASetVertexBuffers(5, 1, &colours);
+        list->ExecuteIndirect(brings ? used : unused, 2, data.buffer, data.kArguments, nullptr, 0);
+      }, texels);
+      printf("[INFO] %s: %s, slot %u: pixel 0x%08x\n", T, kStageNames[(int)stages], brings ? 5 : 7,
+             texels.empty() ? 0 : texels[65]);
+      CHECK(T, ran && every_texel(texels, 0xff669933));
+    }
+  }
+  used->Release();
+  unused->Release();
+}
+
+// The indices an indirect command brings are read in the format of its own view, whatever is bound.
+static void test_indirect_index_format(ID3D12Device *device) {
+  const char *T = "indirect_index_format";
+  struct Command {
+    D3D12_INDEX_BUFFER_VIEW view;
+    D3D12_DRAW_INDEXED_ARGUMENTS draw;
+  };
+  D3D12_INDIRECT_ARGUMENT_DESC arguments[2] = {{D3D12_INDIRECT_ARGUMENT_TYPE_INDEX_BUFFER_VIEW},
+                                               {D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED}};
+  D3D12_COMMAND_SIGNATURE_DESC desc = {sizeof(Command), 2, arguments};
+  ID3D12CommandSignature *signature = nullptr;
+  device->CreateCommandSignature(&desc, nullptr, __uuidof(ID3D12CommandSignature), (void **)&signature);
+  Quad quad(device);
+  CHECK(T, quad.ok() && signature);
+  if (!quad.ok() || !signature)
+    return;
+  for (auto stages : {Stages::Plain, Stages::Geometry, Stages::Tessellation}) {
+    VertexPipeline pipeline(device, quad.rs, 0, 1, stages);
+    VertexData data(device, stages);
+    CHECK(T, pipeline.pso && data.mapped);
+    if (!pipeline.pso || !data.mapped)
+      continue;
+    const auto base = data.buffer->GetGPUVirtualAddress();
+    const D3D12_INDEX_BUFFER_VIEW views[2] = {{base + data.kIndices16, 8, DXGI_FORMAT_R16_UINT},
+                                              {base + data.kIndices32, 16, DXGI_FORMAT_R32_UINT}};
+    for (UINT brings = 0; brings < 2; brings++) {
+      const Command command = {views[brings], {stages == Stages::Tessellation ? 3u : 4u, 1, 0, 0, 0}};
+      memcpy(data.mapped + data.kArguments, &command, sizeof(command));
+      std::vector<UINT> texels;
+      const bool ran = texels_after(device, quad.target, 0, [&](ID3D12GraphicsCommandList *list) {
+        quad.bind(list);
+        list->SetPipelineState(pipeline.pso);
+        if (stages == Stages::Tessellation)
+          list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_3_CONTROL_POINT_PATCHLIST);
+        const D3D12_VERTEX_BUFFER_VIEW vertices[] = {data.vertices(0), data.vertices(data.kColour)};
+        list->IASetVertexBuffers(0, 2, vertices);
+        const D3D12_INDEX_BUFFER_VIEW bound = {base + data.kZeros, 16, views[!brings].Format};
+        list->IASetIndexBuffer(&bound);
+        list->ExecuteIndirect(signature, 1, data.buffer, data.kArguments, nullptr, 0);
+      }, texels);
+      printf("[INFO] %s: %s, %s-bit indices over %s-bit ones: pixel 0x%08x\n", T, kStageNames[(int)stages],
+             brings ? "32" : "16", brings ? "16" : "32", texels.empty() ? 0 : texels[65]);
+      CHECK(T, ran && every_texel(texels, 0xff669933));
+    }
+  }
+  signature->Release();
+}
+
+// The mesh draws and indirect command buffers that reach Metal's render encoders. Big draws and indirect ones are
+// counted and go no further, so a draw that would hang the GPU never runs.
+struct MeshDraws {
+  struct Size {
+    unsigned long width, height, depth;
+  };
+  struct Range {
+    unsigned long location, length;
+  };
+  static inline std::vector<uint64_t> grids;
+  static inline UINT indirect = 0;
+  static inline void (*draw)(id, SEL, Size, Size, Size) = nullptr;
+
+  static bool watch() {
+    auto send = [](id to, const char *name, auto... arguments) {
+      return ((id(*)(id, SEL, decltype(arguments)...))objc_msgSend)(to, sel_registerName(name), arguments...);
+    };
+    auto device = (id(*)())dlsym(RTLD_DEFAULT, "MTLCreateSystemDefaultDevice");
+    if (!device)
+      return false;
+    id commands = send(send(device(), "newCommandQueue"), "commandBuffer");
+    id pass = send((id)objc_getClass("MTLRenderPassDescriptor"), "renderPassDescriptor");
+    send(pass, "setRenderTargetWidth:", 64ul);
+    send(pass, "setRenderTargetHeight:", 64ul);
+    send(pass, "setDefaultRasterSampleCount:", 1ul);
+    id encoder = send(commands, "renderCommandEncoderWithDescriptor:", pass);
+    if (!encoder)
+      return false;
+    Class type = object_getClass(encoder);
+    send(encoder, "endEncoding");
+    auto replace = [&](const char *name, auto with) {
+      Method method = class_getInstanceMethod(type, sel_registerName(name));
+      return method ? method_setImplementation(method, (IMP)with) : nullptr;
+    };
+    draw = (decltype(draw))replace(
+        "drawMeshThreadgroups:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:",
+        +[](id self, SEL name, Size grid, Size object, Size mesh) {
+          grids.push_back((uint64_t)grid.width * grid.height * grid.depth);
+          if (grids.back() <= 64)
+            draw(self, name, grid, object, mesh);
+        });
+    return draw &&
+           replace("drawMeshThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerObjectThreadgroup:"
+                   "threadsPerMeshThreadgroup:",
+                   +[](id, SEL, id, unsigned long, Size, Size) { indirect++; }) &&
+           replace("executeCommandsInBuffer:withRange:", +[](id, SEL, id, Range) { indirect++; });
+  }
+};
+
+// A tessellation draw of less than one patch, or of a topology without patches, draws nothing.
+static void test_tessellation_without_patch(ID3D12Device *device) {
+  const char *T = "tessellation_without_patch";
+  Quad quad(device);
+  VertexPipeline pipeline(device, quad.rs, 0, 1, Stages::Tessellation);
+  VertexData data(device, Stages::Tessellation);
+  D3D12_INDIRECT_ARGUMENT_DESC argument = {D3D12_INDIRECT_ARGUMENT_TYPE_DRAW};
+  D3D12_COMMAND_SIGNATURE_DESC desc = {sizeof(D3D12_DRAW_ARGUMENTS), 1, &argument};
+  ID3D12CommandSignature *signature = nullptr;
+  device->CreateCommandSignature(&desc, nullptr, __uuidof(ID3D12CommandSignature), (void **)&signature);
+  const bool watched = MeshDraws::watch();
+  CHECK(T, quad.ok() && pipeline.pso && data.mapped && signature && watched);
+  if (!quad.ok() || !pipeline.pso || !data.mapped || !signature || !watched)
+    return;
+  const D3D12_DRAW_ARGUMENTS three = {3, 1, 0, 0};
+  memcpy(data.mapped + data.kArguments, &three, sizeof(three));
+  const D3D12_INDEX_BUFFER_VIEW indices = {data.buffer->GetGPUVirtualAddress() + data.kIndices16, 8,
+                                           DXGI_FORMAT_R16_UINT};
+  const auto patches = D3D_PRIMITIVE_TOPOLOGY_3_CONTROL_POINT_PATCHLIST, triangles = D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
+  enum Call { Direct, Indexed, Indirect };
+  const struct {
+    const char *name;
+    Call call;
+    D3D12_PRIMITIVE_TOPOLOGY topology;
+    UINT count, draws, indirect;
+  } cases[] = {
+      {"3 vertices", Direct, patches, 3, 1, 0},
+      {"3 indices", Indexed, patches, 3, 1, 0},
+      {"4 indices", Indexed, patches, 4, 1, 0},
+      {"indirect patches", Indirect, patches, 3, 0, 1},
+      {"1 vertex", Direct, patches, 1, 0, 0},
+      {"2 vertices", Direct, patches, 2, 0, 0},
+      {"2 indices", Indexed, patches, 2, 0, 0},
+      {"triangles", Direct, triangles, 3, 0, 0},
+      {"indexed triangles", Indexed, triangles, 3, 0, 0},
+      {"indirect triangles", Indirect, triangles, 3, 0, 0},
+  };
+  for (auto &c : cases) {
+    MeshDraws::grids.clear();
+    MeshDraws::indirect = 0;
+    std::vector<UINT> texels;
+    const bool ran = texels_after(device, quad.target, 0, [&](ID3D12GraphicsCommandList *list) {
+      quad.bind(list);
+      list->SetPipelineState(pipeline.pso);
+      list->IASetPrimitiveTopology(c.topology);
+      const D3D12_VERTEX_BUFFER_VIEW vertices[] = {data.vertices(0), data.vertices(data.kColour)};
+      list->IASetVertexBuffers(0, 2, vertices);
+      list->IASetIndexBuffer(&indices);
+      if (c.call == Direct)
+        list->DrawInstanced(c.count, 1, 0, 0);
+      else if (c.call == Indexed)
+        list->DrawIndexedInstanced(c.count, 1, 0, 0, 0);
+      else
+        list->ExecuteIndirect(signature, 1, data.buffer, data.kArguments, nullptr, 0);
+    }, texels);
+    const auto &grids = MeshDraws::grids;
+    printf("[INFO] %s: %s: %zu draws of %llu threadgroups, %u indirect, pixel 0x%08x\n", T, c.name, grids.size(),
+           grids.empty() ? 0ull : (unsigned long long)grids[0], MeshDraws::indirect, texels.empty() ? 0 : texels[65]);
+    const bool counted = grids == std::vector<uint64_t>(c.draws, 1) && MeshDraws::indirect == c.indirect;
+    CHECK(T, counted);
+    // Draws that aren't seen aren't held back either.
+    if (c.draws + c.indirect && !counted)
+      break;
+    CHECK(T, ran && every_texel(texels, c.draws ? 0xff669933 : kRedTexel));
+  }
+  signature->Release();
+}
+
+// A clear takes its rects by their count: none clears the whole view, with a pointer or without.
+static void test_clear_without_rects(ID3D12Device *device) {
+  const char *T = "clear_without_rects";
+  auto *colour = make_texture(device, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+  auto *depth = make_texture(device, DXGI_FORMAT_D32_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
+  auto *targets = make_heap(device, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, false);
+  auto *depths = make_heap(device, D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1, false);
+  CHECK(T, colour && depth && targets && depths);
+  if (!colour || !depth || !targets || !depths)
+    return;
+  const auto rtv = targets->GetCPUDescriptorHandleForHeapStart(), dsv = depths->GetCPUDescriptorHandleForHeapStart();
+  device->CreateRenderTargetView(colour, nullptr, rtv);
+  device->CreateDepthStencilView(depth, nullptr, dsv);
+  const D3D12_RECT rect = {0, 0, 32, 64};
+  const UINT kOne = 0x3f800000, kQuarter = 0x3e800000;
+  const struct {
+    const char *name;
+    UINT count;
+    const D3D12_RECT *rects;
+    UINT cleared;
+  } cases[] = {{"a pointer and no rects", 0, &rect, 4096}, {"no pointer", 0, nullptr, 4096}, {"one rect", 1, &rect, 2048}};
+  for (auto &c : cases) {
+    std::vector<UINT> texels, values;
+    CHECK(T, texels_after(device, colour, 0, [&](ID3D12GraphicsCommandList *list) {
+            list->ClearRenderTargetView(rtv, kRed, 0, nullptr);
+            list->ClearRenderTargetView(rtv, kGreen, c.count, c.rects);
+          }, texels));
+    CHECK(T, texels_after(device, depth, 0, [&](ID3D12GraphicsCommandList *list) {
+            list->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 1, 0, 0, nullptr);
+            list->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 0.25f, 0, c.count, c.rects);
+          }, values));
+    const auto green = std::count(texels.begin(), texels.end(), kGreenTexel),
+               quarter = std::count(values.begin(), values.end(), kQuarter);
+    printf("[INFO] %s: %s: %ld of %zu texels, %ld of %zu depths\n", T, c.name, (long)green, texels.size(),
+           (long)quarter, values.size());
+    CHECK(T, green == c.cleared && std::count(texels.begin(), texels.end(), kRedTexel) == 4096 - c.cleared);
+    CHECK(T, quarter == c.cleared && std::count(values.begin(), values.end(), kOne) == 4096 - c.cleared);
+  }
+  for (IUnknown *object : {(IUnknown *)depths, (IUnknown *)targets, (IUnknown *)depth, (IUnknown *)colour})
+    object->Release();
+}
+
+// 32768 indirect dispatches in one call, each with 256 bytes of root arguments and a root UAV of its own: each turns 64
+// words from 0 to 1.
+static void test_many_indirect_dispatches(ID3D12Device *device, const char *T) {
+  constexpr UINT kDispatches = 32768, kSlice = 256;
+  D3D12_ROOT_PARAMETER parameters[2] = {};
+  parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+  parameters[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+  parameters[1].Constants = {1, 0, 62};
+  D3D12_ROOT_SIGNATURE_DESC rsd = {2, parameters};
+  ID3DBlob *blob = nullptr;
+  ID3D12RootSignature *rs = nullptr;
+  if (SUCCEEDED(D3D12SerializeRootSignature(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &blob, nullptr))) {
+    device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), __uuidof(ID3D12RootSignature),
+                                (void **)&rs);
+    blob->Release();
+  }
+  D3D12_COMPUTE_PIPELINE_STATE_DESC pd = {};
+  pd.pRootSignature = rs;
+  pd.CS = {dxil_cs_raw_sm62, dxil_cs_raw_sm62_len};
+  ID3D12PipelineState *pso = nullptr;
+  device->CreateComputePipelineState(&pd, __uuidof(ID3D12PipelineState), (void **)&pso);
+#pragma pack(push, 4)
+  struct Command {
+    D3D12_GPU_VIRTUAL_ADDRESS uav;
+    D3D12_DISPATCH_ARGUMENTS dispatch;
+  };
+#pragma pack(pop)
+  D3D12_INDIRECT_ARGUMENT_DESC arguments[2] = {{D3D12_INDIRECT_ARGUMENT_TYPE_UNORDERED_ACCESS_VIEW},
+                                               {D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH}};
+  D3D12_COMMAND_SIGNATURE_DESC desc = {sizeof(Command), 2, arguments};
+  ID3D12CommandSignature *signature = nullptr;
+  device->CreateCommandSignature(&desc, rs, __uuidof(ID3D12CommandSignature), (void **)&signature);
+  auto *commands = make_buffer(device, D3D12_HEAP_TYPE_UPLOAD, kDispatches * sizeof(Command));
+  auto *zeros = make_buffer(device, D3D12_HEAP_TYPE_UPLOAD, kDispatches * kSlice);
+  auto *words = make_buffer(device, D3D12_HEAP_TYPE_DEFAULT, kDispatches * kSlice,
+                            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+  auto *back = make_buffer(device, D3D12_HEAP_TYPE_READBACK, kDispatches * kSlice);
+  Command *mapped = nullptr;
+  void *cleared = nullptr;
+  OneList one(device);
+  CHECK(T, rs && pso && signature && commands && zeros && words && back && one.ok() &&
+               SUCCEEDED(commands->Map(0, nullptr, (void **)&mapped)) && mapped &&
+               SUCCEEDED(zeros->Map(0, nullptr, &cleared)) && cleared);
+  if (!pso || !signature || !words || !back || !one.ok() || !mapped || !cleared)
+    return;
+  memset(cleared, 0, kDispatches * kSlice);
+  for (UINT i = 0; i < kDispatches; i++)
+    mapped[i] = {words->GetGPUVirtualAddress() + i * kSlice, {1, 1, 1}};
+  one.list->CopyBufferRegion(words, 0, zeros, 0, kDispatches * kSlice);
+  one.list->SetComputeRootSignature(rs);
+  one.list->SetPipelineState(pso);
+  one.list->ExecuteIndirect(signature, kDispatches, commands, 0, nullptr, 0);
+  one.list->CopyBufferRegion(back, 0, words, 0, kDispatches * kSlice);
+  UINT *got = nullptr;
+  CHECK(T, one.run() && SUCCEEDED(back->Map(0, nullptr, (void **)&got)) && got);
+  const auto right = got ? std::count(got, got + kDispatches * kSlice / 4, 1u) : 0;
+  printf("[INFO] %s: %u indirect dispatches: %ld of %u words right\n", T, kDispatches, (long)right,
+         kDispatches * kSlice / 4);
+  CHECK(T, right == kDispatches * kSlice / 4);
+  for (IUnknown *object : {(IUnknown *)back, (IUnknown *)words, (IUnknown *)zeros, (IUnknown *)commands,
+                           (IUnknown *)signature, (IUnknown *)pso, (IUnknown *)rs})
+    object->Release();
+}
+
+// The draws of a list whose arguments take several times what an allocator starts with all land, and a Reset gives the
+// memory back. Each draw adds one to a texel of its own, so one missing or misplaced shows.
+static void test_many_arguments(ID3D12Device *device) {
+  const char *T = "many_arguments";
+  constexpr UINT kTexels = 64 * 64, kDraws = 6 * kTexels, kCommands = 4 * kTexels, kOver = 1 << 18;
+  IDXGIFactory4 *factory = nullptr;
+  IDXGIAdapter3 *adapter = nullptr;
+  CreateDXGIFactory1(__uuidof(IDXGIFactory4), (void **)&factory);
+  if (factory)
+    factory->EnumAdapterByLuid(device->GetAdapterLuid(), __uuidof(IDXGIAdapter3), (void **)&adapter);
+  auto used = [&] {
+    DXGI_QUERY_VIDEO_MEMORY_INFO info = {};
+    adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info);
+    return (int64_t)info.CurrentUsage;
+  };
+  struct Command {
+    D3D12_VERTEX_BUFFER_VIEW view;
+    D3D12_DRAW_ARGUMENTS draw;
+  };
+  D3D12_INDIRECT_ARGUMENT_DESC arguments[2] = {{D3D12_INDIRECT_ARGUMENT_TYPE_VERTEX_BUFFER_VIEW},
+                                               {D3D12_INDIRECT_ARGUMENT_TYPE_DRAW}};
+  D3D12_COMMAND_SIGNATURE_DESC desc = {sizeof(Command), 2, arguments};
+  ID3D12CommandSignature *signature = nullptr;
+  device->CreateCommandSignature(&desc, nullptr, __uuidof(ID3D12CommandSignature), (void **)&signature);
+  Quad quad(device);
+  // Slots 0 and 31 make the vertex buffer table 512 bytes a draw.
+  VertexPipeline plain(device, quad.rs, 0, 31, Stages::Plain, true),
+      geometry(device, quad.rs, 0, 31, Stages::Geometry, true);
+  auto *vertices = make_buffer(device, D3D12_HEAP_TYPE_UPLOAD, kTexels * 64 + 64);
+  auto *commands = make_buffer(device, D3D12_HEAP_TYPE_UPLOAD, kCommands * sizeof(Command));
+  float *positions = nullptr;
+  Command *mapped = nullptr;
+  CHECK(T, adapter && signature && quad.ok() && plain.pso && geometry.pso && vertices && commands &&
+               SUCCEEDED(vertices->Map(0, nullptr, (void **)&positions)) && positions &&
+               SUCCEEDED(commands->Map(0, nullptr, (void **)&mapped)) && mapped);
+  if (!adapter || !signature || !quad.ok() || !plain.pso || !geometry.pso || !positions || !mapped)
+    return;
+  for (UINT i = 0; i < kTexels; i++)
+    for (UINT corner = 0; corner < 4; corner++) {
+      const float vertex[4] = {-1 + (i % 64 + corner % 2) / 32.0f, 1 - (i / 64 + corner / 2) / 32.0f, 0, 1};
+      memcpy(positions + (i * 4 + corner) * 4, vertex, sizeof(vertex));
+    }
+  for (UINT corner = 0; corner < 4; corner++) {
+    const float one[4] = {1 / 255.0f, 2 / 255.0f, 4 / 255.0f, 8 / 255.0f};
+    memcpy(positions + (kTexels * 4 + corner) * 4, one, sizeof(one));
+  }
+  auto texel = [&](UINT i) {
+    return D3D12_VERTEX_BUFFER_VIEW{vertices->GetGPUVirtualAddress() + i % kTexels * 64, 64, 16};
+  };
+  for (UINT i = 0; i < kCommands; i++)
+    mapped[i] = {texel(i), {4, 1, 0, 0}};
+  auto bind = [&](ID3D12GraphicsCommandList *list, const VertexPipeline &pipeline) {
+    const float black[4] = {};
+    quad.bind(list);
+    list->ClearRenderTargetView(quad.rtv(), black, 0, nullptr);
+    list->SetPipelineState(pipeline.pso);
+    const auto colours = texel(0);
+    const D3D12_VERTEX_BUFFER_VIEW colour = {colours.BufferLocation + kTexels * 64, 64, 16};
+    list->IASetVertexBuffers(31, 1, &colour);
+  };
+  auto draw = [&](ID3D12GraphicsCommandList *list, UINT count) {
+    for (UINT i = 0; i < count; i++) {
+      const auto view = texel(i);
+      list->IASetVertexBuffers(0, 1, &view);
+      list->DrawInstanced(4, 1, 0, 0);
+    }
+  };
+  const UINT one = 0x08040201;
+  const struct {
+    const char *name;
+    std::function<void(ID3D12GraphicsCommandList *)> record;
+    UINT times;
+  } cases[] = {
+      {"draws", [&](auto *list) { bind(list, plain); draw(list, kDraws); }, kDraws / kTexels},
+      {"draws with a geometry shader", [&](auto *list) { bind(list, geometry); draw(list, kDraws); }, kDraws / kTexels},
+      {"indirect draws", [&](auto *list) {
+         bind(list, plain);
+         list->ExecuteIndirect(signature, kCommands, commands, 0, nullptr, 0);
+         draw(list, kTexels);
+         list->ExecuteIndirect(signature, kCommands, commands, 0, nullptr, 0);
+       }, 2 * kCommands / kTexels + 1},
+      {"indirect draws with a geometry shader", [&](auto *list) {
+         bind(list, geometry);
+         draw(list, kTexels);
+         list->ExecuteIndirect(signature, kCommands, commands, 0, nullptr, 0);
+       }, kCommands / kTexels + 1},
+      {"more indirect draws than one call takes", [&](auto *list) {
+         bind(list, plain);
+         list->ExecuteIndirect(signature, kOver, commands, 0, nullptr, 0);
+         draw(list, kTexels);
+       }, 1},
+  };
+  for (auto &c : cases) {
+    std::vector<UINT> texels;
+    const bool ran = texels_after(device, quad.target, 0, c.record, texels);
+    const auto right = std::count(texels.begin(), texels.end(), one * c.times);
+    printf("[INFO] %s: %s: %ld of %zu texels right, the first 0x%08x\n", T, c.name, (long)right, texels.size(),
+           texels.empty() ? 0 : texels[0]);
+    CHECK(T, ran && right == kTexels);
+  }
+
+  {
+    OneList recorded(device);
+    CHECK(T, recorded.ok());
+    if (recorded.ok()) {
+      const int64_t before = used();
+      bind(recorded.list, plain);
+      draw(recorded.list, kDraws);
+      const int64_t grown = used() - before;
+      CHECK(T, SUCCEEDED(recorded.list->Close()) && SUCCEEDED(recorded.allocator->Reset()));
+      const int64_t left = used() - before;
+      printf("[INFO] %s: %lld MB more while recorded, %lld MB after a reset\n", T, (long long)(grown >> 20),
+             (long long)(left >> 20));
+      CHECK(T, grown >= 8ll << 20 && left < 1ll << 20);
+    }
+  }
+
+  test_many_indirect_dispatches(device, T);
+
+  auto *words = make_buffer(device, D3D12_HEAP_TYPE_DEFAULT, 256);
+  std::vector<D3D12_WRITEBUFFERIMMEDIATE_PARAMETER> values((1 << 20) + 1, {1, 0});
+  values.front() = {words->GetGPUVirtualAddress(), 0x11111111};
+  values.back() = {words->GetGPUVirtualAddress() + 4, 0x22222222};
+  std::vector<UINT> got;
+  CHECK(T, words_after(device, words, [&](ID3D12GraphicsCommandList *list) {
+          ID3D12GraphicsCommandList2 *list2 = nullptr;
+          if (SUCCEEDED(list->QueryInterface(__uuidof(ID3D12GraphicsCommandList2), (void **)&list2)) && list2) {
+            list2->WriteBufferImmediate((UINT)values.size(), values.data(), nullptr);
+            list2->Release();
+          }
+        }, got));
+  CHECK(T, got.size() > 2 && got[0] == 0x11111111 && got[1] == 0x22222222 && !got[2]);
+  for (IUnknown *object : {(IUnknown *)words, (IUnknown *)commands, (IUnknown *)vertices, (IUnknown *)signature,
+                           (IUnknown *)adapter, (IUnknown *)factory})
+    object->Release();
+}
+
 struct IsolatedTest {
   const char *name;
   void (*run)(ID3D12Device *);
@@ -7645,6 +8207,11 @@ static const IsolatedTest kIsolatedTests[] = {
     {"crafted_null_element", test_crafted_null_element},
     {"crafted_stage_state", test_crafted_stage_state},
     {"crafted_stage_functions", test_crafted_stage_functions},
+    {"indirect_vertex_buffers", test_indirect_vertex_buffers},
+    {"indirect_index_format", test_indirect_index_format},
+    {"tessellation_without_patch", test_tessellation_without_patch},
+    {"clear_without_rects", test_clear_without_rects},
+    {"many_arguments", test_many_arguments},
 };
 
 // Runs `test` in a copy of this program, `--only <name>`, and takes its counts
