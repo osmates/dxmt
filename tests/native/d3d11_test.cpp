@@ -376,7 +376,7 @@ draw_and_read(
     Ctx &c, UINT W, UINT H, const Vertex *verts, UINT nverts, const void *vs, size_t vs_len, const void *ps,
     size_t ps_len, DXGI_FORMAT rt_format = DXGI_FORMAT_R8G8B8A8_UNORM,
     void (*extra)(Ctx &, ID3D11DeviceContext *) = nullptr, ID3D11DeviceContext *record = nullptr, UINT instances = 0,
-    UINT vb_slot = 0
+    UINT vb_slot = 0, UINT drawn = ~0u
 ) {
   ID3D11DeviceContext *ctx = record ? record : c.ctx.p;
 
@@ -434,8 +434,8 @@ draw_and_read(
     extra(c, ctx);
   if (instances)
     ctx->DrawInstanced(nverts, instances, 0, 0);
-  else
-    ctx->Draw(nverts, 0);
+  else if (drawn)
+    ctx->Draw(std::min(nverts, drawn), 0);
 
   if (record) {
     Com<ID3D11CommandList> cl;
@@ -1008,6 +1008,64 @@ test_geometry_and_tessellation(Ctx &c) {
   CHECK(T, ts.size() == W * H * 4, return);
   CHECK(T, px_eq(ts, W, 8, 16, 0, 0, 255, 255, 1), log_px(ts, W, 8, 16, "tessellation"));
   CHECK(T, px_eq(ts, W, 24, 16, 0, 0, 0, 255, 1), log_px(ts, W, 24, 16, "tessellation"));
+  for (IUnknown **shader : {(IUnknown **)&g_gs.p, (IUnknown **)&g_hs.p, (IUnknown **)&g_ds.p})
+    if (*shader) {
+      (*shader)->Release();
+      *shader = nullptr;
+    }
+}
+
+/* Draws with 16-bit indices, with none and with 32-bit ones, nothing else
+ * changed between them, through a geometry shader and a hull and domain shader:
+ * each colours its third of the target. */
+static void
+test_index_formats(Ctx &c) {
+  const char *T = "index_formats";
+  const UINT W = 48, H = 16;
+  Vertex quads[18];
+  for (UINT third = 0; third < 3; third++)
+    for (UINT i = 0; i < 6; i++) {
+      quads[third * 6 + i] = kQuadLeft[i];
+      quads[third * 6 + i].pos[0] = (kQuadLeft[i].pos[0] < -0.5f ? third : third + 1) * 2 / 3.0f - 1;
+    }
+  CHECK_HR(T, c.device->CreateGeometryShader(dxbc_gs_green, sizeof(dxbc_gs_green), nullptr, &g_gs));
+  CHECK_HR(T, c.device->CreateHullShader(dxbc_hs_tri, sizeof(dxbc_hs_tri), nullptr, &g_hs));
+  CHECK_HR(T, c.device->CreateDomainShader(dxbc_ds_tri, sizeof(dxbc_ds_tri), nullptr, &g_ds));
+  static bool hull;
+  for (bool with_hull : {false, true}) {
+    hull = with_hull;
+    auto img = draw_and_read(
+        c, W, H, quads, 18, dxbc_vs_pass, sizeof(dxbc_vs_pass), dxbc_ps_color, sizeof(dxbc_ps_color),
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        [](Ctx &c, ID3D11DeviceContext *ctx) {
+          (hull ? bind_tessellation : bind_gs)(c, ctx);
+          /* Read as 16-bit ones, these 32-bit indices draw nothing. */
+          uint16_t shorts[64] = {12, 13, 14, 15, 16, 17};
+          uint32_t longs[64] = {0, 1, 2, 3, 4, 5};
+          D3D11_BUFFER_DESC bd = {sizeof(shorts), D3D11_USAGE_IMMUTABLE, D3D11_BIND_INDEX_BUFFER, 0, 0, 0};
+          D3D11_SUBRESOURCE_DATA init = {shorts, 0, 0};
+          Com<ID3D11Buffer> ib16, ib32;
+          if (FAILED(c.device->CreateBuffer(&bd, &init, &ib16)))
+            return;
+          bd.ByteWidth = sizeof(longs);
+          init.pSysMem = longs;
+          if (FAILED(c.device->CreateBuffer(&bd, &init, &ib32)))
+            return;
+          ctx->IASetIndexBuffer(ib16, DXGI_FORMAT_R16_UINT, 0);
+          ctx->DrawIndexed(6, 0, 0);
+          ctx->Draw(6, 6);
+          ctx->IASetIndexBuffer(ib16, DXGI_FORMAT_R16_UINT, 0);
+          ctx->DrawIndexed(6, 0, 0);
+          ctx->IASetIndexBuffer(ib32, DXGI_FORMAT_R32_UINT, 0);
+          ctx->DrawIndexed(6, 0, 0);
+        },
+        nullptr, 0, 0, 0
+    );
+    CHECK(T, img.size() == W * H * 4, return);
+    for (UINT third = 0; third < 3; third++)
+      CHECK(T, px_eq(img, W, third * 16 + 8, 8, 0, hull ? 0 : 255, hull ? 255 : 0, 255, 1),
+            log_px(img, W, third * 16 + 8, 8, hull ? "tessellation" : "gs"));
+  }
   for (IUnknown **shader : {(IUnknown **)&g_gs.p, (IUnknown **)&g_hs.p, (IUnknown **)&g_ds.p})
     if (*shader) {
       (*shader)->Release();
@@ -2338,13 +2396,18 @@ test_clear_view_uav(Ctx &c) {
     ud.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
     ud.Buffer = {16, 16, k.flags};
     const float one[4] = {1, 1, 1, 1};
-    for (bool with_rect : {false, true}) {
+    /* No rects clear the whole view, with a pointer to one as well. */
+    const struct {
+      const char *name;
+      bool pointer, with_rect;
+    } calls[] = {{"the view", false, false}, {"a pointer and no rects", true, false}, {"a rect", true, true}};
+    for (auto [call, pointer, with_rect] : calls) {
       Com<ID3D11Buffer> buffer;
       Com<ID3D11UnorderedAccessView> uav;
       CHECK_HR(T, c.device->CreateBuffer(&bd, &data, &buffer));
       CHECK_HR(T, c.device->CreateUnorderedAccessView(buffer, &ud, &uav));
       const D3D11_RECT rect = {2, 0, 6, 1};
-      ctx1->ClearView(uav, one, with_rect ? &rect : nullptr, with_rect ? 1 : 0);
+      ctx1->ClearView(uav, one, pointer ? &rect : nullptr, with_rect ? 1 : 0);
       auto bytes = readback_buffer(c, buffer);
       const UINT first = with_rect ? 18 : 16, last = with_rect ? 21 : 31;
       UINT wrong = bytes.size() == 256 ? 0 : 64, cleared = 0;
@@ -2354,8 +2417,47 @@ test_clear_view_uav(Ctx &c) {
         cleared += word != 0;
         wrong += (word != 0) != (i >= first && i <= last);
       }
-      emit("[INFO] %s: %s, %s: %u words cleared, %u wrong", T, k.name, with_rect ? "a rect" : "the view", cleared,
-           wrong);
+      emit("[INFO] %s: %s, %s: %u words cleared, %u wrong", T, k.name, call, cleared, wrong);
+      CHECK(T, wrong == 0);
+    }
+  }
+}
+
+/* The same for a render target and a depth view. */
+static void
+test_clear_view_targets(Ctx &c) {
+  const char *T = "clear_view_targets";
+  Com<ID3D11DeviceContext1> ctx1;
+  CHECK_HR(T, c.ctx->QueryInterface(__uuidof(ID3D11DeviceContext1), (void **)&ctx1));
+  for (bool depth : {false, true}) {
+    for (auto [pointer, count] : {std::pair(false, 0u), {true, 0u}, {true, 1u}}) {
+      D3D11_TEXTURE2D_DESC td = {16, 16, 1, 1, depth ? DXGI_FORMAT_D32_FLOAT : DXGI_FORMAT_R32_FLOAT, {1, 0},
+                                 D3D11_USAGE_DEFAULT, UINT(depth ? D3D11_BIND_DEPTH_STENCIL : D3D11_BIND_RENDER_TARGET),
+                                 0, 0};
+      Com<ID3D11Texture2D> texture;
+      Com<ID3D11RenderTargetView> rtv;
+      Com<ID3D11DepthStencilView> dsv;
+      CHECK_HR(T, c.device->CreateTexture2D(&td, nullptr, &texture));
+      CHECK_HR(T, depth ? c.device->CreateDepthStencilView(texture, nullptr, &dsv)
+                        : c.device->CreateRenderTargetView(texture, nullptr, &rtv));
+      const float zero[4] = {}, half[4] = {0.5f, 0.5f, 0.5f, 0.5f};
+      if (depth)
+        c.ctx->ClearDepthStencilView(dsv, D3D11_CLEAR_DEPTH, 0, 0);
+      else
+        c.ctx->ClearRenderTargetView(rtv, zero);
+      const D3D11_RECT rect = {2, 4, 6, 12};
+      ctx1->ClearView(depth ? (ID3D11View *)dsv.p : rtv.p, half, pointer ? &rect : nullptr, count);
+      auto texels = readback_tex2d(c, texture, 0, 4);
+      UINT wrong = texels.size() == 1024 ? 0 : 256;
+      for (UINT i = 0; i < texels.size() / 4; i++) {
+        float value;
+        memcpy(&value, &texels[i * 4], 4);
+        const LONG x = i % 16, y = i / 16;
+        const bool cleared = !count || (x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom);
+        wrong += value != (cleared ? 0.5f : 0.0f);
+      }
+      emit("[INFO] %s: %s, %s, %u rects: %u texels wrong", T, depth ? "depth" : "colour",
+           pointer ? "a pointer" : "no pointer", count, wrong);
       CHECK(T, wrong == 0);
     }
   }
@@ -3763,6 +3865,48 @@ test_variant_threads() {
   CHECK(T, bad.load() == 0);
 }
 
+/* Draws of fewer vertices than a patch takes draw nothing. A draw of no patches can hang the GPU. */
+static void
+test_short_patches() {
+  const char *T = "short_patches";
+  if (!getenv("DXMT_TEST_DRAW_SHORT_PATCHES")) {
+    emit("[INFO] %s: left out, DXMT_TEST_DRAW_SHORT_PATCHES=1 runs it", T);
+    return;
+  }
+  Ctx c;
+  if (!create_device(c))
+    return;
+  const UINT W = 32, H = 32;
+  CHECK_HR(T, c.device->CreateHullShader(dxbc_hs_tri, sizeof(dxbc_hs_tri), nullptr, &g_hs));
+  CHECK_HR(T, c.device->CreateDomainShader(dxbc_ds_tri, sizeof(dxbc_ds_tri), nullptr, &g_ds));
+  auto with_indices = [](Ctx &c, ID3D11DeviceContext *ctx) {
+    bind_tessellation(c, ctx);
+    const uint16_t indices[6] = {0, 1, 2, 0, 1, 2};
+    D3D11_BUFFER_DESC bd = {sizeof(indices), D3D11_USAGE_IMMUTABLE, D3D11_BIND_INDEX_BUFFER, 0, 0, 0};
+    D3D11_SUBRESOURCE_DATA init = {indices, 0, 0};
+    Com<ID3D11Buffer> ib;
+    if (FAILED(c.device->CreateBuffer(&bd, &init, &ib)))
+      return;
+    ctx->IASetIndexBuffer(ib, DXGI_FORMAT_R16_UINT, 0);
+    for (UINT count = 0; count < 3; count++)
+      ctx->DrawIndexed(count, 0, 0);
+  };
+  for (auto bind : {+bind_tessellation, +with_indices})
+    for (UINT vertices : {1u, 2u, 3u})
+      for (UINT instances : {0u, 2u}) {
+        auto img = draw_and_read(c, W, H, kQuadLeft, vertices, dxbc_vs_pass, sizeof(dxbc_vs_pass), dxbc_ps_color,
+                                 sizeof(dxbc_ps_color), DXGI_FORMAT_R8G8B8A8_UNORM, bind, nullptr, instances);
+        UINT drawn = 0;
+        for (size_t i = 0; i < img.size(); i += 4)
+          drawn += img[i] || img[i + 1] || img[i + 2];
+        CHECK(T, img.size() == W * H * 4 && (drawn != 0) == (vertices == 3));
+      }
+  for (IUnknown **shader : {(IUnknown **)&g_hs.p, (IUnknown **)&g_ds.p}) {
+    (*shader)->Release();
+    *shader = nullptr;
+  }
+}
+
 /* A command list finished with queries begun and not ended. */
 static void
 test_command_list_open_queries() {
@@ -4187,6 +4331,7 @@ static const IsolatedTest kIsolatedTests[] = {
     {"converted_copies", test_converted_copies},
     {"context_threads", test_context_threads},
     {"variant_threads", test_variant_threads},
+    {"short_patches", test_short_patches},
     {"command_list_open_queries", test_command_list_open_queries},
     {"enter_kept", test_enter_kept},
     {"staging_renames", test_staging_renames},
@@ -4315,6 +4460,7 @@ main(int argc, char **argv) {
   test_msaa_resolve(c);
   test_compute(c);
   test_geometry_and_tessellation(c);
+  test_index_formats(c);
   test_msad(c);
   test_sample_position(c);
   test_query_event(c);
@@ -4330,6 +4476,7 @@ main(int argc, char **argv) {
   test_unsupported_calls(c);
   test_view_limits(c);
   test_clear_view_uav(c);
+  test_clear_view_targets(c);
   test_state_fields(c);
 
   for (auto &test : kIsolatedTests)

@@ -19,6 +19,8 @@ Covers:
 - the code DXMT links into a program of its own: a geometry shader, a hull
   and domain shader pair, msad4 against its definition, and a 4x texture's
   sample positions;
+- draws with 16-bit indices, none and 32-bit ones in turn, through a geometry
+  shader and through a hull and domain shader pair;
 - EVENT and OCCLUSION queries, and ID3D11Fence with `dxmt_event_*`;
 - input layouts and stream output refused for a container longer than the
   length passed with it, an input slot past 31 or a fifth stride;
@@ -43,7 +45,9 @@ Covers:
   kind of view of a colour and of a depth texture is made and cleared, or
   refused. Metal ends the process on a view it cannot make;
 - `ClearView` on typed, raw and structured buffer UAVs clears the view's 16
-  words, or the 4 a rect names from the view's start;
+  words, or the 4 a rect names from the view's start, and on a colour and a
+  depth view the whole of it or the rect; a pointer with no rects stands for
+  the whole view;
 - a blend, depth or stencil state past D3D's enums, a sampler with no address
   mode and a rasterizer state with no sample count are refused, and draws with
   no target take 1 to 16 forced samples and viewports of any width.
@@ -97,6 +101,9 @@ listed in `kIsolatedTests`; `./d3d11_test --only <name>` runs one.  They cover:
   `SetMultithreadProtected` never called
 - three deferred contexts that need variants of one shader at once: alone, behind
   a geometry shader and behind a hull shader
+- draws of fewer vertices than a patch takes, only with
+  `DXMT_TEST_DRAW_SHORT_PATCHES=1`: drawn wrong, one can hang the GPU for the
+  whole Mac
 - a command list finished with sixteen queries begun and not ended
 - a device released after a thread ended inside `ID3D11Multithread::Enter`
 - staging buffers written, copied and mapped again before the GPU is done
@@ -208,9 +215,10 @@ hands it to one:
   `rawBufferStore` with a float index, `rawBufferStore.i32` with an i64
   value, `cbufferLoadLegacy.i8`, an overload DXIL does not allow for it,
   entry points without a thread group, without a body or with a null
-  signature element, fp128, a vector of 4096, a type 100 deep, group memory of
-  2^64 bytes, an atomic with a sync scope of its own, and a domain and a
-  geometry shader's operations in a compute shader;
+  signature element, fp128, a vector and an array of 4096 as values, a type
+  100 deep, one that holds itself, 2^40 empty structs, group memory of 2^64
+  bytes, an atomic with a sync scope of its own, and a domain and a geometry
+  shader's operations in a compute shader;
   the converter refuses each and logs why, and the unchanged one, from
   `cs_raw_sm62`, runs. `dxil_assemble.cpp`, built against DXMT's LLVM,
   prints a container's program (`--dis`) and makes a container of a
@@ -438,6 +446,8 @@ hands it to one:
   bytes: every pair of Direct3D 10.1's conversion table, a format and its sRGB
   or typed sibling, and colour and depth, both ways, over three levels of two
   slices;
+- each level of block compressed textures of 16x16, 16x4 and 4x16 lands in
+  every level with as many blocks, down to 1x1;
 - textures up to Direct3D 12's sizes, slices and levels are made, 0 levels as
   the full chain, and one more of each is refused. Every level of square, long,
   3D and 1D textures takes `WriteToSubresource`, one past the last doesn't, nor

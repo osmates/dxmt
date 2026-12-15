@@ -1217,6 +1217,15 @@ static void test_dxil_crafted_declarations(ID3D12Device *device) {
        "a type or a constant that DXIL doesn't"},
       {"deep type", dxil_cs_crafted_deep_type, dxil_cs_crafted_deep_type_len,
        "a type or a constant that DXIL doesn't"},
+      {"long array", dxil_cs_crafted_long_array,
+       dxil_cs_crafted_long_array_len,
+       "a type or a constant that DXIL doesn't"},
+      {"array of empty structs", dxil_cs_crafted_empty_structs,
+       dxil_cs_crafted_empty_structs_len,
+       "a type or a constant that DXIL doesn't"},
+      {"struct that holds itself", dxil_cs_crafted_cyclic_type,
+       dxil_cs_crafted_cyclic_type_len,
+       "a type or a constant that DXIL doesn't"},
       {"huge group memory", dxil_cs_crafted_huge_group_memory,
        dxil_cs_crafted_huge_group_memory_len,
        "a type or a constant that DXIL doesn't"},
@@ -4831,6 +4840,109 @@ static void test_converted_copies(ID3D12Device *device) {
     buffer->Release();
 }
 
+// The levels of block compressed textures down to 1x1, each copied to every level with as many blocks: without a box,
+// with one of whole blocks and with one of the level's own size.
+static void test_small_block_levels(ID3D12Device *device) {
+  const char *T = "small_block_levels";
+  struct Shape {
+    UINT width, height;
+    UINT across(UINT level) const { return std::max(width >> level, 1u); }
+    UINT down(UINT level) const { return std::max(height >> level, 1u); }
+  };
+  const Shape shapes[] = {{16, 16}, {16, 4}, {4, 16}};
+  struct Copy {
+    UINT from, to;
+  };
+  constexpr UINT kLevels = 5, kImage = 1024;
+  auto blocks = [](UINT texels) { return (texels + 3) / 4; };
+  for (auto [format, block_bytes] : {std::pair{DXGI_FORMAT_BC1_UNORM, 8u}, {DXGI_FORMAT_BC3_UNORM, 16u},
+                                     {DXGI_FORMAT_BC7_UNORM_SRGB, 16u}}) {
+    for (auto &a : shapes) {
+      for (auto &b : shapes) {
+        std::vector<Copy> copies;
+        for (UINT i = 0; i < kLevels; i++)
+          for (UINT j = 0; j < kLevels; j++)
+            if (blocks(a.across(i)) == blocks(b.across(j)) && blocks(a.down(i)) == blocks(b.down(j)))
+              copies.push_back({i, j});
+        const UINT slices = (UINT)copies.size(), size = std::max(slices * 2, kLevels) * kImage;
+        for (const char *box : {"no box", "a box of whole blocks", "a box of the level's size"}) {
+          auto make = [&](const Shape &shape, UINT count) {
+            D3D12_RESOURCE_DESC td = {};
+            td.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+            td.Width = shape.width;
+            td.Height = shape.height;
+            td.DepthOrArraySize = count;
+            td.MipLevels = kLevels;
+            td.Format = format;
+            td.SampleDesc.Count = 1;
+            D3D12_HEAP_PROPERTIES heap = {D3D12_HEAP_TYPE_DEFAULT};
+            ID3D12Resource *texture = nullptr;
+            device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                            __uuidof(ID3D12Resource), (void **)&texture);
+            return texture;
+          };
+          auto *src = make(a, 1), *dst = make(b, slices);
+          auto *pattern = make_buffer(device, D3D12_HEAP_TYPE_UPLOAD, size),
+               *back = make_buffer(device, D3D12_HEAP_TYPE_READBACK, size);
+          OneList one(device);
+          uint8_t *bytes = nullptr, *got = nullptr;
+          CHECK(T, src && dst && pattern && back && one.ok() && SUCCEEDED(pattern->Map(0, nullptr, (void **)&bytes)) &&
+                       SUCCEEDED(back->Map(0, nullptr, (void **)&got)));
+          if (!bytes || !got)
+            return;
+          for (UINT i = 0; i < size; i++)
+            bytes[i] = uint8_t(i * 37 + i / kImage + 11);
+          memset(got, 0xee, size);
+          auto level = [](ID3D12Resource *texture, UINT sub) {
+            D3D12_TEXTURE_COPY_LOCATION at = {texture, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+            at.SubresourceIndex = sub;
+            return at;
+          };
+          auto rows = [&](ID3D12Resource *buffer, UINT image, const Shape &shape, UINT level) {
+            D3D12_TEXTURE_COPY_LOCATION at = {buffer, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
+            at.PlacedFootprint = {image * kImage,
+                                  {format, blocks(shape.across(level)) * 4, blocks(shape.down(level)) * 4, 1, 256}};
+            return at;
+          };
+          for (UINT i = 0; i < kLevels; i++) {
+            auto to = level(src, i), from = rows(pattern, i, a, i);
+            one.list->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+          }
+          for (UINT i = 0; i < slices; i++) {
+            auto to = level(dst, i * kLevels + copies[i].to), from = level(src, copies[i].from);
+            const UINT across = a.across(copies[i].from), down = a.down(copies[i].from);
+            const D3D12_BOX whole = {0, 0, 0, blocks(across) * 4, blocks(down) * 4, 1}, own = {0, 0, 0, across, down, 1};
+            one.list->CopyTextureRegion(&to, 0, 0, 0, &from, *box == 'n' ? nullptr : strstr(box, "whole") ? &whole : &own);
+            to = rows(back, i * 2, b, copies[i].to);
+            from = level(dst, i * kLevels + copies[i].to);
+            one.list->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+            to = rows(back, i * 2 + 1, a, copies[i].from);
+            from = level(src, copies[i].from);
+            one.list->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+          }
+          const bool ran = one.run();
+          CHECK(T, ran);
+          for (UINT i = 0; ran && i < slices; i++) {
+            const auto [from, to] = copies[i];
+            bool copied = true, kept = true;
+            for (UINT y = 0; y < blocks(a.down(from)); y++) {
+              const UINT length = blocks(a.across(from)) * block_bytes;
+              copied &= !memcmp(got + i * 2 * kImage + y * 256, bytes + from * kImage + y * 256, length);
+              kept &= !memcmp(got + (i * 2 + 1) * kImage + y * 256, bytes + from * kImage + y * 256, length);
+            }
+            if (!copied || !kept)
+              printf("[INFO] %s: format %u, %ux%u to %ux%u, %s: %s\n", T, format, a.across(from), a.down(from),
+                     b.across(to), b.down(to), box, kept ? "not copied" : "not uploaded");
+            CHECK(T, copied && kept);
+          }
+          for (ID3D12Resource *resource : {src, dst, pattern, back})
+            resource->Release();
+        }
+      }
+    }
+  }
+}
+
 // Eight threads that make views of one texture and one buffer, write them to descriptors and record clears through
 // them, each level of each slice cleared by one thread.
 static void test_views_from_threads(ID3D12Device *device) {
@@ -7487,6 +7599,7 @@ static const IsolatedTest kIsolatedTests[] = {
     {"texture_view_ranges", test_texture_view_ranges},
     {"views_from_threads", test_views_from_threads},
     {"converted_copies", test_converted_copies},
+    {"small_block_levels", test_small_block_levels},
     {"dxil_crafted_declarations", test_dxil_crafted_declarations},
     {"signature_usage_masks", test_signature_usage_masks},
     {"dxil_operations", test_dxil_operations},
