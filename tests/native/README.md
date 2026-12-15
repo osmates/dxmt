@@ -184,6 +184,20 @@ to one:
   arithmetic still reaches every index of a 4096-descriptor heap, copies of
   the whole heap go through, and a UAV at the last index of a CPU-only heap,
   copied to a shader-visible heap's last index, clears its buffer;
+- the same handles as an x86 guest driver holds them in a 32-bit SIZE_T: it
+  gives each heap start a window of the heap's size in a 32-bit number
+  space, first fit in 64 KiB granules, and translates by the window's
+  offset. Indices from 32-bit arithmetic reach their heap up to 0xFFFFF
+  descriptors and one past the end is refused; 48 heaps made back to back
+  each get a window of their own; a heap made after a release, while the
+  released heap's window is still open, as the driver closes it only after
+  sending the release, gets its own window and keeps it once the old one
+  closes and another heap opens in its place; and a UAV clear runs through
+  32-bit handles end to end. A build that decodes a heap pointer from the
+  handle crashes on the write one past the end, and without it fails both
+  window cases: 10 of the 48 heaps shared a window, as heaps 128 bytes
+  apart got starts 16 apart, and every heap made after a release took the
+  released one's start and so its closing window;
 - a root signature the application built: 64 DWORDs of root cost make one,
   65 constants or 33 root UAVs do not, nor a container a byte longer than
   the length passed with it, and a root parameters offset past the blob's
