@@ -931,6 +931,9 @@ public:
       return;
     if (!pView)
       return;
+    // No rectangles stand for the whole view, with a pointer too.
+    if (!NumRects)
+      pRect = nullptr;
 
     auto color = std::array<float, 4>({Color[0], Color[1], Color[2], Color[3]});
 
@@ -1578,6 +1581,9 @@ public:
       UINT NumControlPoint, UINT VertexCountPerInstance, UINT InstanceCount, UINT StartVertexLocation,
       UINT StartInstanceLocation
   ) {
+    const uint32_t PatchCountPerInstance = NumControlPoint ? VertexCountPerInstance / NumControlPoint : 0;
+    if (!PatchCountPerInstance)
+      return;
     auto draw_arguments_offset = PreAllocateArgumentBuffer(sizeof(DXMT_DRAW_ARGUMENTS), 32);
     auto max_object_threadgroups = max_object_threadgroups_;
     EmitOP([=](ArgumentEncodingContext &enc) {
@@ -1589,7 +1595,6 @@ public:
       draw_argument->InstanceCount = InstanceCount;
       draw_argument->StartInstance = StartInstanceLocation;
 
-      auto PatchCountPerInstance = VertexCountPerInstance / NumControlPoint;
       if (!enc.tess_threads_per_patch)
         return;
       auto PatchPerGroup = 32 / enc.tess_threads_per_patch;
@@ -1621,6 +1626,9 @@ public:
       UINT NumControlPoint, UINT IndexCountPerInstance, UINT StartIndexLocation, INT BaseVertexLocation,
       UINT InstanceCount, UINT BaseInstance
   ) {
+    const uint32_t PatchCountPerInstance = NumControlPoint ? IndexCountPerInstance / NumControlPoint : 0;
+    if (!PatchCountPerInstance)
+      return;
     auto IndexBufferOffset = state_.InputAssembler.IndexBufferOffset;
     auto draw_arguments_offset = PreAllocateArgumentBuffer(sizeof(DXMT_DRAW_INDEXED_ARGUMENTS), 32);
     auto max_object_threadgroups = max_object_threadgroups_;
@@ -1634,7 +1642,6 @@ public:
       draw_argument->InstanceCount = InstanceCount;
       draw_argument->StartInstance = BaseInstance;
 
-      auto PatchCountPerInstance = IndexCountPerInstance / NumControlPoint;
       if (!enc.tess_threads_per_patch)
         return;
       auto PatchPerGroup = 32 / enc.tess_threads_per_patch;
