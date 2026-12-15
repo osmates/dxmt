@@ -86,6 +86,23 @@ inline TextureKind lowering_texture_1d_to_2d(TextureKind kind) {
   return kind;
 };
 
+// A Direct3D 12 view may be one layer of an array where the program declares a plain texture, or the other way around.
+inline TextureKind lowering_texture_to_array(TextureKind kind) {
+  switch (lowering_texture_1d_to_2d(kind)) {
+  case TextureKind::texture_2d:
+    return TextureKind::texture_2d_array;
+  case TextureKind::depth_2d:
+    return TextureKind::depth_2d_array;
+  case TextureKind::texture_cube:
+    return TextureKind::texture_cube_array;
+  case TextureKind::depth_cube:
+    return TextureKind::depth_cube_array;
+  default:
+    break;
+  }
+  return lowering_texture_1d_to_2d(kind);
+};
+
 enum class Interpolation {
   center_perspective,
   center_no_perspective,

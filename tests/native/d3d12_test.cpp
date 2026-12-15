@@ -1691,6 +1691,575 @@ static bool run_gather_cs(ID3D12Device *device, const char *T,
   return true;
 }
 
+// A program of views.hlsl over a view of one dimension: mips from `mip` on and `count` layers from `first` on, of a
+// texture with two mips, 8 and 4 texels wide, and `layers` layers.
+struct ViewCase {
+  const char *name;
+  UINT dimension;
+  UINT layers, mip, first, count;
+};
+
+static UINT view_texel(UINT layer, UINT mip, UINT c, INT x, INT y) {
+  return 1000 * layer + 500 * mip + 100 * c + x + 8 * y;
+}
+
+// Runs the program over a texture whose every texel names its layer, mip, channel and place, and gives the words the
+// program stored. `after` is the viewed mip of every layer once the program ran, for R32_UINT textures. False when
+// the program makes no pipeline.
+static bool run_view_cs(ID3D12Device *device, const char *T,
+                        const unsigned char *code, unsigned length,
+                        const ViewCase &view, DXGI_FORMAT format, bool is_1d,
+                        bool is_uav, UINT samples, std::vector<UINT> &words,
+                        std::vector<UINT> *after,
+                        D3D12_SHADER_BYTECODE vs = {}) {
+  ID3D12RootSignature *rs = nullptr;
+  device->CreateRootSignature(0, code, length, __uuidof(ID3D12RootSignature),
+                              (void **)&rs);
+  ID3D12PipelineState *pso = nullptr;
+  if (rs && vs.pShaderBytecode) {
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC pd = {};
+    pd.pRootSignature = rs;
+    pd.VS = vs;
+    pd.PS = {code, length};
+    pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+    pd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+    pd.SampleMask = UINT_MAX;
+    pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    pd.NumRenderTargets = 1;
+    pd.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+    pd.SampleDesc.Count = 1;
+    device->CreateGraphicsPipelineState(&pd, __uuidof(ID3D12PipelineState),
+                                        (void **)&pso);
+  } else if (rs) {
+    D3D12_COMPUTE_PIPELINE_STATE_DESC pd = {};
+    pd.pRootSignature = rs;
+    pd.CS = {code, length};
+    device->CreateComputePipelineState(&pd, __uuidof(ID3D12PipelineState),
+                                       (void **)&pso);
+  }
+  if (!pso) {
+    if (rs)
+      rs->Release();
+    return false;
+  }
+  const bool depth = format == DXGI_FORMAT_R32_TYPELESS;
+  const UINT channels = format == DXGI_FORMAT_R32G32B32A32_FLOAT ? 4 : 1;
+  const UINT mips = samples > 1 ? 1 : 2, pitch = 256, slot = pitch * 8;
+  const UINT bytes = (UINT)words.size() * 4;
+  auto resource = [&](const D3D12_RESOURCE_DESC &desc, D3D12_HEAP_TYPE type,
+                      D3D12_RESOURCE_STATES state) {
+    D3D12_HEAP_PROPERTIES heap = {type};
+    ID3D12Resource *r = nullptr;
+    device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state,
+                                    nullptr, __uuidof(ID3D12Resource),
+                                    (void **)&r);
+    return r;
+  };
+  auto buffer = [&](D3D12_HEAP_TYPE type, UINT64 size, bool uav,
+                    D3D12_RESOURCE_STATES state) {
+    D3D12_RESOURCE_DESC bd = {};
+    bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    bd.Width = size;
+    bd.Height = 1;
+    bd.DepthOrArraySize = 1;
+    bd.MipLevels = 1;
+    bd.SampleDesc.Count = 1;
+    bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    bd.Flags = uav ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
+                   : D3D12_RESOURCE_FLAG_NONE;
+    return resource(bd, type, state);
+  };
+  D3D12_RESOURCE_DESC td = {};
+  td.Dimension = is_1d ? D3D12_RESOURCE_DIMENSION_TEXTURE1D
+                       : D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+  td.Width = 8;
+  td.Height = is_1d ? 1 : 8;
+  td.DepthOrArraySize = view.layers;
+  td.MipLevels = mips;
+  td.Format = format;
+  td.SampleDesc.Count = samples;
+  td.Flags = is_uav        ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
+             : samples > 1 ? D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET
+             : depth       ? D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL
+                           : D3D12_RESOURCE_FLAG_NONE;
+  const D3D12_RESOURCE_STATES first_state =
+      samples > 1 ? D3D12_RESOURCE_STATE_RENDER_TARGET
+                  : D3D12_RESOURCE_STATE_COPY_DEST;
+  ID3D12Resource *texture =
+      resource(td, D3D12_HEAP_TYPE_DEFAULT, first_state);
+  ID3D12Resource *target = nullptr;
+  if (vs.pShaderBytecode) {
+    D3D12_RESOURCE_DESC rd = td;
+    rd.Width = rd.Height = 2;
+    rd.DepthOrArraySize = rd.MipLevels = 1;
+    rd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+    target = resource(rd, D3D12_HEAP_TYPE_DEFAULT,
+                      D3D12_RESOURCE_STATE_RENDER_TARGET);
+  }
+  const UINT subresources = mips * view.layers;
+  ID3D12Resource *texels =
+      buffer(D3D12_HEAP_TYPE_UPLOAD, slot * subresources, false,
+             D3D12_RESOURCE_STATE_GENERIC_READ);
+  ID3D12Resource *out = buffer(D3D12_HEAP_TYPE_DEFAULT, bytes, true,
+                               D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+  ID3D12Resource *back =
+      buffer(D3D12_HEAP_TYPE_READBACK, slot + slot * view.layers, false,
+             D3D12_RESOURCE_STATE_COPY_DEST);
+  ID3D12DescriptorHeap *views = nullptr, *samplers = nullptr, *rtvs = nullptr;
+  D3D12_DESCRIPTOR_HEAP_DESC hd = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 3,
+                                   D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
+  device->CreateDescriptorHeap(&hd, __uuidof(ID3D12DescriptorHeap),
+                               (void **)&views);
+  hd = {D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, 2,
+        D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
+  device->CreateDescriptorHeap(&hd, __uuidof(ID3D12DescriptorHeap),
+                               (void **)&samplers);
+  hd = {D3D12_DESCRIPTOR_HEAP_TYPE_RTV, view.layers,
+        D3D12_DESCRIPTOR_HEAP_FLAG_NONE};
+  device->CreateDescriptorHeap(&hd, __uuidof(ID3D12DescriptorHeap),
+                               (void **)&rtvs);
+  ID3D12CommandQueue *queue = nullptr;
+  ID3D12CommandAllocator *allocator = nullptr;
+  ID3D12GraphicsCommandList *list = nullptr;
+  ID3D12Fence *fence = nullptr;
+  D3D12_COMMAND_QUEUE_DESC qd = {D3D12_COMMAND_LIST_TYPE_DIRECT};
+  device->CreateCommandQueue(&qd, __uuidof(ID3D12CommandQueue), (void **)&queue);
+  device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
+                                 __uuidof(ID3D12CommandAllocator),
+                                 (void **)&allocator);
+  if (allocator)
+    device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator,
+                              nullptr, __uuidof(ID3D12GraphicsCommandList),
+                              (void **)&list);
+  device->CreateFence(0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence),
+                      (void **)&fence);
+  bool ready = texture && texels && out && back && views && samplers && rtvs &&
+               queue && list && fence && (target || !vs.pShaderBytecode);
+  CHECK(T, ready);
+  if (ready) {
+    auto barrier = [&](ID3D12Resource *r, D3D12_RESOURCE_STATES before,
+                       D3D12_RESOURCE_STATES next) {
+      D3D12_RESOURCE_BARRIER b = {};
+      b.Transition.pResource = r;
+      b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+      b.Transition.StateBefore = before;
+      b.Transition.StateAfter = next;
+      list->ResourceBarrier(1, &b);
+    };
+    auto copy = [&](ID3D12Resource *linear, UINT64 offset, UINT layer, UINT mip,
+                    bool upload) {
+      D3D12_TEXTURE_COPY_LOCATION a = {}, b = {};
+      a.pResource = linear;
+      a.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+      a.PlacedFootprint.Offset = offset;
+      a.PlacedFootprint.Footprint = {depth ? DXGI_FORMAT_R32_FLOAT : format,
+                                     8u >> mip, is_1d ? 1 : 8u >> mip, 1,
+                                     pitch};
+      b.pResource = texture;
+      b.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+      b.SubresourceIndex = mip + layer * mips;
+      if (upload)
+        list->CopyTextureRegion(&b, 0, 0, 0, &a, nullptr);
+      else
+        list->CopyTextureRegion(&a, 0, 0, 0, &b, nullptr);
+    };
+    char *mapped = nullptr;
+    if (samples > 1) {
+      D3D12_CPU_DESCRIPTOR_HANDLE rtv = rtvs->GetCPUDescriptorHandleForHeapStart();
+      for (UINT layer = 0; layer < view.layers; layer++) {
+        D3D12_RENDER_TARGET_VIEW_DESC rd = {};
+        rd.Format = format;
+        rd.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DMSARRAY;
+        rd.Texture2DMSArray.FirstArraySlice = layer;
+        rd.Texture2DMSArray.ArraySize = 1;
+        device->CreateRenderTargetView(texture, &rd, rtv);
+        float color[4];
+        for (UINT c = 0; c < 4; c++)
+          color[c] = (float)view_texel(layer, 0, c, 0, 0);
+        list->ClearRenderTargetView(rtv, color, 0, nullptr);
+        rtv.ptr += device->GetDescriptorHandleIncrementSize(
+            D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+      }
+    } else {
+      texels->Map(0, nullptr, (void **)&mapped);
+      for (UINT layer = 0; layer < view.layers; layer++)
+        for (UINT mip = 0; mip < mips; mip++) {
+          const UINT64 offset = slot * (mip + layer * mips);
+          for (UINT y = 0; y < (is_1d ? 1 : 8u >> mip); y++)
+            for (UINT x = 0; x < 8u >> mip; x++)
+              for (UINT c = 0; c < channels; c++) {
+                UINT at = view_texel(layer, mip, c, x, y);
+                float value = depth ? at / 4096.0f : (float)at;
+                memcpy(mapped + offset + y * pitch + (x * channels + c) * 4,
+                       is_uav ? (void *)&at : (void *)&value, 4);
+              }
+          copy(texels, offset, layer, mip, true);
+        }
+      texels->Unmap(0, nullptr);
+    }
+    barrier(texture, first_state,
+            is_uav ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS
+                   : D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    const UINT step = device->GetDescriptorHandleIncrementSize(
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    D3D12_CPU_DESCRIPTOR_HANDLE cpu = views->GetCPUDescriptorHandleForHeapStart();
+    if (!is_uav) {
+      D3D12_SHADER_RESOURCE_VIEW_DESC sd = {};
+      sd.Format = depth ? DXGI_FORMAT_R32_FLOAT : format;
+      sd.ViewDimension = (D3D12_SRV_DIMENSION)view.dimension;
+      sd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+      const UINT levels = mips - view.mip;
+      switch (sd.ViewDimension) {
+      case D3D12_SRV_DIMENSION_TEXTURE1D:
+        sd.Texture1D = {view.mip, levels, 0};
+        break;
+      case D3D12_SRV_DIMENSION_TEXTURE1DARRAY:
+        sd.Texture1DArray = {view.mip, levels, view.first, view.count, 0};
+        break;
+      case D3D12_SRV_DIMENSION_TEXTURE2D:
+        sd.Texture2D = {view.mip, levels, 0, 0};
+        break;
+      case D3D12_SRV_DIMENSION_TEXTURE2DARRAY:
+        sd.Texture2DArray = {view.mip, levels, view.first, view.count, 0, 0};
+        break;
+      case D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY:
+        sd.Texture2DMSArray = {view.first, view.count};
+        break;
+      case D3D12_SRV_DIMENSION_TEXTURECUBE:
+        sd.TextureCube = {view.mip, levels, 0};
+        break;
+      case D3D12_SRV_DIMENSION_TEXTURECUBEARRAY:
+        sd.TextureCubeArray = {view.mip, levels, view.first, view.count / 6, 0};
+        break;
+      default:
+        break;
+      }
+      device->CreateShaderResourceView(texture, &sd, cpu);
+    }
+    cpu.ptr += step;
+    D3D12_UNORDERED_ACCESS_VIEW_DESC ud = {};
+    ud.Format = DXGI_FORMAT_R32_TYPELESS;
+    ud.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+    ud.Buffer.NumElements = (UINT)words.size();
+    ud.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
+    device->CreateUnorderedAccessView(out, nullptr, &ud, cpu);
+    cpu.ptr += step;
+    if (is_uav) {
+      ud = {};
+      ud.Format = format;
+      ud.ViewDimension = (D3D12_UAV_DIMENSION)view.dimension;
+      switch (ud.ViewDimension) {
+      case D3D12_UAV_DIMENSION_TEXTURE1D:
+        ud.Texture1D = {view.mip};
+        break;
+      case D3D12_UAV_DIMENSION_TEXTURE1DARRAY:
+        ud.Texture1DArray = {view.mip, view.first, view.count};
+        break;
+      case D3D12_UAV_DIMENSION_TEXTURE2D:
+        ud.Texture2D = {view.mip, 0};
+        break;
+      default:
+        ud.Texture2DArray = {view.mip, view.first, view.count, 0};
+        break;
+      }
+      device->CreateUnorderedAccessView(texture, nullptr, &ud, cpu);
+    }
+    D3D12_SAMPLER_DESC sd = {};
+    sd.Filter = D3D12_FILTER_MIN_MAG_MIP_POINT;
+    sd.AddressU = sd.AddressV = sd.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+    sd.MaxLOD = D3D12_FLOAT32_MAX;
+    cpu = samplers->GetCPUDescriptorHandleForHeapStart();
+    device->CreateSampler(&sd, cpu);
+    sd.Filter = D3D12_FILTER_COMPARISON_MIN_MAG_MIP_POINT;
+    sd.ComparisonFunc = D3D12_COMPARISON_FUNC_LESS;
+    cpu.ptr += device->GetDescriptorHandleIncrementSize(
+        D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
+    device->CreateSampler(&sd, cpu);
+    ID3D12DescriptorHeap *heaps[] = {views, samplers};
+    list->SetDescriptorHeaps(2, heaps);
+    list->SetPipelineState(pso);
+    if (target) {
+      D3D12_CPU_DESCRIPTOR_HANDLE rtv = rtvs->GetCPUDescriptorHandleForHeapStart();
+      device->CreateRenderTargetView(target, nullptr, rtv);
+      list->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+      D3D12_VIEWPORT viewport = {0, 0, 2, 2, 0, 1};
+      D3D12_RECT scissor = {0, 0, 2, 2};
+      list->RSSetViewports(1, &viewport);
+      list->RSSetScissorRects(1, &scissor);
+      list->SetGraphicsRootSignature(rs);
+      list->SetGraphicsRootDescriptorTable(
+          0, views->GetGPUDescriptorHandleForHeapStart());
+      list->SetGraphicsRootDescriptorTable(
+          1, samplers->GetGPUDescriptorHandleForHeapStart());
+      list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+      list->DrawInstanced(3, 1, 0, 0);
+    } else {
+      list->SetComputeRootSignature(rs);
+      list->SetComputeRootDescriptorTable(
+          0, views->GetGPUDescriptorHandleForHeapStart());
+      list->SetComputeRootDescriptorTable(
+          1, samplers->GetGPUDescriptorHandleForHeapStart());
+      list->Dispatch(1, 1, 1);
+    }
+    barrier(out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_COPY_SOURCE);
+    list->CopyBufferRegion(back, 0, out, 0, bytes);
+    if (after) {
+      barrier(texture, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+              D3D12_RESOURCE_STATE_COPY_SOURCE);
+      for (UINT layer = 0; layer < view.layers; layer++)
+        copy(back, slot + slot * layer, layer, view.mip, false);
+    }
+    CHECK(T, SUCCEEDED(list->Close()));
+    ID3D12CommandList *lists[] = {list};
+    queue->ExecuteCommandLists(1, lists);
+    queue->Signal(fence, 1);
+    for (int i = 0; i < 500 && fence->GetCompletedValue() < 1; i++)
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    CHECK(T, fence->GetCompletedValue() >= 1);
+    D3D12_RANGE all = {0, slot + slot * view.layers};
+    back->Map(0, &all, (void **)&mapped);
+    memcpy(words.data(), mapped, bytes);
+    if (after)
+      for (UINT layer = 0; layer < view.layers; layer++)
+        for (UINT y = 0; y < (is_1d ? 1 : 8u >> view.mip); y++) {
+          const UINT *row =
+              (const UINT *)(mapped + slot + slot * layer + y * pitch);
+          after->insert(after->end(), row, row + (8u >> view.mip));
+        }
+    back->Unmap(0, nullptr);
+  }
+  for (IUnknown *object :
+       {(IUnknown *)fence, (IUnknown *)list, (IUnknown *)allocator,
+        (IUnknown *)queue, (IUnknown *)rtvs, (IUnknown *)samplers,
+        (IUnknown *)views, (IUnknown *)back, (IUnknown *)out,
+        (IUnknown *)texels, (IUnknown *)target, (IUnknown *)texture,
+        (IUnknown *)pso, (IUnknown *)rs})
+    if (object)
+      object->Release();
+  return true;
+}
+
+// Programs that declare a plain texture over views of an array's one layer, which is how an application reaches a
+// layer past the first, and over views of their own dimension; and the array program over a plain view. Each must read
+// the view's layers and mips, through every way of reading a texture, and write nothing but the texels it names.
+static void test_views_of_other_dimensions(ID3D12Device *device) {
+  const char *T = "views_of_other_dimensions";
+  enum { SRV_1D = D3D12_SRV_DIMENSION_TEXTURE1D,
+         SRV_1DARRAY = D3D12_SRV_DIMENSION_TEXTURE1DARRAY,
+         SRV_2D = D3D12_SRV_DIMENSION_TEXTURE2D,
+         SRV_2DARRAY = D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
+         SRV_2DMS = D3D12_SRV_DIMENSION_TEXTURE2DMS,
+         SRV_2DMSARRAY = D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY,
+         SRV_CUBE = D3D12_SRV_DIMENSION_TEXTURECUBE,
+         SRV_CUBEARRAY = D3D12_SRV_DIMENSION_TEXTURECUBEARRAY,
+         UAV_1D = D3D12_UAV_DIMENSION_TEXTURE1D,
+         UAV_1DARRAY = D3D12_UAV_DIMENSION_TEXTURE1DARRAY,
+         UAV_2D = D3D12_UAV_DIMENSION_TEXTURE2D,
+         UAV_2DARRAY = D3D12_UAV_DIMENSION_TEXTURE2DARRAY };
+  const DXGI_FORMAT color = DXGI_FORMAT_R32G32B32A32_FLOAT;
+  enum Kind { Tex1D, Tex1DArray, Tex2D, Tex2DArray, Pixel, Depth2D, Cube, CubeArray, Tex2DMS, Tex2DMSArray, Uav1D, Uav2D, Uav2DArray };
+  const struct {
+    const char *name;
+    Kind kind;
+    const unsigned char *dxil;
+    unsigned dxil_length;
+    const unsigned char *dxbc;
+    unsigned dxbc_length;
+    DXGI_FORMAT format;
+    std::vector<ViewCase> views;
+  } programs[] = {
+#define VIEWS_PROGRAM(name)                                                    \
+  dxil_views_##name##_sm60, dxil_views_##name##_sm60_len,                      \
+      dxbc_views_##name##_sm51, dxbc_views_##name##_sm51_len
+      {"Texture1D", Tex1D, VIEWS_PROGRAM(tex1d), color,
+       {{"TEXTURE1D", SRV_1D, 1, 0, 0, 1},
+        {"TEXTURE1D of mip 1", SRV_1D, 1, 1, 0, 1},
+        {"TEXTURE1DARRAY of layer 2", SRV_1DARRAY, 3, 0, 2, 1}}},
+      {"Texture1DArray", Tex1DArray, VIEWS_PROGRAM(tex1darray), color,
+       {{"TEXTURE1DARRAY", SRV_1DARRAY, 3, 0, 0, 3},
+        {"TEXTURE1D", SRV_1D, 1, 0, 0, 1}}},
+      {"Texture2D", Tex2D, VIEWS_PROGRAM(tex2d), color,
+       {{"TEXTURE2D", SRV_2D, 1, 0, 0, 1},
+        {"TEXTURE2D of mip 1", SRV_2D, 1, 1, 0, 1},
+        {"TEXTURE2D of an array", SRV_2D, 3, 0, 0, 1},
+        {"TEXTURE2DARRAY of a plain texture", SRV_2DARRAY, 1, 0, 0, 1},
+        {"TEXTURE2DARRAY of layer 0", SRV_2DARRAY, 3, 0, 0, 1},
+        {"TEXTURE2DARRAY of layer 2, mip 1", SRV_2DARRAY, 3, 1, 2, 1}}},
+      {"Texture2DArray", Tex2DArray, VIEWS_PROGRAM(tex2darray), color,
+       {{"TEXTURE2DARRAY", SRV_2DARRAY, 3, 0, 0, 3},
+        {"TEXTURE2DARRAY of layers 1 and 2, mip 1", SRV_2DARRAY, 3, 1, 1, 2},
+        {"TEXTURE2D", SRV_2D, 1, 0, 0, 1}}},
+      {"Texture2D in a pixel shader", Pixel, VIEWS_PROGRAM(ps), color,
+       {{"TEXTURE2D", SRV_2D, 1, 0, 0, 1},
+        {"TEXTURE2DARRAY of layer 2", SRV_2DARRAY, 3, 0, 2, 1}}},
+      {"Texture2D of depth", Depth2D, VIEWS_PROGRAM(depth2d),
+       DXGI_FORMAT_R32_TYPELESS,
+       {{"TEXTURE2D", SRV_2D, 1, 0, 0, 1},
+        {"TEXTURE2DARRAY of layer 2", SRV_2DARRAY, 3, 0, 2, 1}}},
+      {"TextureCube", Cube, VIEWS_PROGRAM(texcube), color,
+       {{"TEXTURECUBE", SRV_CUBE, 6, 0, 0, 6},
+        {"TEXTURECUBEARRAY of cube 1", SRV_CUBEARRAY, 12, 0, 6, 6}}},
+      {"TextureCubeArray", CubeArray, VIEWS_PROGRAM(texcubearray), color,
+       {{"TEXTURECUBEARRAY", SRV_CUBEARRAY, 12, 0, 0, 12},
+        {"TEXTURECUBE", SRV_CUBE, 6, 0, 0, 6}}},
+      {"Texture2DMS", Tex2DMS, VIEWS_PROGRAM(tex2dms), color,
+       {{"TEXTURE2DMS", SRV_2DMS, 1, 0, 0, 1},
+        {"TEXTURE2DMSARRAY of layer 2", SRV_2DMSARRAY, 3, 0, 2, 1}}},
+      {"Texture2DMSArray", Tex2DMSArray, VIEWS_PROGRAM(tex2dmsarray), color,
+       {{"TEXTURE2DMSARRAY", SRV_2DMSARRAY, 3, 0, 0, 3},
+        {"TEXTURE2DMS", SRV_2DMS, 1, 0, 0, 1}}},
+      {"RWTexture1D", Uav1D, VIEWS_PROGRAM(uav1d), DXGI_FORMAT_R32_UINT,
+       {{"TEXTURE1D", UAV_1D, 1, 0, 0, 1},
+        {"TEXTURE1DARRAY of layer 2, mip 1", UAV_1DARRAY, 3, 1, 2, 1}}},
+      {"RWTexture2D", Uav2D, VIEWS_PROGRAM(uav2d), DXGI_FORMAT_R32_UINT,
+       {{"TEXTURE2D", UAV_2D, 1, 0, 0, 1},
+        {"TEXTURE2D of mip 1", UAV_2D, 1, 1, 0, 1},
+        {"TEXTURE2DARRAY of layer 2, mip 1", UAV_2DARRAY, 3, 1, 2, 1}}},
+      {"RWTexture2DArray", Uav2DArray, VIEWS_PROGRAM(uav2darray),
+       DXGI_FORMAT_R32_UINT,
+       {{"TEXTURE2DARRAY of layers 1 and 2", UAV_2DARRAY, 3, 0, 1, 2},
+        {"TEXTURE2D", UAV_2D, 1, 0, 0, 1}}},
+#undef VIEWS_PROGRAM
+  };
+  for (auto &p : programs)
+    for (auto &v : p.views) {
+      const bool is_uav = p.kind >= Uav1D, is_1d = p.kind == Tex1D || p.kind == Tex1DArray || p.kind == Uav1D;
+      const bool is_ms = p.kind == Tex2DMS || p.kind == Tex2DMSArray;
+      const INT w = 8 >> v.mip;
+      const UINT levels = 2 - v.mip, last = v.first + v.count - 1;
+      std::vector<UINT> expected;
+      auto words4 = [&](UINT a, UINT b, UINT c, UINT d) {
+        expected.insert(expected.end(), {a, b, c, d});
+      };
+      auto floats4 = [&](float a, float b, float c, float d) {
+        for (float f : {a, b, c, d}) {
+          UINT u;
+          memcpy(&u, &f, 4);
+          expected.push_back(u);
+        }
+      };
+      auto at = [&](UINT layer, UINT level, UINT c, INT x, INT y) {
+        return (float)view_texel(layer, v.mip + level, c, x, y);
+      };
+      auto texel = [&](UINT layer, UINT level, INT x, INT y) {
+        floats4(at(layer, level, 0, x, y), at(layer, level, 1, x, y),
+                at(layer, level, 2, x, y), at(layer, level, 3, x, y));
+      };
+      auto gather = [&](UINT layer, UINT c, INT x, INT y) {
+        floats4(at(layer, 0, c, x, y + 1), at(layer, 0, c, x + 1, y + 1),
+                at(layer, 0, c, x + 1, y), at(layer, 0, c, x, y));
+      };
+      switch (p.kind) {
+      case Tex1D:
+      case Tex1DArray:
+        words4(w, levels, p.kind == Tex1DArray ? v.count : 0, 0);
+        for (INT x : {2, 2, 1, 2, 1})
+          texel(last, 0, x, 0);
+        break;
+      case Tex2D:
+      case Tex2DArray: {
+        words4(w, w, levels, p.kind == Tex2DArray ? v.count : 0);
+        const UINT small = levels - 1;
+        texel(last, 0, 1, 2);
+        texel(last, 0, 2, 2);
+        texel(last, small, 1, 0);
+        texel(last, 0, 1, 2);
+        texel(last, small, small ? 0 : 1, small ? 1 : 2);
+        texel(last, 0, 2, 0);
+        texel(last, 0, 1, 2);
+        texel(last, 0, 0, 3);
+        gather(last, 1, 0, 1);
+        gather(last, 0, 1, 2);
+        break;
+      }
+      case Pixel:
+        for (INT y = 0; y < 2; y++)
+          for (INT x = 0; x < 2; x++) {
+            texel(last, 0, x + 1, y + 2);
+            texel(last, 0, x + 2, y + 1);
+            texel(last, 1, (x + 1) / 2, (y + 2) / 2);
+            floats4(0, 1, 2, levels);
+          }
+        break;
+      case Depth2D: {
+        auto d = [&](UINT level, INT x, INT y) { return at(last, level, 0, x, y) / 4096.0f; };
+        words4(w, w, levels, 0);
+        floats4(d(0, 1, 2), d(0, 1, 2), d(0, 2, 0), d(1, 0, 1));
+        floats4(1, 0, 1, 0);
+        floats4(0, 1, 0, 0);
+        floats4(d(0, 0, 2), d(0, 1, 2), d(0, 1, 1), d(0, 0, 1));
+        break;
+      }
+      case Cube:
+      case CubeArray: {
+        const UINT cube = last - 5;
+        words4(w, w, levels, p.kind == CubeArray ? v.count / 6 : 0);
+        texel(cube + 0, 0, 3, 3);
+        texel(cube + 3, 0, 4, 3);
+        texel(cube + 5, 0, 3, 3);
+        gather(cube + 2, 1, 3, 3);
+        break;
+      }
+      case Tex2DMS:
+      case Tex2DMSArray:
+        words4(8, 8, 4, p.kind == Tex2DMSArray ? v.count : 0);
+        for (int i = 0; i < 3; i++)
+          texel(last, 0, 0, 0);
+        break;
+      case Uav1D:
+      case Uav2D:
+      case Uav2DArray:
+        if (is_1d)
+          words4(w, 0, 0, 0);
+        else
+          words4(w, w, p.kind == Uav2DArray ? v.count : 0, 0);
+        words4(view_texel(last, v.mip, 0, 0, 0), view_texel(last, v.mip, 0, 1, 0),
+               view_texel(last, v.mip, 0, 2, 0),
+               is_1d ? 0 : view_texel(last, v.mip, 0, 1, 1));
+        break;
+      }
+      std::vector<UINT> expected_after;
+      if (is_uav)
+        for (UINT layer = 0; layer < v.layers; layer++)
+          for (INT y = 0; y < (is_1d ? 1 : w); y++)
+            for (INT x = 0; x < w; x++) {
+              UINT word = view_texel(layer, v.mip, 0, x, y);
+              if (layer == last && y == 0)
+                word = x == 1 ? word + 5 : x == 2 ? 77 : x == 3 ? 99 : word;
+              expected_after.push_back(word);
+            }
+      for (bool dxil : {true, false}) {
+        std::vector<UINT> words(expected.size(), 0xdeadbeef), after;
+        bool made = run_view_cs(
+            device, T, dxil ? p.dxil : p.dxbc,
+            dxil ? p.dxil_length : p.dxbc_length, v, p.format, is_1d, is_uav,
+            is_ms ? 4 : 1, words, is_uav ? &after : nullptr,
+            p.kind != Pixel ? D3D12_SHADER_BYTECODE{}
+            : dxil ? D3D12_SHADER_BYTECODE{dxil_views_vs_sm60,
+                                           dxil_views_vs_sm60_len}
+                   : D3D12_SHADER_BYTECODE{dxbc_views_vs_sm51,
+                                           dxbc_views_vs_sm51_len});
+        CHECK(T, made);
+        if (!made)
+          continue;
+        UINT wrong = 0, misplaced = 0;
+        for (size_t i = 0; i < words.size(); i++)
+          if (words[i] != expected[i] && !wrong++)
+            printf("[INFO] %s: first wrong word %zu, 0x%08x for 0x%08x\n", T, i,
+                   words[i], expected[i]);
+        for (size_t i = 0; i < expected_after.size(); i++)
+          misplaced += i >= after.size() || after[i] != expected_after[i];
+        printf("[INFO] %s: %s from %s over %s, %u of %zu words and %u of %zu "
+               "texels wrong\n",
+               T, p.name, dxil ? "DXIL" : "DXBC", v.name, wrong, words.size(),
+               misplaced, expected_after.size());
+        CHECK(T, wrong == 0 && misplaced == 0);
+      }
+    }
+}
+
 // Gathers without an offset, with a constant one and with one from root
 // constants, from DXC and from a program whose offsets are undef, wholly or in
 // part, before or once optimized, as other DXIL compilers emit them and Metal's
@@ -2355,6 +2924,7 @@ int main() {
   test_uav_counters(device);
   test_cbv_within_its_size(device);
   test_dxil_crafted_declarations(device);
+  test_views_of_other_dimensions(device);
   test_gather_offsets(device);
   test_gather_compare(device);
   test_unread_ps_input(device);

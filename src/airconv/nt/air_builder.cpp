@@ -138,7 +138,7 @@ AIRBuilder::CreateAtomicRMW(
 
   if (TexInfo.is_array) {
     Tys.push_back(getIntTy());
-    Ops.push_back(ArrayIndex);
+    Ops.push_back(ArrayIndex ? ArrayIndex : getInt(0));
   }
 
   Tys.push_back(getTexelType(Texture));
@@ -243,7 +243,7 @@ AIRBuilder::CreateAtomicCmpXchg(
 
   if (TexInfo.is_array) {
     Tys.push_back(getIntTy());
-    Ops.push_back(ArrayIndex);
+    Ops.push_back(ArrayIndex ? ArrayIndex : getInt(0));
   }
 
   AllocaInst *Alloca = builder.CreateAlloca(TyTexel, 0u);
@@ -374,7 +374,7 @@ AIRBuilder::CreateSampleCommon(
 
   if (TexInfo.is_array) {
     Tys.push_back(getIntTy());
-    Ops.push_back(ArrayIndex);
+    Ops.push_back(ArrayIndex ? ArrayIndex : getInt(0));
   }
 
   switch (Texture.kind) {
@@ -478,7 +478,7 @@ AIRBuilder::CreateSampleCmpCommon(
 
   if (TexInfo.is_array) {
     Tys.push_back(getIntTy());
-    Ops.push_back(ArrayIndex);
+    Ops.push_back(ArrayIndex ? ArrayIndex : getInt(0));
   }
 
   Tys.push_back(getFloatTy());
@@ -566,7 +566,7 @@ AIRBuilder::CreateSampleGrad(
 
   if (TexInfo.is_array) {
     Tys.push_back(getIntTy());
-    Ops.push_back(ArrayIndex);
+    Ops.push_back(ArrayIndex ? ArrayIndex : getInt(0));
   }
 
   Tys.push_back(getTextureSampleCoordType(Texture));
@@ -669,7 +669,7 @@ AIRBuilder::CreateRead(
 
   if (TexInfo.is_array) {
     Tys.push_back(getIntTy());
-    Ops.push_back(ArrayIndex);
+    Ops.push_back(ArrayIndex ? ArrayIndex : getInt(0));
   }
 
   if (TexInfo.is_ms) {
@@ -735,7 +735,7 @@ AIRBuilder::CreateWrite(
 
   if (TexInfo.is_array) {
     Tys.push_back(getIntTy());
-    Ops.push_back(ArrayIndex);
+    Ops.push_back(ArrayIndex ? ArrayIndex : getInt(0));
   }
 
   Tys.push_back(getTexelType(Texture));
@@ -806,7 +806,7 @@ AIRBuilder::CreateGather(
 
   if (TexInfo.is_array) {
     Tys.push_back(getIntTy());
-    Ops.push_back(ArrayIndex);
+    Ops.push_back(ArrayIndex ? ArrayIndex : getInt(0));
   }
 
   switch (Texture.kind) {
@@ -894,7 +894,7 @@ AIRBuilder::CreateGatherCompare(
 
   if (TexInfo.is_array) {
     Tys.push_back(getIntTy());
-    Ops.push_back(ArrayIndex);
+    Ops.push_back(ArrayIndex ? ArrayIndex : getInt(0));
   }
 
   Tys.push_back(getFloatTy());

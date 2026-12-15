@@ -130,6 +130,14 @@ to one:
   `cs_raw_sm62`, runs. `dxil_assemble.cpp`, built against DXMT's LLVM,
   prints a container's program (`--dis`) and makes a container of a
   program's text;
+- the programs of `views.hlsl`, from DXC's DXIL and fxc's DXBC, over views of
+  another dimension than they declare: a `Texture2D` over one layer of an
+  array, a `Texture2DArray` over a plain view, and the same for 1D, cube,
+  depth and 4x textures and for UAVs. Each reads through `GetDimensions`,
+  `Load`, `SampleLevel`, `SampleGrad`, gathers, comparisons and atomics, with
+  offsets and from a second mip, and from a pixel shader through `Sample`,
+  `SampleBias` and `CalculateLevelOfDetail`; the UAV ones are checked to
+  change only the texels they name;
 - gathers from `cs_gather_sm60.hlsl` over a 4x4 texture and a sampler in
   tables: without an offset, with a constant one, with one from root
   constants and under a branch, each returning the four texels around its
