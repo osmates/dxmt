@@ -394,6 +394,10 @@ hands it to one:
 - copies out of a 4x texture: none into a buffer or a single-sampled texture,
   by `CopyTextureRegion` or `CopyResource`, all of it into another 4x texture,
   and a 4x texture of depth and stencil is counted as an unsupported copy;
+- textures up to Direct3D 12's sizes, slices and levels are made, 0 levels as
+  the full chain, and one more of each is refused. Every level of square, long,
+  3D and 1D textures takes `WriteToSubresource`, one past the last doesn't, nor
+  do multisampled and depth-stencil textures;
 - a pipeline without a root signature uses its shader's own, and one whose
   shader has none either isn't made; a root signature over 64 DWORDs is refused;
 - a descriptor never written in a CPU-only heap, copied to a shader-visible

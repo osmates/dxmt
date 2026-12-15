@@ -5908,6 +5908,152 @@ static void test_allocator_released(ID3D12Device *device) {
     object->Release();
 }
 
+// A texture has the levels its description says, so an update names only levels Metal has.
+static void test_texture_limits(ID3D12Device *device) {
+  const char *T = "texture_limits";
+  const auto d1 = D3D12_RESOURCE_DIMENSION_TEXTURE1D, d2 = D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+             d3 = D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+  const auto rgba8 = DXGI_FORMAT_R8G8B8A8_UNORM;
+  auto make = [&](D3D12_RESOURCE_DIMENSION dimension, UINT64 width, UINT height, UINT16 depth, UINT16 mips,
+                  DXGI_FORMAT format, UINT samples, D3D12_RESOURCE_FLAGS flags) {
+    D3D12_RESOURCE_DESC td = {};
+    td.Dimension = dimension;
+    td.Width = width;
+    td.Height = height;
+    td.DepthOrArraySize = depth;
+    td.MipLevels = mips;
+    td.Format = format;
+    td.SampleDesc.Count = samples;
+    td.Flags = flags;
+    D3D12_HEAP_PROPERTIES cpu = {D3D12_HEAP_TYPE_CUSTOM, D3D12_CPU_PAGE_PROPERTY_WRITE_BACK, D3D12_MEMORY_POOL_L0};
+    ID3D12Resource *texture = nullptr;
+    device->CreateCommittedResource(&cpu, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                    __uuidof(ID3D12Resource), (void **)&texture);
+    // Windows gives an invalid description no size.
+    CHECK(T, (device->GetResourceAllocationInfo(0, 1, &td).SizeInBytes == UINT64_MAX) == !texture);
+    return texture;
+  };
+
+  const struct {
+    const char *name;
+    D3D12_RESOURCE_DIMENSION dimension;
+    UINT64 width;
+    UINT height;
+    UINT16 depth, mips, levels; // no levels: refused
+    UINT samples = 1;
+  } made[] = {
+      {"16x16, 31 levels", d2, 16, 16, 1, 31, 0},
+      {"16x16, 6 levels", d2, 16, 16, 1, 6, 0},
+      {"16x16, 5 levels", d2, 16, 16, 1, 5, 5},
+      {"16x16, the full chain", d2, 16, 16, 1, 0, 5},
+      {"3 slices of 16x16, the full chain", d2, 16, 16, 3, 0, 5},
+      {"64 slices of 16x16, 7 levels", d2, 16, 16, 64, 7, 0},
+      {"256x4, 9 levels", d2, 256, 4, 1, 9, 9},
+      {"256x4, 10 levels", d2, 256, 4, 1, 10, 0},
+      {"32x16x8, 6 levels", d3, 32, 16, 8, 6, 6},
+      {"32x16x8, 7 levels", d3, 32, 16, 8, 7, 0},
+      {"4x4x64, the full chain", d3, 4, 4, 64, 0, 7},
+      {"64 wide, 7 levels", d1, 64, 1, 1, 7, 7},
+      {"64 wide, 8 levels", d1, 64, 1, 1, 8, 0},
+      {"4 samples", d2, 16, 16, 1, 1, 1, 4},
+      {"4 samples, the full chain", d2, 16, 16, 1, 0, 1, 4},
+      {"4 samples, 2 levels", d2, 16, 16, 1, 2, 0, 4},
+      {"16384 wide 1D", d1, 16384, 1, 1, 1, 1},
+      {"16385 wide 1D", d1, 16385, 1, 1, 1, 0},
+      {"2 high 1D", d1, 64, 2, 1, 1, 0},
+      {"1D of 4 samples", d1, 64, 1, 1, 1, 0, 4},
+      {"2049 slices of 1D", d1, 4, 1, 2049, 1, 0},
+      {"16384x1", d2, 16384, 1, 1, 1, 1},
+      {"1x16384", d2, 1, 16384, 1, 1, 1},
+      {"16385x1", d2, 16385, 1, 1, 1, 0},
+      {"1x16385", d2, 1, 16385, 1, 1, 0},
+      {"2^32 + 16 wide", d2, (1ull << 32) + 16, 16, 1, 1, 0},
+      {"2048 slices", d2, 4, 4, 2048, 1, 1},
+      {"2049 slices", d2, 4, 4, 2049, 1, 0},
+      {"2048x1x1", d3, 2048, 1, 1, 1, 1},
+      {"2049x1x1", d3, 2049, 1, 1, 1, 0},
+      {"1x2049x1", d3, 1, 2049, 1, 1, 0},
+      {"1x1x2048", d3, 1, 1, 2048, 1, 1},
+      {"1x1x2049", d3, 1, 1, 2049, 1, 0},
+      {"3D of 4 samples", d3, 4, 4, 4, 1, 0, 4},
+      {"0 wide", d2, 0, 16, 1, 1, 0},
+      {"0 high", d2, 16, 0, 1, 1, 0},
+      {"0 slices", d2, 16, 16, 0, 1, 0},
+  };
+  for (const auto &c : made) {
+    auto *texture = make(c.dimension, c.width, c.height, c.depth, c.mips, rgba8, c.samples,
+                         c.samples > 1 ? D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET : D3D12_RESOURCE_FLAG_NONE);
+    const UINT levels = texture ? texture->GetDesc().MipLevels : 0;
+    if (levels != c.levels)
+      printf("[INFO] %s: %s has %u levels\n", T, c.name, levels);
+    CHECK(T, levels == c.levels);
+    if (texture)
+      texture->Release();
+  }
+
+  std::vector<uint8_t> texels(256 * 4 * 8, 0x5a), back(texels.size());
+  const struct {
+    const char *name;
+    D3D12_RESOURCE_DIMENSION dimension;
+    UINT width, height;
+    UINT16 depth;
+    UINT count; // of subresources
+  } updated[] = {
+      {"16x16", d2, 16, 16, 1, 5},       {"3 slices of 16x16", d2, 16, 16, 3, 15}, {"256x4", d2, 256, 4, 1, 9},
+      {"32x16x8", d3, 32, 16, 8, 6}, {"64 wide", d1, 64, 1, 1, 7},             {"2 slices of 1D", d1, 64, 1, 2, 14},
+  };
+  for (const auto &c : updated) {
+    auto *texture = make(c.dimension, c.width, c.height, c.depth, 0, rgba8, 1, D3D12_RESOURCE_FLAG_NONE);
+    CHECK(T, texture);
+    if (!texture)
+      continue;
+    for (UINT i = 0; i < c.count; i++) {
+      CHECK(T, SUCCEEDED(texture->WriteToSubresource(i, nullptr, texels.data(), 256 * 4, 256 * 4)));
+      back.assign(back.size(), 0);
+      CHECK(T, SUCCEEDED(texture->ReadFromSubresource(back.data(), 256 * 4, 256 * 4, i, nullptr)) &&
+                   !memcmp(back.data(), texels.data(), 4));
+    }
+    const D3D12_BOX one = {0, 0, 0, 1, 1, 1};
+    for (UINT i : {c.count, c.count + 1, 2 * c.count, 30u, ~0u}) {
+      CHECK(T, texture->WriteToSubresource(i, &one, texels.data(), 4, 4) == E_INVALIDARG);
+      CHECK(T, texture->ReadFromSubresource(back.data(), 4, 4, i, &one) == E_INVALIDARG);
+    }
+    texture->Release();
+  }
+
+  const struct {
+    DXGI_FORMAT format;
+    UINT samples;
+    D3D12_RESOURCE_FLAGS flags;
+  } refused[] = {
+      {rgba8, 4, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET},
+      {DXGI_FORMAT_D32_FLOAT, 1, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL},
+      {DXGI_FORMAT_R32_TYPELESS, 1, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL},
+      {DXGI_FORMAT_R24G8_TYPELESS, 1, D3D12_RESOURCE_FLAG_NONE},
+      {DXGI_FORMAT_R32G8X24_TYPELESS, 1, D3D12_RESOURCE_FLAG_NONE},
+      {DXGI_FORMAT_D32_FLOAT, 1, D3D12_RESOURCE_FLAG_NONE},
+      {DXGI_FORMAT_D16_UNORM, 1, D3D12_RESOURCE_FLAG_NONE},
+  };
+  for (const auto &c : refused) {
+    auto *texture = make(d2, 16, 16, 1, 1, c.format, c.samples, c.flags);
+    CHECK(T, texture);
+    if (!texture)
+      continue;
+    for (UINT i : {0u, 1u}) {
+      CHECK(T, texture->WriteToSubresource(i, nullptr, texels.data(), 256, 0) == E_INVALIDARG);
+      CHECK(T, texture->ReadFromSubresource(back.data(), 256, 0, i, nullptr) == E_INVALIDARG);
+    }
+    texture->Release();
+  }
+  // Colour of the same texel sizes is written.
+  for (auto format : {DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R16_TYPELESS}) {
+    auto *texture = make(d2, 16, 16, 1, 1, format, 1, D3D12_RESOURCE_FLAG_NONE);
+    CHECK(T, texture && SUCCEEDED(texture->WriteToSubresource(0, nullptr, texels.data(), 256, 0)));
+    if (texture)
+      texture->Release();
+  }
+}
+
 // Two buffers next to each other in one heap, with an upload and a readback buffer four times the size of one.
 struct Neighbours {
   static constexpr UINT64 kSize = 65536;
@@ -6373,6 +6519,7 @@ static const IsolatedTest kIsolatedTests[] = {
     {"allocator_released", test_allocator_released},
     {"copy_texel_sizes", test_copy_texel_sizes},
     {"copy_multisampled", test_copy_multisampled},
+    {"texture_limits", test_texture_limits},
     {"descriptor_heap_limits", test_descriptor_heap_limits},
     {"command_signature_limits", test_command_signature_limits},
 };
