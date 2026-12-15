@@ -23,6 +23,8 @@
 #include "com/com_object.hpp"
 #include "dxgi_interfaces.h"
 #include "dxmt_format.hpp"
+#include "DXBCParser/BlobContainer.h"
+#include "DXBCParser/DXBCUtils.h"
 #include "log/log.hpp"
 #include <map>
 #include "d3d10_1.h"
@@ -159,8 +161,33 @@ public:
     return dxmt::CreateCommandAllocator(this, Type, riid, ppCommandAllocator);
   };
 
+  // As Windows' runtime does, a program that needs wave operations makes no pipeline on a device that does not offer
+  // them: the converter lays them out for 32 lanes.
+  bool
+  WaveOpsMissingFor(const D3D12_SHADER_BYTECODE &Bytecode) {
+    constexpr UINT64 kRequiresWaveOps = 0x4000;
+    if (simd_width_ == 32 || !Bytecode.pShaderBytecode)
+      return false;
+    microsoft::CDXBCParser Parser;
+    if (FAILED(Parser.ReadDXBC(Bytecode.pShaderBytecode, Bytecode.BytecodeLength)))
+      return false;
+    UINT32 Index = Parser.FindNextMatchingBlob(microsoft::DXBC_ShaderFeatureInfo);
+    if (Index == DXBC_BLOB_NOT_FOUND || Parser.GetBlobSize(Index) < sizeof(microsoft::SShaderFeatureInfo))
+      return false;
+    microsoft::SShaderFeatureInfo Info;
+    memcpy(&Info, Parser.GetBlob(Index), sizeof(Info));
+    if (!(Info.FeatureFlags & kRequiresWaveOps))
+      return false;
+    ERR("A program needs wave operations, which the device does not offer at ", simd_width_, " lanes");
+    return true;
+  }
+
   HRESULT STDMETHODCALLTYPE
   CreateGraphicsPipelineState(const D3D12_GRAPHICS_PIPELINE_STATE_DESC *pDesc, REFIID riid, void **ppPipelineState) {
+    if (pDesc)
+      for (auto *Stage : {&pDesc->VS, &pDesc->PS, &pDesc->DS, &pDesc->HS, &pDesc->GS})
+        if (WaveOpsMissingFor(*Stage))
+          return E_INVALIDARG;
     HRESULT hr = dxmt::CreateGraphicsPipelineState(this, pDesc, riid, ppPipelineState);
     if (FAILED(hr))
       ERR("CreateGraphicsPipelineState: VS ", pDesc->VS.BytecodeLength, " bytes, PS ", pDesc->PS.BytecodeLength,
@@ -171,6 +198,8 @@ public:
 
   HRESULT STDMETHODCALLTYPE
   CreateComputePipelineState(const D3D12_COMPUTE_PIPELINE_STATE_DESC *pDesc, REFIID riid, void **ppPipelineState) {
+    if (pDesc && WaveOpsMissingFor(pDesc->CS))
+      return E_INVALIDARG;
     HRESULT hr = dxmt::CreateComputePipelineState(this, pDesc, riid, ppPipelineState);
     if (FAILED(hr))
       ERR("CreateComputePipelineState: CS ", pDesc->CS.BytecodeLength, " bytes",
