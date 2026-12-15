@@ -82,6 +82,7 @@ struct IndirectRenderCommandData {
     uint32_t vertex_increment_per_warp;
     uint32_t threads_per_patch;
   };
+  uint32_t vertex_slot_mask;
 };
 
 class MTLD3D12CommandAllocatorImpl : public MTLD3D12Pageable<MTLD3D12CommandAllocator> {

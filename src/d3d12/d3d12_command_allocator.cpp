@@ -289,6 +289,7 @@ MTLD3D12CommandAllocatorImpl::EncodeIndirectRenderCommand(
   data->flags = cmd_flags;
   data->vertex_increment_per_warp = 0;
   data->vertex_per_warp = 0;
+  data->vertex_slot_mask = pPSO->slot_mask;
 
   if (!use_emulated_mesh || device_->mesh_icb_supported) {
     WMTIndirectCommandBufferInfo info;

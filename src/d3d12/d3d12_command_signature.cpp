@@ -99,6 +99,7 @@ struct dxmt_render_command_data {
   uint flags;
   uint mesh_arg1;
   uint mesh_arg2;
+  uint vertex_slot_mask;
 };
 
 )";
@@ -372,9 +373,11 @@ public:
         break;
       }
       case D3D12_INDIRECT_ARGUMENT_TYPE_VERTEX_BUFFER_VIEW: {
-        auto slot = arg.VertexBuffer.Slot;
-        source << "vertex_buffer[" << slot << "] = {arg.vb_" << i << ".buffer,arg.vb_" << i
-               << ".stride_in_bytes,arg.vb_" << i << ".size_in_bytes};\n";
+        const uint32_t bit = 1u << arg.VertexBuffer.Slot;
+        // The table has an entry for each slot the pipeline uses, in order.
+        source << "if (command_data.vertex_slot_mask & " << bit << "u)\n"
+               << "  vertex_buffer[popcount(command_data.vertex_slot_mask & " << bit - 1 << "u)] = {arg.vb_" << i
+               << ".buffer,arg.vb_" << i << ".stride_in_bytes,arg.vb_" << i << ".size_in_bytes};\n";
         break;
       }
       case D3D12_INDIRECT_ARGUMENT_TYPE_INDEX_BUFFER_VIEW: {
