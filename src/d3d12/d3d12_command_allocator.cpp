@@ -59,8 +59,10 @@ MTLD3D12CommandAllocatorImpl::Initialize() {
   if (!cpu_heap_)
     return E_OUTOFMEMORY;
   cpu_heap_offset_ = 0;
+  recorded_size_ = 0;
 
   gpu_heap_offset_ = 0;
+  gpu_heap_overflowed_ = false;
   if (!gpu_heap_buffer_) {
     WMTBufferInfo buffer_info;
     buffer_info.memory.set(nullptr);
@@ -78,6 +80,7 @@ MTLD3D12CommandAllocatorImpl::Initialize() {
   encoder_current = nullptr;
   encoder_last = nullptr;
   encoder_count_ = 0;
+  recording_ = 0;
 
   icb_.clear();
 
@@ -453,7 +456,9 @@ void
 SimpleCommandContext<MTLD3D12CommandAllocatorImpl>::setColorAttachment(
     uint32_t index, const Rc<Texture> &texture, uint64_t viewId, uint32_t depth_plane
 ) {
-  auto encoder = static_cast<RenderEncoderData *>(ctx.encoder_current);
+  auto encoder = ctx.CurrentPass<RenderEncoderData, EncoderType::Render>();
+  if (!encoder)
+    return;
   encoder->colors[index].attachment = texture->view(viewId);
   encoder->colors[index].depth_plane = depth_plane;
   encoder->colors[index].load_action = WMTLoadActionLoad;
@@ -472,7 +477,9 @@ void
 SimpleCommandContext<MTLD3D12CommandAllocatorImpl>::setDepthStencilAttachment(
     const Rc<Texture> &texture, uint64_t viewId, uint32_t dsv_flag
 ) {
-  auto encoder = static_cast<RenderEncoderData *>(ctx.encoder_current);
+  auto encoder = ctx.CurrentPass<RenderEncoderData, EncoderType::Render>();
+  if (!encoder)
+    return;
   if (dsv_flag & 1) {
     encoder->depth.attachment = texture->view(viewId);
     encoder->depth.load_action = WMTLoadActionLoad;

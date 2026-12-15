@@ -15,6 +15,8 @@
 #include <cstdio>
 #include <cstring>
 #include <functional>
+#include <libproc.h>
+#include <new>
 #include <string>
 #include <signal.h>
 #include <spawn.h>
@@ -34,6 +36,18 @@ static const DWORD kGenericAll = 0x10000000;
 
 static int g_fails = 0;
 static int g_passes = 0;
+
+// The largest allocation C++ code gets, here and in the library.
+static std::atomic<size_t> g_largest_new = SIZE_MAX;
+
+void *operator new(size_t size) {
+  void *block = size <= g_largest_new ? malloc(size) : nullptr;
+  if (!block)
+    throw std::bad_alloc();
+  return block;
+}
+void operator delete(void *block) noexcept { free(block); }
+void operator delete(void *block, size_t) noexcept { free(block); }
 
 #define CHECK(test, cond)                                                      \
   do {                                                                         \
@@ -3279,7 +3293,7 @@ static int clear_through_uav(ID3D12Device *device, ID3D12DescriptorHeap *heap,
 // copied to a shader-visible heap's last slot and cleared through both.
 static void test_handle_whole_heap(ID3D12Device *device) {
   const char *T = "descriptor_handle_whole_heap";
-  const UINT N = 4096;
+  const UINT N = 2048;
   for (auto &kind : kHeapKinds) {
     ID3D12DescriptorHeap *heap = make_heap(device, kind.type, N, kind.visible);
     CHECK(T, heap != nullptr);
@@ -3390,7 +3404,7 @@ static void test_handle_32bit_guest(ID3D12Device *device) {
   // Indices from the guest's own 32-bit arithmetic reach the heap they started
   // in, up to the largest heap; one past the end is refused.
   for (auto &kind : kHeapKinds) {
-    for (UINT count : {1u, 7u, 4096u, 0xFFFFFu}) {
+    for (UINT count : {1u, 7u, 2048u, 0xFFFFFu}) {
       if (count == 0xFFFFF && (kind.type != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV || kind.visible))
         continue;
       ID3D12DescriptorHeap *heap = make_heap(device, kind.type, count, kind.visible);
@@ -5415,6 +5429,476 @@ static void test_descriptors_never_written(ID3D12Device *device) {
     object->Release();
 }
 
+// A pipeline that draws 0xff669933 over a 64 by 64 target of its own.
+struct Quad {
+  ID3D12RootSignature *rs = nullptr;
+  ID3D12PipelineState *pso = nullptr;
+  ID3D12Resource *target = nullptr;
+  ID3D12DescriptorHeap *targets = nullptr;
+
+  explicit Quad(ID3D12Device *device) {
+    D3D12_ROOT_SIGNATURE_DESC rsd = {};
+    ID3DBlob *blob = nullptr;
+    if (FAILED(D3D12SerializeRootSignature(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &blob, nullptr)))
+      return;
+    device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), __uuidof(ID3D12RootSignature),
+                                (void **)&rs);
+    blob->Release();
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC desc = {};
+    desc.pRootSignature = rs;
+    desc.VS = {dxil_vs_unread_input, dxil_vs_unread_input_len};
+    desc.PS = {dxil_ps_unread_input, dxil_ps_unread_input_len};
+    desc.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+    desc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+    desc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+    desc.RasterizerState.DepthClipEnable = TRUE;
+    desc.SampleMask = UINT_MAX;
+    desc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    desc.NumRenderTargets = 1;
+    desc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+    desc.SampleDesc.Count = 1;
+    if (rs)
+      device->CreateGraphicsPipelineState(&desc, __uuidof(ID3D12PipelineState), (void **)&pso);
+    target = make_texture(device, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+    targets = make_heap(device, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, false);
+    if (target && targets)
+      device->CreateRenderTargetView(target, nullptr, rtv());
+  }
+
+  ~Quad() {
+    for (IUnknown *object : {(IUnknown *)targets, (IUnknown *)target, (IUnknown *)pso, (IUnknown *)rs})
+      if (object)
+        object->Release();
+  }
+
+  bool ok() const { return rs && pso && target && targets; }
+
+  D3D12_CPU_DESCRIPTOR_HANDLE rtv() const { return targets->GetCPUDescriptorHandleForHeapStart(); }
+
+  void bind(ID3D12GraphicsCommandList *list) const {
+    auto at = rtv();
+    D3D12_VIEWPORT viewport = {0, 0, 64, 64, 0, 1};
+    D3D12_RECT scissor = {0, 0, 64, 64};
+    list->ClearRenderTargetView(at, kRed, 0, nullptr);
+    list->OMSetRenderTargets(1, &at, FALSE, nullptr);
+    list->RSSetViewports(1, &viewport);
+    list->RSSetScissorRects(1, &scissor);
+    list->SetGraphicsRootSignature(rs);
+    list->SetPipelineState(pso);
+    list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+  }
+};
+
+// Makes one call of every kind on `list`, each with arguments a recording list takes.
+static void call_everything(ID3D12Device *device, ID3D12GraphicsCommandList *list, const Quad &quad, ID3D12Resource *to,
+                            ID3D12Resource *from) {
+  auto *views = make_heap(device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1, true);
+  D3D12_QUERY_HEAP_DESC qd = {D3D12_QUERY_HEAP_TYPE_OCCLUSION, 2};
+  ID3D12QueryHeap *queries = nullptr;
+  device->CreateQueryHeap(&qd, __uuidof(ID3D12QueryHeap), (void **)&queries);
+  ID3D12GraphicsCommandList2 *list2 = nullptr;
+  list->QueryInterface(__uuidof(ID3D12GraphicsCommandList2), (void **)&list2);
+  quad.bind(list);
+  list->DrawInstanced(4, 1, 0, 0);
+  D3D12_INDEX_BUFFER_VIEW indices = {from->GetGPUVirtualAddress(), 256, DXGI_FORMAT_R16_UINT};
+  D3D12_VERTEX_BUFFER_VIEW vertices = {from->GetGPUVirtualAddress(), 256, 16};
+  list->IASetIndexBuffer(&indices);
+  list->IASetVertexBuffers(0, 1, &vertices);
+  list->DrawIndexedInstanced(4, 1, 0, 0, 0);
+  list->OMSetBlendFactor(kRed);
+  list->OMSetStencilRef(1);
+  if (views)
+    list->SetDescriptorHeaps(1, &views);
+  list->SetComputeRootSignature(quad.rs);
+  list->Dispatch(1, 1, 1);
+  list->ExecuteBundle(list);
+  if (queries) {
+    list->BeginQuery(queries, D3D12_QUERY_TYPE_OCCLUSION, 0);
+    list->EndQuery(queries, D3D12_QUERY_TYPE_OCCLUSION, 0);
+    list->EndQuery(queries, D3D12_QUERY_TYPE_OCCLUSION, 1);
+    list->ResolveQueryData(queries, D3D12_QUERY_TYPE_OCCLUSION, 0, 1, to, 0);
+  }
+  list->ClearRenderTargetView(quad.rtv(), kGreen, 0, nullptr);
+  list->CopyBufferRegion(to, 0, from, 0, 256);
+  list->CopyResource(to, from);
+  list->ResolveSubresource(quad.target, 0, quad.target, 0, DXGI_FORMAT_R8G8B8A8_UNORM);
+  if (list2) {
+    D3D12_WRITEBUFFERIMMEDIATE_PARAMETER word = {to->GetGPUVirtualAddress(), 0x33333333};
+    list2->WriteBufferImmediate(1, &word, nullptr);
+    list2->Release();
+  }
+  list->ClearState(nullptr);
+  for (IUnknown *object : {(IUnknown *)queries, (IUnknown *)views})
+    if (object)
+      object->Release();
+}
+
+// `recording` draws while `idle`, which is closed, is called in between on the
+// same allocator: the draws land and the calls do nothing.
+static void draw_beside(ID3D12Device *device, const char *T, OneList &one, ID3D12GraphicsCommandList *recording,
+                        ID3D12GraphicsCommandList *idle) {
+  Quad quad(device);
+  auto *from = make_buffer(device, D3D12_HEAP_TYPE_UPLOAD, 256);
+  auto *to = make_buffer(device, D3D12_HEAP_TYPE_READBACK, 256);
+  UINT *words = nullptr;
+  CHECK(T, quad.ok() && from && to && SUCCEEDED(from->Map(0, nullptr, (void **)&words)));
+  if (words) {
+    std::fill_n(words, 64, 0x44444444u);
+    quad.bind(recording);
+    recording->DrawInstanced(4, 1, 0, 0);
+    for (int i = 0; i < 64; i++) {
+      idle->CopyBufferRegion(to, 0, from, 0, 256);
+      recording->DrawInstanced(4, 1, 0, 0);
+    }
+    call_everything(device, idle, quad, to, from);
+    CHECK(T, FAILED(idle->Close()));
+    recording->DrawInstanced(4, 1, 0, 0);
+    CHECK(T, SUCCEEDED(recording->Close()));
+    ID3D12CommandList *lists[] = {recording};
+    one.queue->ExecuteCommandLists(1, lists);
+    one.queue->Signal(one.fence, 1);
+    CHECK(T, wait_value(one.fence, 1));
+    UINT *got = nullptr;
+    CHECK(T, SUCCEEDED(to->Map(0, nullptr, (void **)&got)) && got && std::all_of(got, got + 64, [](UINT w) { return !w; }));
+    std::vector<UINT> texels;
+    CHECK(T, texels_after(device, quad.target, 0, [](ID3D12GraphicsCommandList *) {}, texels));
+    printf("[INFO] %s: pixel 0x%08x\n", T, texels.empty() ? 0 : texels[65]);
+    CHECK(T, !texels.empty() && std::all_of(texels.begin(), texels.end(), [](UINT t) { return t == 0xff669933; }));
+  }
+  for (auto *buffer : {from, to})
+    if (buffer)
+      buffer->Release();
+}
+
+// A Reset onto an allocator another list records into fails and leaves the
+// list closed, as it was: what it recorded before still runs.
+static void test_list_failed_reset(ID3D12Device *device) {
+  const char *T = "list_failed_reset";
+  OneList one(device), other(device);
+  CHECK(T, one.ok() && other.ok());
+  if (!one.ok() || !other.ok())
+    return;
+  auto *from = make_buffer(device, D3D12_HEAP_TYPE_UPLOAD, 256);
+  auto *to = make_buffer(device, D3D12_HEAP_TYPE_READBACK, 256);
+  UINT *words = nullptr, *got = nullptr;
+  CHECK(T, from && to && SUCCEEDED(from->Map(0, nullptr, (void **)&words)) && SUCCEEDED(to->Map(0, nullptr, (void **)&got)));
+  if (!words || !got)
+    return;
+  std::fill_n(words, 64, 0x55555555u);
+  other.list->CopyBufferRegion(to, 0, from, 0, 256);
+  CHECK(T, SUCCEEDED(other.list->Close()));
+  CHECK(T, FAILED(other.list->Reset(one.allocator, nullptr)));
+  draw_beside(device, T, one, one.list, other.list);
+  CHECK(T, got[0] == 0);
+  ID3D12CommandList *lists[] = {other.list};
+  other.queue->ExecuteCommandLists(1, lists);
+  other.queue->Signal(other.fence, 1);
+  CHECK(T, wait_value(other.fence, 1) && got[0] == 0x55555555 && got[63] == 0x55555555);
+  CHECK(T, SUCCEEDED(other.list->Reset(other.allocator, nullptr)));
+  CHECK(T, SUCCEEDED(other.list->Close()));
+  from->Release();
+  to->Release();
+}
+
+// A list records nothing once closed, though its allocator goes on with another.
+static void test_list_after_close(ID3D12Device *device) {
+  const char *T = "list_after_close";
+  OneList one(device);
+  ID3D12GraphicsCommandList *next = nullptr;
+  CHECK(T, one.ok() && SUCCEEDED(one.list->Close()));
+  device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, one.allocator, nullptr,
+                            __uuidof(ID3D12GraphicsCommandList), (void **)&next);
+  CHECK(T, next != nullptr);
+  if (!next)
+    return;
+  draw_beside(device, T, one, next, one.list);
+  next->Release();
+}
+
+// A list records only into an allocator of its own type. A bundle's has no memory to record into.
+static void test_list_allocator_type(ID3D12Device *device) {
+  const char *T = "list_allocator_type";
+  OneList one(device);
+  CHECK(T, one.ok() && SUCCEEDED(one.list->Close()));
+  auto *from = make_buffer(device, D3D12_HEAP_TYPE_UPLOAD, 256);
+  auto *to = make_buffer(device, D3D12_HEAP_TYPE_READBACK, 256);
+  for (auto type : {D3D12_COMMAND_LIST_TYPE_BUNDLE, D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_LIST_TYPE_COPY}) {
+    ID3D12CommandAllocator *allocator = nullptr;
+    device->CreateCommandAllocator(type, __uuidof(ID3D12CommandAllocator), (void **)&allocator);
+    CHECK(T, allocator != nullptr);
+    if (!allocator)
+      continue;
+    CHECK(T, one.list->Reset(allocator, nullptr) == E_INVALIDARG);
+    one.list->CopyBufferRegion(to, 0, from, 0, 256);
+    allocator->Release();
+  }
+  CHECK(T, SUCCEEDED(one.list->Reset(one.allocator, nullptr)));
+  one.list->CopyBufferRegion(to, 0, from, 0, 256);
+  CHECK(T, one.run());
+  from->Release();
+  to->Release();
+}
+
+// Closing a list writes out its queries' results, also when the application has let the query heap go.
+static void test_query_heap_released(ID3D12Device *device) {
+  const char *T = "query_heap_released";
+  OneList one(device);
+  Quad quad(device);
+  D3D12_QUERY_HEAP_DESC qd = {D3D12_QUERY_HEAP_TYPE_OCCLUSION, 4};
+  ID3D12QueryHeap *queries = nullptr;
+  device->CreateQueryHeap(&qd, __uuidof(ID3D12QueryHeap), (void **)&queries);
+  CHECK(T, one.ok() && quad.ok() && queries);
+  if (!one.ok() || !quad.ok() || !queries)
+    return;
+  quad.bind(one.list);
+  one.list->BeginQuery(queries, D3D12_QUERY_TYPE_OCCLUSION, 0);
+  one.list->DrawInstanced(4, 1, 0, 0);
+  one.list->EndQuery(queries, D3D12_QUERY_TYPE_OCCLUSION, 0);
+  queries->Release();
+  CHECK(T, one.run());
+}
+
+// Every query gets its own draw's samples, however many a list resolves: in the list, or as it closes.
+static void test_many_queries(ID3D12Device *device) {
+  const char *T = "many_queries";
+  Quad quad(device);
+  CHECK(T, quad.ok());
+  if (!quad.ok())
+    return;
+  for (UINT count : {200u, 1000u}) {
+    for (bool in_list : {true, false}) {
+      OneList one(device), next(device);
+      D3D12_QUERY_HEAP_DESC qd = {D3D12_QUERY_HEAP_TYPE_OCCLUSION, count};
+      ID3D12QueryHeap *queries = nullptr;
+      device->CreateQueryHeap(&qd, __uuidof(ID3D12QueryHeap), (void **)&queries);
+      auto *back = make_buffer(device, D3D12_HEAP_TYPE_READBACK, count * sizeof(UINT64));
+      CHECK(T, one.ok() && next.ok() && queries && back);
+      if (!one.ok() || !next.ok() || !queries || !back)
+        return;
+      // Every eighth query has no draw.
+      auto samples = [](UINT i) { return i % 8 ? i % 64 + 1 : 0; };
+      quad.bind(one.list);
+      for (UINT i = 0; i < count; i++) {
+        one.list->BeginQuery(queries, D3D12_QUERY_TYPE_OCCLUSION, i);
+        D3D12_RECT scissor = {0, 0, (LONG)samples(i), 1};
+        one.list->RSSetScissorRects(1, &scissor);
+        if (samples(i))
+          one.list->DrawInstanced(4, 1, 0, 0);
+        one.list->EndQuery(queries, D3D12_QUERY_TYPE_OCCLUSION, i);
+      }
+      (in_list ? one : next).list->ResolveQueryData(queries, D3D12_QUERY_TYPE_OCCLUSION, 0, count, back, 0);
+      CHECK(T, one.run() && (in_list || next.run()));
+      UINT64 *got = nullptr;
+      CHECK(T, SUCCEEDED(back->Map(0, nullptr, (void **)&got)));
+      UINT wrong = 0;
+      for (UINT i = 0; got && i < count; i++)
+        wrong += got[i] != samples(i);
+      printf("[INFO] %s: %u resolved %s, %u wrong\n", T, count, in_list ? "in the list" : "as it closes", wrong);
+      CHECK(T, got && !wrong);
+      queries->Release();
+      back->Release();
+    }
+  }
+}
+
+static void test_queue_null_fence(ID3D12Device *device) {
+  const char *T = "queue_null_fence";
+  OneList one(device);
+  CHECK(T, one.ok());
+  if (!one.ok())
+    return;
+  CHECK(T, one.queue->Signal(nullptr, 1) == E_INVALIDARG);
+  CHECK(T, one.queue->Wait(nullptr, 1) == E_INVALIDARG);
+  CHECK(T, one.run());
+}
+
+static uint64_t footprint() {
+  rusage_info_v4 info = {};
+  proc_pid_rusage(getpid(), RUSAGE_INFO_V4, (rusage_info_t *)&info);
+  return info.ri_phys_footprint;
+}
+
+// A list that outgrows what its allocator keeps fails to close, and the memory stops growing there: a bundle
+// replayed over and over and a resolve of a large query heap are each one small call.
+static void test_list_outgrows_allocator(ID3D12Device *device) {
+  const char *T = "list_outgrows_allocator";
+  constexpr UINT kDraws = 16384, kQueries = 1u << 23;
+  OneList one(device), other(device);
+  Quad quad(device);
+  ID3D12CommandAllocator *allocator = nullptr;
+  ID3D12GraphicsCommandList *bundle = nullptr;
+  device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_BUNDLE, __uuidof(ID3D12CommandAllocator), (void **)&allocator);
+  if (allocator)
+    device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_BUNDLE, allocator, nullptr,
+                              __uuidof(ID3D12GraphicsCommandList), (void **)&bundle);
+  D3D12_QUERY_HEAP_DESC qd = {D3D12_QUERY_HEAP_TYPE_OCCLUSION, kQueries};
+  ID3D12QueryHeap *queries = nullptr;
+  device->CreateQueryHeap(&qd, __uuidof(ID3D12QueryHeap), (void **)&queries);
+  auto *to = make_buffer(device, D3D12_HEAP_TYPE_DEFAULT, kQueries * sizeof(UINT64));
+  CHECK(T, one.ok() && other.ok() && quad.ok() && bundle && queries && to);
+  if (!one.ok() || !other.ok() || !quad.ok() || !bundle || !queries || !to)
+    return;
+  for (UINT i = 0; i < kDraws; i++)
+    bundle->DrawInstanced(4, 1, 0, 0);
+  CHECK(T, SUCCEEDED(bundle->Close()));
+  const struct {
+    const char *name;
+    std::function<void()> record;
+  } cases[] = {
+      {"bundle",
+       [&] {
+         quad.bind(one.list);
+         for (UINT i = 0; i < 1024; i++)
+           one.list->ExecuteBundle(bundle);
+       }},
+      {"queries", [&] { one.list->ResolveQueryData(queries, D3D12_QUERY_TYPE_OCCLUSION, 0, kQueries, to, 0); }},
+  };
+  for (auto &c : cases) {
+    OneList big(device);
+    std::swap(one.allocator, big.allocator);
+    std::swap(one.list, big.list);
+    const int64_t before = footprint();
+    c.record();
+    const int64_t grown = (int64_t)footprint() - before;
+    printf("[INFO] %s: %s, %lld MB\n", T, c.name, (long long)(grown >> 20));
+    CHECK(T, grown < 400ll << 20);
+    CHECK(T, one.list->Close() == E_OUTOFMEMORY);
+    // Nothing more fits until the allocator is reset.
+    CHECK(T, SUCCEEDED(other.list->Close()));
+    CHECK(T, other.list->Reset(one.allocator, nullptr) == E_OUTOFMEMORY);
+    CHECK(T, SUCCEEDED(one.allocator->Reset()));
+    CHECK(T, SUCCEEDED(other.list->Reset(one.allocator, nullptr)));
+    CHECK(T, SUCCEEDED(other.list->Close()));
+    CHECK(T, SUCCEEDED(other.list->Reset(other.allocator, nullptr)));
+  }
+  for (IUnknown *object : {(IUnknown *)to, (IUnknown *)queries, (IUnknown *)bundle, (IUnknown *)allocator})
+    object->Release();
+}
+
+// D3D12 holds a heap shaders read to 1,000,000 views or 2,048 samplers. One that finds no memory says so.
+static void test_descriptor_heap_limits(ID3D12Device *device) {
+  const char *T = "descriptor_heap_limits";
+  const struct {
+    D3D12_DESCRIPTOR_HEAP_TYPE type;
+    bool visible;
+    UINT most;
+  } limits[] = {
+      {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, true, 1000000},
+      {D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, true, 2048},
+      {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, false, 1048575},
+      {D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, false, 1048575},
+      {D3D12_DESCRIPTOR_HEAP_TYPE_RTV, false, 1048575},
+      {D3D12_DESCRIPTOR_HEAP_TYPE_DSV, false, 1048575},
+  };
+  auto create = [&](D3D12_DESCRIPTOR_HEAP_TYPE type, bool visible, UINT count) {
+    D3D12_DESCRIPTOR_HEAP_DESC hd = {
+        type, count, visible ? D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE : D3D12_DESCRIPTOR_HEAP_FLAG_NONE};
+    ID3D12DescriptorHeap *heap = nullptr;
+    HRESULT hr = device->CreateDescriptorHeap(&hd, __uuidof(ID3D12DescriptorHeap), (void **)&heap);
+    CHECK(T, SUCCEEDED(hr) == !!heap);
+    if (heap)
+      heap->Release();
+    return hr;
+  };
+  for (auto &limit : limits) {
+    CHECK(T, create(limit.type, limit.visible, limit.most) == S_OK);
+    CHECK(T, create(limit.type, limit.visible, limit.most + 1) == E_INVALIDARG);
+    CHECK(T, create(limit.type, limit.visible, UINT_MAX) == E_INVALIDARG);
+    g_largest_new = 4096;
+    HRESULT hr = create(limit.type, limit.visible, 2048);
+    g_largest_new = SIZE_MAX;
+    CHECK(T, hr == E_OUTOFMEMORY);
+    CHECK(T, create(limit.type, limit.visible, 2048) == S_OK);
+  }
+}
+
+// A command signature sets no more than a root signature holds, each vertex buffer slot and an index buffer.
+static void test_command_signature_limits(ID3D12Device *device) {
+  const char *T = "command_signature_limits";
+  D3D12_ROOT_PARAMETER parameters[2] = {};
+  parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+  parameters[0].Constants.Num32BitValues = 62;
+  parameters[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+  parameters[1].Descriptor.ShaderRegister = 1;
+  D3D12_ROOT_SIGNATURE_DESC rsd = {2, parameters};
+  ID3DBlob *blob = nullptr;
+  ID3D12RootSignature *rs = nullptr;
+  if (SUCCEEDED(D3D12SerializeRootSignature(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &blob, nullptr))) {
+    device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), __uuidof(ID3D12RootSignature),
+                                (void **)&rs);
+    blob->Release();
+  }
+  CHECK(T, rs != nullptr);
+  if (!rs)
+    return;
+
+  using Arguments = std::vector<D3D12_INDIRECT_ARGUMENT_DESC>;
+  auto create = [&](const Arguments &arguments) {
+    D3D12_COMMAND_SIGNATURE_DESC desc = {};
+    desc.ByteStride = 2048;
+    desc.NumArgumentDescs = (UINT)arguments.size();
+    desc.pArgumentDescs = arguments.data();
+    ID3D12CommandSignature *signature = nullptr;
+    HRESULT hr = device->CreateCommandSignature(&desc, rs, __uuidof(ID3D12CommandSignature), (void **)&signature);
+    CHECK(T, SUCCEEDED(hr) == !!signature);
+    if (signature)
+      signature->Release();
+    return hr;
+  };
+  auto of = [](D3D12_INDIRECT_ARGUMENT_TYPE type) {
+    D3D12_INDIRECT_ARGUMENT_DESC argument = {};
+    argument.Type = type;
+    return argument;
+  };
+  auto constant = [&](UINT offset, UINT count) {
+    auto argument = of(D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT);
+    argument.Constant.DestOffsetIn32BitValues = offset;
+    argument.Constant.Num32BitValuesToSet = count;
+    return argument;
+  };
+  const auto draw = of(D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED);
+
+  Arguments most;
+  for (UINT i = 0; i < 62; i++)
+    most.push_back(constant(i, 1));
+  most.push_back(of(D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT_BUFFER_VIEW));
+  most.back().ConstantBufferView.RootParameterIndex = 1;
+  for (UINT slot = 0; slot < 32; slot++) {
+    most.push_back(of(D3D12_INDIRECT_ARGUMENT_TYPE_VERTEX_BUFFER_VIEW));
+    most.back().VertexBuffer.Slot = slot;
+  }
+  most.push_back(of(D3D12_INDIRECT_ARGUMENT_TYPE_INDEX_BUFFER_VIEW));
+  most.push_back(draw);
+  CHECK(T, create(most) == S_OK);
+
+  auto past_slots = of(D3D12_INDIRECT_ARGUMENT_TYPE_VERTEX_BUFFER_VIEW);
+  past_slots.VertexBuffer.Slot = 32;
+  auto root_twice = most;
+  root_twice.insert(root_twice.begin(), constant(0, 1));
+  Arguments empty_constants(1 << 20, constant(0, 0));
+  empty_constants.push_back(draw);
+  const struct {
+    const char *name;
+    Arguments arguments;
+  } refused[] = {
+      {"more than 64 root values", root_twice},
+      {"constants past their parameter", {constant(1, 62), draw}},
+      {"a constant offset that wraps", {constant(UINT_MAX, 2), draw}},
+      {"a million empty constants", std::move(empty_constants)},
+      {"vertex buffer slot 32", {past_slots, draw}},
+      {"an argument after the draw", {draw, constant(0, 1)}},
+      {"two draws", {draw, draw}},
+      {"no draw", {constant(0, 1)}},
+      {"nothing", {}},
+  };
+  for (auto &c : refused) {
+    HRESULT hr = create(c.arguments);
+    printf("[INFO] %s: %s, 0x%08x\n", T, c.name, (unsigned)hr);
+    CHECK(T, hr == E_INVALIDARG);
+  }
+  rs->Release();
+}
+
 struct IsolatedTest {
   const char *name;
   void (*run)(ID3D12Device *);
@@ -5452,6 +5936,15 @@ static const IsolatedTest kIsolatedTests[] = {
     {"pipeline_fields", test_pipeline_fields},
     {"copy_bounds", test_copy_bounds},
     {"descriptors_never_written", test_descriptors_never_written},
+    {"list_failed_reset", test_list_failed_reset},
+    {"list_after_close", test_list_after_close},
+    {"list_allocator_type", test_list_allocator_type},
+    {"query_heap_released", test_query_heap_released},
+    {"many_queries", test_many_queries},
+    {"queue_null_fence", test_queue_null_fence},
+    {"list_outgrows_allocator", test_list_outgrows_allocator},
+    {"descriptor_heap_limits", test_descriptor_heap_limits},
+    {"command_signature_limits", test_command_signature_limits},
 };
 
 // Runs `test` in a copy of this program, `--only <name>`, and takes its counts

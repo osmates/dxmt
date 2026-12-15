@@ -28,6 +28,8 @@ namespace dxmt {
 
 constexpr auto kCPUHeapSize = 0x400000u;
 constexpr auto kGPUHeapSize = 0x400000u;
+// Commands and references between two Resets. A list runs out of kGPUHeapSize of arguments long before.
+constexpr size_t kMaxRecordedSize = 0x10000000;
 
 inline std::size_t
 align_forward_adjustment(const void *const ptr, const std::size_t &alignment) noexcept {
@@ -90,13 +92,14 @@ class MTLD3D12CommandAllocatorImpl : public MTLD3D12Pageable<MTLD3D12CommandAllo
 
   std::vector<void *> spilled_cpu_heap_;
   void *cpu_heap_ = nullptr;
-  size_t cpu_heap_offset_;
+  size_t cpu_heap_offset_ = 0;
+  size_t recorded_size_ = 0;
 
   // Metal owns the memory, so a command buffer still in flight keeps it after a reset or release.
   WMT::Reference<WMT::Buffer> gpu_heap_buffer_;
   void *gpu_heap_ = nullptr;
-  size_t gpu_heap_offset_;
-  uint64_t gpu_heap_buffer_address_;
+  size_t gpu_heap_offset_ = 0;
+  uint64_t gpu_heap_buffer_address_ = 0;
   // What an allocation past the end of the GPU heap writes to; the list recording it fails to close.
   std::unique_ptr<char[]> gpu_heap_overflow_;
   bool gpu_heap_overflowed_ = false;
@@ -106,9 +109,13 @@ class MTLD3D12CommandAllocatorImpl : public MTLD3D12Pageable<MTLD3D12CommandAllo
   std::vector<WMT::Reference<WMT::Object>> retained_;
   std::vector<Rc<Texture>> retained_textures_;
   std::vector<Rc<Buffer>> retained_buffers_;
-  // Descriptor tables are recorded as heap addresses.
-  std::vector<Com<ID3D12DescriptorHeap>> retained_heaps_;
+  // Descriptor tables and query results are recorded as heap addresses.
+  std::vector<Com<ID3D12Pageable>> retained_heaps_;
   uint64_t generation_ = 0;
+
+  // The recording in progress, zero without one. No two recordings share a number.
+  uint64_t recording_ = 0;
+  uint64_t recordings_ = 0;
 
   EncoderData *encoder_last = nullptr;
   EncoderData *encoder_current = nullptr;
@@ -153,7 +160,7 @@ public:
 
   void
   InvalidateCurrentPass() {
-    if (!encoder_current)
+    if (!encoder_current || !encoder_last)
       return;
     encoder_last->next = encoder_current;
     encoder_last = encoder_current;
@@ -162,11 +169,21 @@ public:
     encoder_count_++;
   }
 
+  D3D12_COMMAND_LIST_TYPE
+  Type() const {
+    return type_;
+  }
+
+  // Sets nothing unless it succeeds.
   HRESULT
-  StartRecord(EncoderData **pStartEncoder, uint64_t *pGeneration) {
-    if (encoder_last)
+  StartRecord(EncoderData **pStartEncoder, uint64_t *pRecording, uint64_t *pGeneration) {
+    if (encoder_last || !cpu_heap_)
       return E_INVALIDARG;
+    Count(sizeof(EncoderData));
+    if (recorded_size_ > kMaxRecordedSize)
+      return E_OUTOFMEMORY;
     *pStartEncoder = encoder_last = &encoder_lists_.emplace_back(EncoderType::Null, nullptr);
+    *pRecording = recording_ = ++recordings_;
     *pGeneration = generation_;
     gpu_heap_overflowed_ = false;
     return S_OK;
@@ -174,17 +191,33 @@ public:
 
   HRESULT
   EndRecord(size_t *pEncoderCount) {
-    assert(!encoder_current);
     if (!encoder_last)
       return E_FAIL;
+    InvalidateCurrentPass();
     encoder_last = nullptr;
+    recording_ = 0;
     *pEncoderCount = encoder_count_;
     encoder_count_ = 0;
+    if (recorded_size_ > kMaxRecordedSize) {
+      ERR("D3D12CommandList::Close(): the allocator holds more than ", kMaxRecordedSize, " bytes of commands, refused");
+      return E_OUTOFMEMORY;
+    }
     if (gpu_heap_overflowed_) {
       ERR("D3D12CommandList::Close(): the list needs more than ", kGPUHeapSize, " bytes of arguments, refused");
       return E_OUTOFMEMORY;
     }
     return S_OK;
+  }
+
+  // False also once the list has outgrown a heap: it will not close, so it takes no more.
+  bool
+  Records(uint64_t Recording) const {
+    return Recording && Recording == recording_ && !gpu_heap_overflowed_ && recorded_size_ <= kMaxRecordedSize;
+  }
+
+  void
+  Count(size_t Size) {
+    recorded_size_ += std::min(Size, kMaxRecordedSize + 1);
   }
 
   uint64_t
@@ -194,24 +227,30 @@ public:
 
   void
   Retain(WMT::Object Object) {
-    if (Object.handle)
-      retained_.emplace_back(Object);
+    if (!Object.handle)
+      return;
+    Count(sizeof(retained_[0]));
+    retained_.emplace_back(Object);
   }
 
   void
   Retain(const Rc<Texture> &Texture) {
-    if (Texture)
-      retained_textures_.push_back(Texture);
+    if (!Texture)
+      return;
+    Count(sizeof(retained_textures_[0]));
+    retained_textures_.push_back(Texture);
   }
 
   void
   Retain(const Rc<Buffer> &Buffer) {
-    if (Buffer)
-      retained_buffers_.push_back(Buffer);
+    if (!Buffer)
+      return;
+    Count(sizeof(retained_buffers_[0]));
+    retained_buffers_.push_back(Buffer);
   }
 
   void
-  RetainHeap(ID3D12DescriptorHeap *Heap) {
+  RetainHeap(ID3D12Pageable *Heap) {
     if (!Heap)
       return;
     for (auto &Retained : retained_heaps_) {
@@ -223,6 +262,7 @@ public:
 
   void *
   AllocateCPUHeap(size_t Length, size_t Alignment) {
+    Count(Length);
     if (unlikely(Length + Alignment >= kCPUHeapSize)) {
       auto block = aligned_alloc(std::max<size_t>(Alignment, 16), align(Length, std::max<size_t>(Alignment, 16)));
       spilled_cpu_heap_.push_back(block);
@@ -245,7 +285,7 @@ public:
   template <typename T>
   T *
   AllocatePass() {
-    assert(!encoder_current);
+    InvalidateCurrentPass();
     auto p = (new (AllocateCPUHeap(sizeof(T), alignof(T))) T());
     encoder_current = p;
     return p;
@@ -257,52 +297,52 @@ public:
     return (T *)AllocateCPUHeap(sizeof(T) * Count, alignof(T));
   };
 
+  // Null when the pass being recorded is of another type.
+  template <typename T, EncoderType Type>
+  T *
+  CurrentPass() {
+    return encoder_current && encoder_current->type == Type ? static_cast<T *>(encoder_current) : nullptr;
+  }
+
+  // Without a tail the command is in no pass, and never runs.
+  template <typename cmd_struct>
+  cmd_struct &
+  AppendCommand(wmtcmd_base **pTail) {
+    auto storage = (cmd_struct *)AllocateCPUHeap(sizeof(cmd_struct), 16);
+    if (pTail) {
+      (*pTail)->next.set(storage);
+      *pTail = (wmtcmd_base *)storage;
+    }
+    storage->next.set(nullptr);
+    return *storage;
+  }
+
   template <typename cmd_struct>
   cmd_struct &
   EncodeRenderCommand() {
-    assert(encoder_current->type == EncoderType::Render);
-    auto encoder = static_cast<RenderEncoderData *>(encoder_current);
-    auto storage = (cmd_struct *)AllocateCPUHeap(sizeof(cmd_struct), 16);
-    encoder->cmd_tail->next.set(storage);
-    encoder->cmd_tail = (wmtcmd_base *)storage;
-    storage->next.set(nullptr);
-    return *storage;
+    auto pass = CurrentPass<RenderEncoderData, EncoderType::Render>();
+    return AppendCommand<cmd_struct>(pass ? &pass->cmd_tail : nullptr);
   }
 
   template <typename cmd_struct>
   cmd_struct &
   EncodeRenderPrepassCommand() {
-    assert(encoder_current->type == EncoderType::Render);
-    auto encoder = static_cast<RenderEncoderData *>(encoder_current);
-    auto storage = (cmd_struct *)AllocateCPUHeap(sizeof(cmd_struct), 16);
-    encoder->cmd_prepass_tail->next.set(storage);
-    encoder->cmd_prepass_tail = (wmtcmd_base *)storage;
-    storage->next.set(nullptr);
-    return *storage;
+    auto pass = CurrentPass<RenderEncoderData, EncoderType::Render>();
+    return AppendCommand<cmd_struct>(pass ? &pass->cmd_prepass_tail : nullptr);
   }
 
   template <typename cmd_struct>
   cmd_struct &
   EncodeBlitCommand() {
-    assert(encoder_current->type == EncoderType::Blit);
-    auto encoder = static_cast<BlitEncoderData *>(encoder_current);
-    auto storage = (cmd_struct *)AllocateCPUHeap(sizeof(cmd_struct), 16);
-    encoder->cmd_tail->next.set(storage);
-    encoder->cmd_tail = (wmtcmd_base *)storage;
-    storage->next.set(nullptr);
-    return *storage;
+    auto pass = CurrentPass<BlitEncoderData, EncoderType::Blit>();
+    return AppendCommand<cmd_struct>(pass ? &pass->cmd_tail : nullptr);
   }
 
   template <typename cmd_struct>
   cmd_struct &
   EncodeComputeCommand() {
-    assert(encoder_current->type == EncoderType::Compute);
-    auto encoder = static_cast<ComputeEncoderData *>(encoder_current);
-    auto storage = (cmd_struct *)AllocateCPUHeap(sizeof(cmd_struct), 16);
-    encoder->cmd_tail->next.set(storage);
-    encoder->cmd_tail = (wmtcmd_base *)storage;
-    storage->next.set(nullptr);
-    return *storage;
+    auto pass = CurrentPass<ComputeEncoderData, EncoderType::Compute>();
+    return AppendCommand<cmd_struct>(pass ? &pass->cmd_tail : nullptr);
   }
 
   // Callers keep Length at or below kGPUHeapSize; past the free space the caller writes to scratch.
@@ -324,9 +364,11 @@ public:
     return {ptr_add(gpu_heap_, aligned), aligned};
   }
 
+  // A null buffer when there is none to give.
   std::tuple<WMT::Buffer, uint64_t>
   AllocateTempBuffer(size_t Size, size_t Alignment) {
-    assert(copy_temp_version_);
+    if (!copy_temp_version_)
+      return {};
     auto [block, offset] = copy_temp_allocator_.allocate(copy_temp_version_, copy_temp_version_ - 1, Size, Alignment);
     return {block.buffer, offset};
   }

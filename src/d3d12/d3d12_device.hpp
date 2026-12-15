@@ -46,9 +46,9 @@ namespace dxmt {
 
 class MTLD3D12GraphicsCommandList : public ID3D12GraphicsCommandList2 {
 public:
-  EncoderData *entry;
-  size_t encoder_count;
-  size_t visibility_result_count;
+  EncoderData *entry = nullptr;
+  size_t encoder_count = 0;
+  size_t visibility_result_count = 0;
 
   // Closed without error, and its allocator not reset since it was recorded.
   virtual bool IsExecutable() = 0;
