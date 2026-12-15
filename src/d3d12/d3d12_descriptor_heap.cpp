@@ -223,17 +223,21 @@ public:
     descriptors_.resize(pDesc->NumDescriptors);
 
     if (pDesc->Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) {
-      buffer_ = new Buffer(descriptors_.size() * sizeof(ShaderVisibleDescriptorGPUStorage), device_->GetMTLDevice());
+      const size_t length = descriptors_.size() * sizeof(ShaderVisibleDescriptorGPUStorage);
+      Rc<Buffer> buffer = new Buffer(length, device_->GetMTLDevice());
 
       Flags<BufferAllocationFlag> flags;
 #ifdef __i386__
       IMPLEMENT_ME
 #endif
-      buffer_->rename(buffer_->allocate(flags));
-      mapped_argument_buffer_ =
-          reinterpret_cast<ShaderVisibleDescriptorGPUStorage *>(buffer_->current()->mappedMemory(0));
-      argument_buffer_gpu_address_ = buffer_->current()->gpuAddress();
-      device_->RegisterResidencyAndVA(buffer_->current());
+      buffer->rename(buffer->allocate(flags));
+      auto mapped = reinterpret_cast<ShaderVisibleDescriptorGPUStorage *>(buffer->current()->mappedMemory(0));
+      if (!mapped)
+        return E_OUTOFMEMORY;
+      argument_buffer_gpu_address_ = buffer->current()->gpuAddress();
+      device_->RegisterResidencyAndVA(buffer->current());
+      mapped_argument_buffer_ = mapped;
+      buffer_ = std::move(buffer);
     } else {
       mapped_argument_buffer_ = reinterpret_cast<ShaderVisibleDescriptorGPUStorage *>(
           calloc(std::max<size_t>(descriptors_.size(), 1), sizeof(ShaderVisibleDescriptorGPUStorage))
@@ -652,17 +656,22 @@ public:
     samplers_.resize(pDesc->NumDescriptors);
 
     if (pDesc->Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) {
-      buffer_ = new Buffer(samplers_.size() * sizeof(SamplerGPUStorage), device_->GetMTLDevice());
+      const size_t length = samplers_.size() * sizeof(SamplerGPUStorage);
+      Rc<Buffer> buffer = new Buffer(length, device_->GetMTLDevice());
 
       Flags<BufferAllocationFlag> flags;
 #ifdef __i386__
       IMPLEMENT_ME
 #endif
-      buffer_->rename(buffer_->allocate(flags));
-      mapped_argument_buffer_ = reinterpret_cast<SamplerGPUStorage *>(buffer_->current()->mappedMemory(0));
-      argument_buffer_gpu_address_ = buffer_->current()->gpuAddress();
+      buffer->rename(buffer->allocate(flags));
+      auto mapped = reinterpret_cast<SamplerGPUStorage *>(buffer->current()->mappedMemory(0));
+      if (!mapped)
+        return E_OUTOFMEMORY;
+      argument_buffer_gpu_address_ = buffer->current()->gpuAddress();
       // FIXME: is residency required for descriptor heap? Should be the case for Metal 4
-      device_->RegisterResidencyAndVA(buffer_->current());
+      device_->RegisterResidencyAndVA(buffer->current());
+      mapped_argument_buffer_ = mapped;
+      buffer_ = std::move(buffer);
     } else {
       mapped_argument_buffer_ = reinterpret_cast<SamplerGPUStorage *>(
           calloc(std::max<size_t>(samplers_.size(), 1), sizeof(SamplerGPUStorage))
@@ -777,12 +786,17 @@ public:
 HRESULT
 CreateDescriptorHeap(
     MTLD3D12Device *pDevice, const D3D12_DESCRIPTOR_HEAP_DESC *pDesc, REFIID riid, void **ppDescriptorHeap
-) {
+) try {
   InitReturnPtr(ppDescriptorHeap);
   if (!pDesc)
     return E_INVALIDARG;
-  if (pDesc->NumDescriptors > DescriptorHeapTable::kMaxDescriptors) {
-    ERR("CreateDescriptorHeap: NumDescriptors is too large");
+  // D3D12 limits only the heaps shaders read; a handle's index bits limit the rest.
+  constexpr UINT kMaxShaderVisibleViews = 1000000, kMaxShaderVisibleSamplers = 2048;
+  UINT limit = DescriptorHeapTable::kMaxDescriptors;
+  if (pDesc->Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE)
+    limit = pDesc->Type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER ? kMaxShaderVisibleSamplers : kMaxShaderVisibleViews;
+  if (pDesc->NumDescriptors > limit) {
+    ERR("CreateDescriptorHeap: ", pDesc->NumDescriptors, " descriptors, refused above ", limit);
     return E_INVALIDARG;
   }
   switch (pDesc->Type) {
@@ -818,6 +832,9 @@ CreateDescriptorHeap(
     break;
   }
   return E_INVALIDARG;
+} catch (const std::bad_alloc &) {
+  ERR("CreateDescriptorHeap: no memory for ", pDesc->NumDescriptors, " descriptors");
+  return E_OUTOFMEMORY;
 }
 
 #ifdef DXMT_NATIVE
