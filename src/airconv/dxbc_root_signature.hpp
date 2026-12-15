@@ -107,6 +107,8 @@ public:
 
     Output.Flags = (D3D12_ROOT_SIGNATURE_FLAGS)raw_root_sig_->Flags;
     /* Root Parameters */
+    if (!Fits(raw_root_sig_->RootParametersOffset, raw_root_sig_->NumParameters, sizeof(RawRootParameter)))
+      return E_INVALIDARG;
     auto Parameters = (const RawRootParameter *)((char *)raw_root_sig_ + raw_root_sig_->RootParametersOffset);
     auto pParameters = AllocateBuffer<ROOT_PARAMETER>(raw_root_sig_->NumParameters);
     if (raw_root_sig_->NumParameters && !pParameters)
@@ -120,7 +122,11 @@ public:
       ParameterOut.ShaderVisibility = ShaderVisibility;
       switch (ParameterType) {
       case D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE: {
+        if (!Fits(RootParameter.PayloadOffset, 1, sizeof(RawRootDescriptorTable)))
+          return E_INVALIDARG;
         auto Table = (const RawRootDescriptorTable *)((char *)raw_root_sig_ + RootParameter.PayloadOffset);
+        if (!Fits(Table->DescriptorRangesOffset, Table->NumDescriptorRanges, sizeof(DESCRIPTOR_RANGE)))
+          return E_INVALIDARG;
         ParameterOut.DescriptorTable.NumDescriptorRanges = Table->NumDescriptorRanges;
         auto Ranges = (DESCRIPTOR_RANGE *)((char *)raw_root_sig_ + Table->DescriptorRangesOffset);
         ParameterOut.DescriptorTable.pDescriptorRanges = Ranges;
@@ -128,21 +134,29 @@ public:
         break;
       }
       case D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS: {
+        if (!Fits(RootParameter.PayloadOffset, 1, sizeof(D3D12_ROOT_CONSTANTS)))
+          return E_INVALIDARG;
         ParameterOut.Constants = *(D3D12_ROOT_CONSTANTS *)((char *)raw_root_sig_ + RootParameter.PayloadOffset);
         break;
       }
       case D3D12_ROOT_PARAMETER_TYPE_CBV:
       case D3D12_ROOT_PARAMETER_TYPE_SRV:
       case D3D12_ROOT_PARAMETER_TYPE_UAV: {
+        if (!Fits(RootParameter.PayloadOffset, 1, sizeof(ROOT_DESCRIPTOR)))
+          return E_INVALIDARG;
         ParameterOut.Descriptor = *(ROOT_DESCRIPTOR *)((char *)raw_root_sig_ + RootParameter.PayloadOffset);
         break;
       }
+      default:
+        return E_INVALIDARG;
       }
     }
     Output.NumParameters = raw_root_sig_->NumParameters;
     Output.pParameters = pParameters;
 
     /* Static Samplers */
+    if (!Fits(raw_root_sig_->StaticSamplersOffset, raw_root_sig_->NumStaticSamplers, sizeof(D3D12_STATIC_SAMPLER_DESC)))
+      return E_INVALIDARG;
     Output.NumStaticSamplers = raw_root_sig_->NumStaticSamplers;
     Output.pStaticSamplers =
         Output.NumStaticSamplers
@@ -213,6 +227,9 @@ public:
 
   HRESULT
   Deserialize(const void *pBytecode, SIZE_T DataSize) {
+    if (!pBytecode || DataSize < sizeof(RawRootSignatureDesc))
+      return E_INVALIDARG;
+    data_size_ = DataSize;
     raw_root_sig_ = AllocateBuffer<RawRootSignatureDesc>(1, DataSize);
     if (!raw_root_sig_)
       return E_OUTOFMEMORY;
@@ -262,7 +279,14 @@ public:
   RawRootSignatureDesc *raw_root_sig_;
 
 private:
+  // Every offset and count comes from the blob, which is the application's.
+  bool
+  Fits(uint64_t Offset, uint64_t Count, uint64_t Size) const {
+    return Offset <= data_size_ && Count <= (data_size_ - Offset) / Size;
+  }
+
   std::vector<void *> malloc_ptrs_;
+  SIZE_T data_size_ = 0;
 };
 
 } // namespace dxmt

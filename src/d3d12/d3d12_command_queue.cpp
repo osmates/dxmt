@@ -213,7 +213,12 @@ public:
     auto scope = StartCommitting();
     auto &cmdbuf = scope.inflight.cmdbuf;
     for (unsigned i = 0; i < Count; i++) {
-      auto pCommandList = static_cast<MTLD3D12GraphicsCommandList *>(ppCommandLists[i]);
+      auto pCommandList = static_cast<MTLD3D12GraphicsCommandList *>(ppCommandLists ? ppCommandLists[i] : nullptr);
+      // A list that failed to close, or whose allocator was reset since, points at reused or freed encoder memory.
+      if (!pCommandList || !pCommandList->IsExecutable()) {
+        ERR("ExecuteCommandLists: list ", i, " is not closed over a live allocator, skipped");
+        continue;
+      }
       WMT::Reference<WMT::Buffer> visibility_buffer;
       if (pCommandList->visibility_result_count) {
         WMTBufferInfo info;

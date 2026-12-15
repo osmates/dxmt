@@ -156,6 +156,14 @@ public:
       }
       case D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT: {
         UpdateRootArguments = true;
+        // Bounds the loop below and the writes the resolver makes into the root arguments.
+        auto rootsig = static_cast<MTLD3D12RootSignature *>(pRootSignature);
+        if (!rootsig || arg.Constant.RootParameterIndex >= rootsig->ParameterSlots)
+          return E_INVALIDARG;
+        auto slot_dwords = rootsig->SlotDwordCounts[arg.Constant.RootParameterIndex];
+        if (arg.Constant.DestOffsetIn32BitValues > slot_dwords ||
+            arg.Constant.Num32BitValuesToSet > slot_dwords - arg.Constant.DestOffsetIn32BitValues)
+          return E_INVALIDARG;
         for (unsigned j = 0; j < arg.Constant.Num32BitValuesToSet; j++) {
           source << "uint constant_" << i << "_" << j << ";\n";
         }

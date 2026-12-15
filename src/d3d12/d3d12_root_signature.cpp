@@ -301,6 +301,16 @@ private:
   RootSignatureDeserializer impl_;
 };
 
+// DXBCGetRootSignature trusts the container's own size field, so hold it to the bytes the caller passed.
+static HRESULT
+GetRootSignaturePart(const void *pBytecode, SIZE_T BytecodeLength, const void **ppPart, UINT *pPartSize) {
+  if (!pBytecode || BytecodeLength < sizeof(microsoft::DXBCHeader))
+    return E_INVALIDARG;
+  if (static_cast<const microsoft::DXBCHeader *>(pBytecode)->ContainerSizeInBytes > BytecodeLength)
+    return E_INVALIDARG;
+  return microsoft::DXBCGetRootSignature(pBytecode, ppPart, pPartSize);
+}
+
 extern "C" HRESULT WINAPI
 D3D12CreateVersionedRootSignatureDeserializer(
     const void *pBytecode, SIZE_T DataSize, REFIID iid, void **ppDeserializer
@@ -309,7 +319,7 @@ D3D12CreateVersionedRootSignatureDeserializer(
 
   const void *pRawRootSig;
   UINT RawRootSigSize;
-  HRESULT hr = microsoft::DXBCGetRootSignature(pBytecode, &pRawRootSig, &RawRootSigSize);
+  HRESULT hr = GetRootSignaturePart(pBytecode, DataSize, &pRawRootSig, &RawRootSigSize);
   if (FAILED(hr))
     return hr;
 
@@ -326,7 +336,7 @@ D3D12CreateRootSignatureDeserializer(const void *pBytecode, SIZE_T DataSize, REF
 
   const void *pRawRootSig;
   UINT RawRootSigSize;
-  HRESULT hr = microsoft::DXBCGetRootSignature(pBytecode, &pRawRootSig, &RawRootSigSize);
+  HRESULT hr = GetRootSignaturePart(pBytecode, DataSize, &pRawRootSig, &RawRootSigSize);
   if (FAILED(hr))
     return hr;
 
@@ -339,37 +349,46 @@ D3D12CreateRootSignatureDeserializer(const void *pBytecode, SIZE_T DataSize, REF
 
 #pragma endregion
 
-inline std::pair<std::vector<uint32_t>, uint32_t>
+struct RootSignatureSlots {
+  std::vector<uint32_t> qword_offsets;
+  std::vector<uint32_t> dword_counts;
+  uint32_t total_qwords = 0;
+};
+
+inline RootSignatureSlots
 CalculateRootSignatureQwordOffsets(const D3D12_ROOT_SIGNATURE_DESC1 &Desc) {
-  uint32_t current_offset = 0;
-  std::vector<uint32_t> out;
+  RootSignatureSlots out;
 
   for (unsigned i = 0; i < Desc.NumParameters; i++) {
     auto &Parameter = Desc.pParameters[i];
 
     switch (Parameter.ParameterType) {
     case D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE:
-      out.push_back(current_offset++);
+      out.qword_offsets.push_back(out.total_qwords++);
+      out.dword_counts.push_back(2);
       break;
     case D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS:
-      out.push_back(current_offset);
-      current_offset += (Parameter.Constants.Num32BitValues / 2) + (Parameter.Constants.Num32BitValues & 1);
+      out.qword_offsets.push_back(out.total_qwords);
+      out.dword_counts.push_back(Parameter.Constants.Num32BitValues);
+      out.total_qwords += (Parameter.Constants.Num32BitValues / 2) + (Parameter.Constants.Num32BitValues & 1);
       break;
     case D3D12_ROOT_PARAMETER_TYPE_CBV:
     case D3D12_ROOT_PARAMETER_TYPE_SRV:
     case D3D12_ROOT_PARAMETER_TYPE_UAV:
-      out.push_back(current_offset++);
+      out.qword_offsets.push_back(out.total_qwords++);
+      out.dword_counts.push_back(2);
       break;
     }
   }
 
-  return {out, current_offset};
+  return out;
 }
 
 class MTLD3D12RootSignatureImpl : public MTLD3D12DeviceChild<MTLD3D12RootSignature> {
 
   std::vector<uint8_t> blob_;
   std::vector<uint32_t> qword_offsets_;
+  std::vector<uint32_t> dword_counts_;
 
   std::vector<Rc<Sampler>> static_samplers_; // which is not really "static"
   /**
@@ -391,7 +410,7 @@ public:
   Initialize() {
     const void *pRawRootSig;
     UINT RawRootSigSize;
-    HRESULT hr = microsoft::DXBCGetRootSignature(blob_.data(), &pRawRootSig, &RawRootSigSize);
+    HRESULT hr = GetRootSignaturePart(blob_.data(), blob_.size(), &pRawRootSig, &RawRootSigSize);
     if (FAILED(hr))
       return hr;
 
@@ -402,14 +421,36 @@ public:
 
     auto &desc = deserializer.desc_1_1_.Desc_1_1;
 
+    if (desc.NumStaticSamplers > 2032 || (desc.NumStaticSamplers && !desc.pStaticSamplers))
+      return E_INVALIDARG;
+
     if (desc.NumParameters) {
       if (desc.NumParameters > D3D12_MAX_ROOT_COST)
         return E_INVALIDARG;
 
+      // The command list stages root arguments in 64 qwords, which the D3D12 cost limit of 64 DWORDs fits.
+      uint64_t cost = 0;
       for (unsigned i = 0; i < desc.NumParameters; i++) {
         if (!desc.pParameters)
           return E_INVALIDARG;
         auto &parameter = desc.pParameters[i];
+        switch (parameter.ParameterType) {
+        case D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE:
+          cost += 1;
+          break;
+        case D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS:
+          cost += parameter.Constants.Num32BitValues;
+          break;
+        case D3D12_ROOT_PARAMETER_TYPE_CBV:
+        case D3D12_ROOT_PARAMETER_TYPE_SRV:
+        case D3D12_ROOT_PARAMETER_TYPE_UAV:
+          cost += 2;
+          break;
+        default:
+          return E_INVALIDARG;
+        }
+        if (cost > D3D12_MAX_ROOT_COST)
+          return E_INVALIDARG;
         if (parameter.ParameterType == D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE) {
           bool is_normal_range = false, is_sampler_range = false;
           for (unsigned j = 0; j < parameter.DescriptorTable.NumDescriptorRanges; j++) {
@@ -452,11 +493,13 @@ public:
       EncodedStaticSamplers = static_samplers_encoded_.data();
     }
 
-    auto [offsets, total_qwords] = CalculateRootSignatureQwordOffsets(desc);
-    qword_offsets_ = offsets;
-    UploadQwords = total_qwords;
+    auto slots = CalculateRootSignatureQwordOffsets(desc);
+    qword_offsets_ = std::move(slots.qword_offsets);
+    dword_counts_ = std::move(slots.dword_counts);
+    UploadQwords = slots.total_qwords;
     ParameterSlots = qword_offsets_.size();
     SlotQwordOffsets = qword_offsets_.data();
+    SlotDwordCounts = dword_counts_.data();
 
     return S_OK;
   }

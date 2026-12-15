@@ -293,7 +293,8 @@ public:
 
     if (pHeap) {
       auto size_and_align = device_->GetMTLDevice().heapTextureSizeAndAlign(texture_info);
-      if (size_and_align.size + HeapOffset > pHeap->GetDesc().SizeInBytes)
+      auto heap_size = pHeap->GetDesc().SizeInBytes;
+      if (HeapOffset > heap_size || size_and_align.size > heap_size - HeapOffset)
         return E_INVALIDARG;
     }
 
@@ -394,6 +395,8 @@ public:
       SrcSlicePitch = 0;
     if (desc_.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
       return E_INVALIDARG;
+    if (!pSrcData || DstSubresource >= GetSubresourceCount(desc_))
+      return E_INVALIDARG;
     uint32_t Level = 0, Slice = 0, Plane = 0;
     DecomposeSubresource(desc_, DstSubresource, &Level, &Slice, &Plane);
     if (Plane)
@@ -430,6 +433,8 @@ public:
     if (desc_.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE3D)
       DstSlicePitch = 0;
     if (desc_.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
+      return E_INVALIDARG;
+    if (!pDstData || SrcSubresource >= GetSubresourceCount(desc_))
       return E_INVALIDARG;
     uint32_t Level = 0, Slice = 0, Plane = 0;
     DecomposeSubresource(desc_, SrcSubresource, &Level, &Slice, &Plane);
@@ -483,7 +488,9 @@ public:
         ViewDesc.Format = desc_.Format;
     }
 
-    auto [Heap, Index] = GetShaderVisibleDescriptorHeap(device_, Descriptor);
+    auto [lock, Heap, Index] = LockShaderVisibleDescriptor(device_, Descriptor, "D3D12Texture::CreateShaderResourceView");
+    if (!Heap)
+      return E_INVALIDARG;
     TextureViewKey View = texture->fullView;
 
     TextureViewDescriptor view_descriptor;
@@ -647,7 +654,9 @@ public:
         ViewDesc.Format = desc_.Format;
     }
 
-    auto [Heap, Index] = GetShaderVisibleDescriptorHeap(device_, Descriptor);
+    auto [lock, Heap, Index] = LockShaderVisibleDescriptor(device_, Descriptor, "D3D12Texture::CreateUnorderedAccessView");
+    if (!Heap)
+      return E_INVALIDARG;
     TextureViewKey View = texture->fullView;
 
     TextureViewDescriptor view_descriptor;
@@ -734,7 +743,9 @@ public:
         ViewDesc.Format = desc_.Format;
     }
 
-    auto [Heap, Index] = GetRenderTargetHeap(device_, Descriptor);
+    auto [lock, Heap, Index] = LockRenderTargetDescriptor(device_, Descriptor, "D3D12Texture::CreateRenderTargetView");
+    if (!Heap)
+      return E_INVALIDARG;
     TextureViewKey View = texture->fullView;
 
     TextureViewDescriptor view_descriptor;
@@ -831,7 +842,7 @@ public:
       return E_INVALIDARG;
     }
 
-    RenderTargetDesc.Texture = texture.ptr();
+    RenderTargetDesc.Texture = texture;
     RenderTargetDesc.View = View;
     RenderTargetDesc.Width = std::max<uint32_t>(1u, texture->width() >> view_descriptor.firstMiplevel);
     RenderTargetDesc.Height = std::max<uint32_t>(1u, texture->height() >> view_descriptor.firstMiplevel);
@@ -853,7 +864,9 @@ public:
         ViewDesc.Format = desc_.Format;
     }
 
-    auto [Heap, Index] = GetRenderTargetHeap(device_, Descriptor);
+    auto [lock, Heap, Index] = LockRenderTargetDescriptor(device_, Descriptor, "D3D12Texture::CreateDepthStencilView");
+    if (!Heap)
+      return E_INVALIDARG;
     TextureViewKey View = texture->fullView;
 
     TextureViewDescriptor view_descriptor;
@@ -933,7 +946,7 @@ public:
       return E_INVALIDARG;
     }
 
-    RenderTargetDesc.Texture = texture.ptr();
+    RenderTargetDesc.Texture = texture;
     RenderTargetDesc.View = View;
     RenderTargetDesc.Width = std::max<uint32_t>(1u, texture->width() >> view_descriptor.firstMiplevel);
     RenderTargetDesc.Height = std::max<uint32_t>(1u, texture->height() >> view_descriptor.firstMiplevel);

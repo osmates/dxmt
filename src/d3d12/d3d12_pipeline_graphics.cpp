@@ -199,6 +199,10 @@ ExtractMTLInputLayoutElements(
       ERR("CreateInputLayout: not an ordinary or packed format: ", desc.Format);
       return E_INVALIDARG;
     }
+    if (desc.InputSlot >= std::size(append_offset) || !desc.SemanticName) {
+      ERR("CreateInputLayout: invalid input slot ", desc.InputSlot);
+      return E_INVALIDARG;
+    }
     auto aligned_byte_offset = desc.AlignedByteOffset == D3D11_APPEND_ALIGNED_ELEMENT
                                    ? align(append_offset[desc.InputSlot], std::min(4u, metal_format.BytesPerTexel))
                                    : desc.AlignedByteOffset;
@@ -221,13 +225,15 @@ ExtractMTLInputLayoutElements(
     attribute.step_function = desc.InputSlotClass;
     attribute.step_rate =
         desc.InputSlotClass == D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA ? desc.InstanceDataStepRate : 1;
-    register_mask |= (1 << inputSig.Register);
+    if (inputSig.Register >= 32)
+      return E_INVALIDARG;
+    register_mask |= (1u << inputSig.Register);
   }
   for (UINT i = 0; i < num_parameters; i++) {
     auto &inputSig = pParameters[i];
     if (inputSig.SystemValue != D3D10_SB_NAME_UNDEFINED)
       continue; // ignore SIV & SGV
-    if (!(register_mask & (1 << inputSig.Register))) {
+    if (inputSig.Register >= 32 || !(register_mask & (1u << inputSig.Register))) {
       WARN(
           "CreateInputLayout: Vertex shader expects ", inputSig.SemanticName, "_", inputSig.SemanticIndex,
           " but it's not in input layout element descriptors"

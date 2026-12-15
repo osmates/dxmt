@@ -50,6 +50,8 @@ class MTLD3D12DeviceImpl : public MTLD3D12Object<ComObject<MTLD3D12Device>> {
   WMT::Reference<WMT::ResidencySet> residency_set_;
   std::map<uint64_t, BufferAllocation *> interval_map_;
 
+  DescriptorHeapTable descriptor_heaps_;
+
   InternalCommandLibrary command_library;
   FormatCapabilityInspector format_inspector_;
 
@@ -469,7 +471,7 @@ public:
     case D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER:
     case D3D12_DESCRIPTOR_HEAP_TYPE_RTV:
     case D3D12_DESCRIPTOR_HEAP_TYPE_DSV:
-      return 32;
+      return DescriptorHeapTable::kIncrement;
     default:
       break;
     }
@@ -485,7 +487,9 @@ public:
 
   void STDMETHODCALLTYPE
   CreateConstantBufferView(const D3D12_CONSTANT_BUFFER_VIEW_DESC *pDesc, D3D12_CPU_DESCRIPTOR_HANDLE Descriptor) {
-    auto [Heap, Index] = GetShaderVisibleDescriptorHeap(this, Descriptor);
+    auto [lock, Heap, Index] = LockShaderVisibleDescriptor(this, Descriptor, "CreateConstantBufferView");
+    if (!Heap)
+      return;
     if (pDesc)
       Heap->AddConstantBufferView(Index, pDesc->BufferLocation, pDesc->SizeInBytes);
     else
@@ -497,8 +501,9 @@ public:
       ID3D12Resource *pResource, const D3D12_SHADER_RESOURCE_VIEW_DESC *pDesc, D3D12_CPU_DESCRIPTOR_HANDLE Descriptor
   ) {
     if (!pResource) {
-      auto [Heap, Index] = GetShaderVisibleDescriptorHeap(this, Descriptor);
-      Heap->AddShaderResourceView(Index, pDesc);
+      auto [lock, Heap, Index] = LockShaderVisibleDescriptor(this, Descriptor, "CreateShaderResourceView");
+      if (Heap)
+        Heap->AddShaderResourceView(Index, pDesc);
       return;
     }
     auto d3d12res = static_cast<MTLD3D12Resource *>(pResource);
@@ -511,8 +516,9 @@ public:
       D3D12_CPU_DESCRIPTOR_HANDLE Descriptor
   ) {
     if (!pResource) {
-      auto [Heap, Index] = GetShaderVisibleDescriptorHeap(this, Descriptor);
-      Heap->AddUnorderedAccessView(Index, pDesc);
+      auto [lock, Heap, Index] = LockShaderVisibleDescriptor(this, Descriptor, "CreateUnorderedAccessView");
+      if (Heap)
+        Heap->AddUnorderedAccessView(Index, pDesc);
       return;
     }
     auto d3d12res = static_cast<MTLD3D12Resource *>(pResource);
@@ -524,8 +530,9 @@ public:
       ID3D12Resource *pResource, const D3D12_RENDER_TARGET_VIEW_DESC *pDesc, D3D12_CPU_DESCRIPTOR_HANDLE Descriptor
   ) {
     if (!pResource) {
-      auto [Heap, Index] = GetRenderTargetHeap(this, Descriptor);
-      Heap->AddRenderTarget(Index, nullptr);
+      auto [lock, Heap, Index] = LockRenderTargetDescriptor(this, Descriptor, "CreateRenderTargetView");
+      if (Heap)
+        Heap->AddRenderTarget(Index, nullptr);
       return;
     }
     auto d3d12res = static_cast<MTLD3D12Resource *>(pResource);
@@ -537,8 +544,9 @@ public:
       ID3D12Resource *pResource, const D3D12_DEPTH_STENCIL_VIEW_DESC *pDesc, D3D12_CPU_DESCRIPTOR_HANDLE Descriptor
   ) {
     if (!pResource) {
-      auto [Heap, Index] = GetRenderTargetHeap(this, Descriptor);
-      Heap->AddRenderTarget(Index, nullptr);
+      auto [lock, Heap, Index] = LockRenderTargetDescriptor(this, Descriptor, "CreateDepthStencilView");
+      if (Heap)
+        Heap->AddRenderTarget(Index, nullptr);
       return;
     }
     auto d3d12res = static_cast<MTLD3D12Resource *>(pResource);
@@ -547,8 +555,9 @@ public:
 
   void STDMETHODCALLTYPE
   CreateSampler(const D3D12_SAMPLER_DESC *pDesc, D3D12_CPU_DESCRIPTOR_HANDLE Descriptor) {
-    auto [Heap, Index] = GetSamplerDescriptorHeap(this, Descriptor);
-    Heap->AddSampler(Index, pDesc);
+    auto [lock, Heap, Index] = LockSamplerDescriptor(this, Descriptor, "CreateSampler");
+    if (Heap)
+      Heap->AddSampler(Index, pDesc);
   };
 
   void STDMETHODCALLTYPE
@@ -558,42 +567,74 @@ public:
       const D3D12_CPU_DESCRIPTOR_HANDLE *SrcDescriptorRangeOffsets, const UINT *SrcDescriptorRangeSizes,
       D3D12_DESCRIPTOR_HEAP_TYPE DescriptorHeapType
   ) {
-    unsigned int dst_range_idx, dst_idx, src_range_idx, src_idx;
-    unsigned int dst_range_size, src_range_size, copy_count;
+    DescriptorHeapClass heap_class;
+    switch (DescriptorHeapType) {
+    case D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV:
+      heap_class = DescriptorHeapClass::ShaderVisible;
+      break;
+    case D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER:
+      heap_class = DescriptorHeapClass::Sampler;
+      break;
+    case D3D12_DESCRIPTOR_HEAP_TYPE_RTV:
+    case D3D12_DESCRIPTOR_HEAP_TYPE_DSV:
+      heap_class = DescriptorHeapClass::RenderTarget;
+      break;
+    default:
+      return;
+    }
+    if ((DstDescriptorRangeCount && !DstDescriptorRangeOffsets) ||
+        (SrcDescriptorRangeCount && !SrcDescriptorRangeOffsets))
+      return;
 
-    dst_range_idx = dst_idx = 0;
-    src_range_idx = src_idx = 0;
+    // One shared lock for every range: no heap named below can be freed until the copy is done.
+    auto lock = descriptor_heaps_.Lock();
+    // Every range is checked before a descriptor moves, so a refused call changes nothing.
+    auto ranges_valid = [&](UINT Count, const D3D12_CPU_DESCRIPTOR_HANDLE *pOffsets, const UINT *pSizes) {
+      for (UINT i = 0; i < Count; i++) {
+        UINT size = pSizes ? pSizes[i] : 1, start;
+        if (size && !descriptor_heaps_.Resolve(pOffsets[i], heap_class, size, &start, "CopyDescriptors"))
+          return false;
+      }
+      return true;
+    };
+    if (!ranges_valid(DstDescriptorRangeCount, DstDescriptorRangeOffsets, DstDescriptorRangeSizes) ||
+        !ranges_valid(SrcDescriptorRangeCount, SrcDescriptorRangeOffsets, SrcDescriptorRangeSizes))
+      return;
+    UINT dst_range_idx = 0, dst_idx = 0, src_range_idx = 0, src_idx = 0;
     while (dst_range_idx < DstDescriptorRangeCount && src_range_idx < SrcDescriptorRangeCount) {
-      dst_range_size = DstDescriptorRangeSizes ? DstDescriptorRangeSizes[dst_range_idx] : 1;
-      src_range_size = SrcDescriptorRangeSizes ? SrcDescriptorRangeSizes[src_range_idx] : 1;
+      UINT dst_range_size = DstDescriptorRangeSizes ? DstDescriptorRangeSizes[dst_range_idx] : 1;
+      UINT src_range_size = SrcDescriptorRangeSizes ? SrcDescriptorRangeSizes[src_range_idx] : 1;
+      UINT copy_count = std::min(dst_range_size - dst_idx, src_range_size - src_idx);
 
-      copy_count = std::min(dst_range_size - dst_idx, src_range_size - src_idx);
-
-      switch (DescriptorHeapType) {
-      case D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV: {
-        auto [DstRangeHeap, DstRangeIndex] =
-            GetShaderVisibleDescriptorHeap(this, DstDescriptorRangeOffsets[dst_range_idx]);
-        auto [SrcRangeHeap, SrcRangeIndex] =
-            GetShaderVisibleDescriptorHeap(this, SrcDescriptorRangeOffsets[src_range_idx]);
-        SrcRangeHeap->CopyDescriptors(SrcRangeIndex + src_idx, DstRangeHeap, DstRangeIndex + dst_idx, copy_count);
-        break;
-      }
-
-      case D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER: {
-        auto [DstRangeHeap, DstRangeIndex] = GetSamplerDescriptorHeap(this, DstDescriptorRangeOffsets[dst_range_idx]);
-        auto [SrcRangeHeap, SrcRangeIndex] = GetSamplerDescriptorHeap(this, SrcDescriptorRangeOffsets[src_range_idx]);
-        SrcRangeHeap->CopyDescriptors(SrcRangeIndex + src_idx, DstRangeHeap, DstRangeIndex + dst_idx, copy_count);
-        break;
-      }
-      case D3D12_DESCRIPTOR_HEAP_TYPE_RTV:
-      case D3D12_DESCRIPTOR_HEAP_TYPE_DSV: {
-        auto [DstRangeHeap, DstRangeIndex] = GetRenderTargetHeap(this, DstDescriptorRangeOffsets[dst_range_idx]);
-        auto [SrcRangeHeap, SrcRangeIndex] = GetRenderTargetHeap(this, SrcDescriptorRangeOffsets[src_range_idx]);
-        SrcRangeHeap->CopyDescriptors(SrcRangeIndex + src_idx, DstRangeHeap, DstRangeIndex + dst_idx, copy_count);
-        break;
-      }
-      default:
-        return;
+      if (copy_count) {
+        UINT dst_start, src_start;
+        auto dst_heap = descriptor_heaps_.Resolve(
+            DstDescriptorRangeOffsets[dst_range_idx], heap_class, dst_range_size, &dst_start, "CopyDescriptors"
+        );
+        auto src_heap = descriptor_heaps_.Resolve(
+            SrcDescriptorRangeOffsets[src_range_idx], heap_class, src_range_size, &src_start, "CopyDescriptors"
+        );
+        if (dst_heap && src_heap) {
+          switch (heap_class) {
+          case DescriptorHeapClass::ShaderVisible:
+            static_cast<MTLD3D12DescriptorHeap *>(src_heap)->CopyDescriptors(
+                src_start + src_idx, static_cast<MTLD3D12DescriptorHeap *>(dst_heap), dst_start + dst_idx, copy_count
+            );
+            break;
+          case DescriptorHeapClass::Sampler:
+            static_cast<MTLD3D12SamplerDescriptorHeap *>(src_heap)->CopyDescriptors(
+                src_start + src_idx, static_cast<MTLD3D12SamplerDescriptorHeap *>(dst_heap), dst_start + dst_idx,
+                copy_count
+            );
+            break;
+          case DescriptorHeapClass::RenderTarget:
+            static_cast<MTLD3D12RenderTargetDescriptorHeap *>(src_heap)->CopyDescriptors(
+                src_start + src_idx, static_cast<MTLD3D12RenderTargetDescriptorHeap *>(dst_heap),
+                dst_start + dst_idx, copy_count
+            );
+            break;
+          }
+        }
       }
 
       dst_idx += copy_count;
@@ -1387,22 +1428,28 @@ public:
     return S_OK;
   }
 
-  BufferAllocation *
+  WMT::Reference<WMT::Buffer>
   LookupBufferByVA(D3D12_GPU_VIRTUAL_ADDRESS VA, uint64_t *pOffset) {
     std::unique_lock<dxmt::mutex> lock(residency_lock_);
+    *pOffset = 0;
     auto iter = interval_map_.upper_bound(VA);
-    if (iter == interval_map_.begin()) {
-      *pOffset = 0;
+    if (iter == interval_map_.begin())
       return {};
-    }
     --iter;
+    if (VA - iter->first >= iter->second->length())
+      return {};
     *pOffset = VA - iter->first;
-    return iter->second;
+    return WMT::Reference<WMT::Buffer>(iter->second->buffer());
   }
 
   InternalCommandLibrary &
   GetLib() {
     return command_library;
+  }
+
+  DescriptorHeapTable &
+  GetDescriptorHeapTable() final {
+    return descriptor_heaps_;
   }
 
   virtual FormatCapability

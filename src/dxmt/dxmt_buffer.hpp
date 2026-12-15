@@ -127,6 +127,11 @@ public:
     return gpuAddress_;
   }
 
+  uint64_t
+  length() const noexcept {
+    return info_.length;
+  }
+
   void
   useSuballocation(uint32_t suballocation) noexcept {
     current_suballocation_ = suballocation;

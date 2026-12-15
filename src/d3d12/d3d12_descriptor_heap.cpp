@@ -25,6 +25,106 @@
 
 namespace dxmt {
 
+namespace {
+
+constexpr uint64_t kTagMask = (1ull << DescriptorHeapTable::kTagBits) - 1;
+constexpr uint64_t kIndexMask = (1ull << DescriptorHeapTable::kIndexBits) - 1;
+constexpr uint64_t kGenerationMask = (1ull << DescriptorHeapTable::kGenerationBits) - 1;
+constexpr unsigned kIndexShift = DescriptorHeapTable::kTagBits;
+constexpr unsigned kGenerationShift = kIndexShift + DescriptorHeapTable::kIndexBits;
+constexpr unsigned kSlotShift = kGenerationShift + DescriptorHeapTable::kGenerationBits;
+constexpr uint64_t kMaxSlots = 1ull << DescriptorHeapTable::kSlotBits;
+
+// Never zero, so no live handle reads as a null one.
+constexpr uint64_t
+HandleTag(D3D12_DESCRIPTOR_HEAP_TYPE Type) {
+  return 0x10 | ((uint64_t)Type & 0xF);
+}
+
+bool
+TypeInClass(D3D12_DESCRIPTOR_HEAP_TYPE Type, DescriptorHeapClass Class) {
+  switch (Class) {
+  case DescriptorHeapClass::ShaderVisible:
+    return Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+  case DescriptorHeapClass::Sampler:
+    return Type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER;
+  case DescriptorHeapClass::RenderTarget:
+    return Type == D3D12_DESCRIPTOR_HEAP_TYPE_RTV || Type == D3D12_DESCRIPTOR_HEAP_TYPE_DSV;
+  }
+  return false;
+}
+
+} // namespace
+
+D3D12_CPU_DESCRIPTOR_HANDLE
+DescriptorHeapTable::Register(ID3D12DescriptorHeap *pHeap, D3D12_DESCRIPTOR_HEAP_TYPE Type, UINT NumDescriptors) {
+  std::unique_lock<shared_mutex> lock(mutex_);
+  uint32_t slot;
+  if (!free_slots_.empty()) {
+    slot = free_slots_.front();
+    free_slots_.pop_front();
+  } else if (entries_.size() < kMaxSlots) {
+    slot = entries_.size();
+    entries_.emplace_back();
+  } else {
+    return {};
+  }
+  auto &entry = entries_[slot];
+  entry.heap = pHeap;
+  entry.size = NumDescriptors;
+  entry.type = Type;
+  return {(SIZE_T)(HandleTag(Type) | ((uint64_t)entry.generation << kGenerationShift) | ((uint64_t)slot << kSlotShift))};
+}
+
+void
+DescriptorHeapTable::Unregister(D3D12_CPU_DESCRIPTOR_HANDLE Start) {
+  if (!Start.ptr)
+    return;
+  std::unique_lock<shared_mutex> lock(mutex_);
+  uint32_t slot = Start.ptr >> kSlotShift;
+  auto &entry = entries_[slot];
+  entry.heap = nullptr;
+  entry.size = 0;
+  entry.generation = (entry.generation + 1) & kGenerationMask;
+  if (!entry.generation)
+    entry.generation = 1;
+  // FIFO reuse keeps a freed slot's next generation as far away as possible.
+  free_slots_.push_back(slot);
+}
+
+ID3D12DescriptorHeap *
+DescriptorHeapTable::Resolve(
+    D3D12_CPU_DESCRIPTOR_HANDLE Handle, DescriptorHeapClass Class, UINT Count, UINT *pIndex, const char *pCaller
+) const {
+  uint64_t value = Handle.ptr;
+  uint64_t slot = value >> kSlotShift;
+  uint32_t generation = (value >> kGenerationShift) & kGenerationMask;
+  uint32_t index = (value >> kIndexShift) & kIndexMask;
+  if (slot >= entries_.size() || !entries_[slot].heap || entries_[slot].generation != generation) {
+    Refuse(pCaller, "names no live descriptor heap", Handle.ptr);
+    return nullptr;
+  }
+  auto &entry = entries_[slot];
+  if ((value & kTagMask) != HandleTag(entry.type) || !TypeInClass(entry.type, Class)) {
+    Refuse(pCaller, "names a descriptor heap of another type", Handle.ptr);
+    return nullptr;
+  }
+  if (index >= entry.size || Count > entry.size - index) {
+    Refuse(pCaller, "runs past the end of its descriptor heap", Handle.ptr);
+    return nullptr;
+  }
+  *pIndex = index;
+  return entry.heap;
+}
+
+void
+DescriptorHeapTable::Refuse(const char *pCaller, const char *pReason, SIZE_T Handle) const {
+  uint64_t n = refusals_.fetch_add(1, std::memory_order_relaxed);
+  if (n < 32 || (n & 0xFFF) == 0)
+    WARN("D3D12: ", pCaller, ": descriptor handle 0x", std::hex, Handle, std::dec, " ", pReason, ", ignored (", n + 1,
+         " so far)");
+}
+
 struct SRVTextureGPUStorage {
   uint64_t resource_id;
   uint64_t metadata;
@@ -65,7 +165,7 @@ struct ShaderVisibleDescriptorGPUStorage {
   ShaderVisibleDescriptorGPUStorage();
 };
 
-static_assert(sizeof(ShaderVisibleDescriptorGPUStorage) == 32);
+static_assert(sizeof(ShaderVisibleDescriptorGPUStorage) == DescriptorHeapTable::kIncrement);
 
 inline uint64_t
 TextureMetadata(uint32_t array_length, float min_lod) {
@@ -77,9 +177,17 @@ class MTLD3D12DescriptorHeapImpl : public MTLD3D12Pageable<MTLD3D12DescriptorHea
   D3D12_DESCRIPTOR_HEAP_DESC desc_;
 
   std::vector<ShaderVisibleDescriptorCPUStorage> descriptors_;
+  // Guards the references in descriptors_: two rings may write or copy the same descriptor at once.
+  dxmt::mutex descriptors_mutex_;
   Rc<Buffer> buffer_;
   ShaderVisibleDescriptorGPUStorage *mapped_argument_buffer_ = nullptr;
   uint64_t argument_buffer_gpu_address_ = 0;
+  D3D12_CPU_DESCRIPTOR_HANDLE start_{};
+
+  bool
+  InRange(UINT Index, UINT Count) const {
+    return Index <= descriptors_.size() && Count <= descriptors_.size() - Index;
+  }
 
 public:
   MTLD3D12DescriptorHeapImpl(MTLD3D12Device *pDevice) : MTLD3D12Pageable<MTLD3D12DescriptorHeap>(pDevice) {}
@@ -112,14 +220,20 @@ public:
       device_->RegisterResidencyAndVA(buffer_->current());
     } else {
       mapped_argument_buffer_ = reinterpret_cast<ShaderVisibleDescriptorGPUStorage *>(
-          malloc(descriptors_.size() * sizeof(ShaderVisibleDescriptorGPUStorage))
+          calloc(std::max<size_t>(descriptors_.size(), 1), sizeof(ShaderVisibleDescriptorGPUStorage))
       );
+      if (!mapped_argument_buffer_)
+        return E_OUTOFMEMORY;
     }
 
+    start_ = device_->GetDescriptorHeapTable().Register(this, desc_.Type, desc_.NumDescriptors);
+    if (!start_.ptr)
+      return E_OUTOFMEMORY;
     return S_OK;
   };
 
   ~MTLD3D12DescriptorHeapImpl() {
+    device_->GetDescriptorHeapTable().Unregister(start_);
     if (buffer_) {
       device_->UnregisterResidencyAndVA(buffer_->current());
     } else {
@@ -156,7 +270,7 @@ public:
 
   virtual D3D12_CPU_DESCRIPTOR_HANDLE *STDMETHODCALLTYPE
   GetCPUDescriptorHandleForHeapStart(D3D12_CPU_DESCRIPTOR_HANDLE *__ret) {
-    *__ret = GetShaderVisibleDescriptor(this, 0);
+    *__ret = start_;
     return __ret;
   }
 
@@ -170,10 +284,7 @@ public:
   AddShaderResourceView(UINT Index, Texture *Texture, TextureViewKey View, FLOAT ResourceMinLODClamp) {
     if (Index >= descriptors_.size())
       return E_INVALIDARG;
-    auto &cpu_storage = descriptors_[Index];
-    cpu_storage.type = ShaderVisibleDescriptorType::SRVTexture;
-    cpu_storage.SRVTexture.texture = Texture;
-    cpu_storage.SRVTexture.view = View;
+    Store(Index, {ShaderVisibleDescriptorType::SRVTexture});
     if (mapped_argument_buffer_) {
       auto &texture_view = Texture->view(View);
       auto &gpu_storage = mapped_argument_buffer_[Index];
@@ -186,13 +297,9 @@ public:
   AddConstantBufferView(UINT Index, UINT64 VA, UINT32 SizeInBytes) {
     if (Index >= descriptors_.size())
       return E_INVALIDARG;
-    auto &cpu_storage = descriptors_[Index];
-    cpu_storage.type = ShaderVisibleDescriptorType::ConstantBuffer;
-    cpu_storage.ConstantBuffer.address = VA;
-    cpu_storage.ConstantBuffer.size = SizeInBytes;
-    cpu_storage.ConstantBuffer.rows = SizeInBytes / 16;
+    Store(Index, {ShaderVisibleDescriptorType::ConstantBuffer});
     if (mapped_argument_buffer_)
-      mapped_argument_buffer_[Index].ConstantBuffer = cpu_storage.ConstantBuffer;
+      mapped_argument_buffer_[Index].ConstantBuffer = {VA, SizeInBytes, SizeInBytes / 16};
     return S_OK;
   }
 
@@ -200,10 +307,10 @@ public:
   AddUnorderedAccessView(UINT Index, Texture *Texture, TextureViewKey View) {
     if (Index >= descriptors_.size())
       return E_INVALIDARG;
-    auto &cpu_storage = descriptors_[Index];
-    cpu_storage.type = ShaderVisibleDescriptorType::UAVTexture;
-    cpu_storage.UAVTexture.texture = Texture; // 
-    cpu_storage.UAVTexture.view = View;
+    ShaderVisibleDescriptorCPUStorage cpu_storage{ShaderVisibleDescriptorType::UAVTexture};
+    cpu_storage.texture = Texture;
+    cpu_storage.texture_view = View;
+    Store(Index, std::move(cpu_storage));
     if (mapped_argument_buffer_) {
       auto &texture_view = Texture->view(View);
       auto &gpu_storage = mapped_argument_buffer_[Index];
@@ -217,11 +324,11 @@ public:
   AddUnorderedAccessView(UINT Index, Buffer *UAVBuffer, BufferViewKey View, BufferSlice Slice) {
     if (Index >= descriptors_.size())
       return E_INVALIDARG;
-    auto &cpu_storage = descriptors_[Index];
-    cpu_storage.type = ShaderVisibleDescriptorType::UAVTexelBuffer;
-    cpu_storage.UAVTexelBuffer.buffer = UAVBuffer;
-    cpu_storage.UAVTexelBuffer.slice = Slice;
-    cpu_storage.UAVTexelBuffer.view = View;
+    ShaderVisibleDescriptorCPUStorage cpu_storage{ShaderVisibleDescriptorType::UAVTexelBuffer};
+    cpu_storage.buffer = UAVBuffer;
+    cpu_storage.buffer_view = View;
+    cpu_storage.slice = Slice;
+    Store(Index, std::move(cpu_storage));
     if (mapped_argument_buffer_) { 
       auto &gpu_storage = mapped_argument_buffer_[Index];
       if (UAVBuffer) {
@@ -242,10 +349,10 @@ public:
   ) {
     if (Index >= descriptors_.size())
       return E_INVALIDARG;
-    auto &cpu_storage = descriptors_[Index];
-    cpu_storage.type = ShaderVisibleDescriptorType::UAVBuffer;
-    cpu_storage.UAVBuffer.buffer = UAVBuffer;
-    cpu_storage.UAVBuffer.slice = Slice;
+    ShaderVisibleDescriptorCPUStorage cpu_storage{ShaderVisibleDescriptorType::UAVBuffer};
+    cpu_storage.buffer = UAVBuffer;
+    cpu_storage.slice = Slice;
+    Store(Index, std::move(cpu_storage));
     if (mapped_argument_buffer_) {
       auto &gpu_storage = mapped_argument_buffer_[Index];
       if (UAVBuffer) {
@@ -264,11 +371,7 @@ public:
   virtual HRESULT AddShaderResourceView(UINT Index, Buffer *Buffer, BufferViewKey View, BufferSlice Slice) {
     if (Index >= descriptors_.size())
       return E_INVALIDARG;
-    auto &cpu_storage = descriptors_[Index];
-    cpu_storage.type = ShaderVisibleDescriptorType::SRVTexelBuffer;
-    cpu_storage.SRVTexelBuffer.buffer = Buffer;
-    cpu_storage.SRVTexelBuffer.slice = Slice;
-    cpu_storage.SRVTexelBuffer.view = View;
+    Store(Index, {ShaderVisibleDescriptorType::SRVTexelBuffer});
     if (mapped_argument_buffer_) { 
       auto &gpu_storage = mapped_argument_buffer_[Index];
       if (Buffer) {
@@ -286,10 +389,7 @@ public:
   virtual HRESULT AddShaderResourceView(UINT Index, Buffer *Buffer, BufferSlice Slice) {
     if (Index >= descriptors_.size())
       return E_INVALIDARG;
-    auto &cpu_storage = descriptors_[Index];
-    cpu_storage.type = ShaderVisibleDescriptorType::SRVBuffer;
-    cpu_storage.SRVBuffer.buffer = Buffer;
-    cpu_storage.SRVBuffer.slice = Slice;
+    Store(Index, {ShaderVisibleDescriptorType::SRVBuffer});
     if (mapped_argument_buffer_) {
       auto &gpu_storage = mapped_argument_buffer_[Index];
       if (Buffer) {
@@ -312,8 +412,7 @@ public:
     /**
      * TODO: support null descriptor properly (respect different view dimensions)
      */
-    auto &cpu_storage = descriptors_[Index];
-    cpu_storage.type = ShaderVisibleDescriptorType::Null;
+    Store(Index, {});
     if (mapped_argument_buffer_) {
       auto &gpu_storage = mapped_argument_buffer_[Index];
       gpu_storage.ZeroFilled = {{}};
@@ -330,8 +429,7 @@ public:
     /**
      * TODO: support null descriptor properly (respect different view dimensions)
      */
-    auto &cpu_storage = descriptors_[Index];
-    cpu_storage.type = ShaderVisibleDescriptorType::Null;
+    Store(Index, {});
     if (mapped_argument_buffer_) {
       auto &gpu_storage = mapped_argument_buffer_[Index];
       gpu_storage.ZeroFilled = {{}};
@@ -339,17 +437,37 @@ public:
     return S_OK;
   }
 
-  virtual ShaderVisibleDescriptorCPUStorage const &
+  void
+  Store(UINT Index, ShaderVisibleDescriptorCPUStorage &&Storage) {
+    std::lock_guard<dxmt::mutex> lock(descriptors_mutex_);
+    descriptors_[Index] = std::move(Storage);
+  }
+
+  virtual ShaderVisibleDescriptorCPUStorage
   GetDescriptor(UINT Index) {
+    if (Index >= descriptors_.size())
+      return {};
+    std::lock_guard<dxmt::mutex> lock(descriptors_mutex_);
     return descriptors_[Index];
   }
 
   virtual void
   CopyDescriptors(UINT From, MTLD3D12DescriptorHeap *pHeapTo, UINT DescriptorTo, UINT CopyCount) {
-    for (unsigned i = 0; i < CopyCount; i++) {
-      static_cast<MTLD3D12DescriptorHeapImpl *>(pHeapTo)->descriptors_[DescriptorTo + i] = descriptors_[From + i];
-      static_cast<MTLD3D12DescriptorHeapImpl *>(pHeapTo)->mapped_argument_buffer_[DescriptorTo + i] =
-          mapped_argument_buffer_[From + i];
+    auto to = static_cast<MTLD3D12DescriptorHeapImpl *>(pHeapTo);
+    if (!InRange(From, CopyCount) || !to->InRange(DescriptorTo, CopyCount))
+      return;
+    auto copy = [&] {
+      for (unsigned i = 0; i < CopyCount; i++) {
+        to->descriptors_[DescriptorTo + i] = descriptors_[From + i];
+        to->mapped_argument_buffer_[DescriptorTo + i] = mapped_argument_buffer_[From + i];
+      }
+    };
+    if (to == this) {
+      std::lock_guard<dxmt::mutex> lock(descriptors_mutex_);
+      copy();
+    } else {
+      std::scoped_lock lock(descriptors_mutex_, to->descriptors_mutex_);
+      copy();
     }
   }
 };
@@ -359,6 +477,14 @@ class MTLD3D12RenderTargetDescriptorHeapImpl : public MTLD3D12Pageable<MTLD3D12R
   D3D12_DESCRIPTOR_HEAP_DESC desc_;
 
   std::vector<MTL_RENDER_TARGET_DESC> render_targets_;
+  // Guards the references in render_targets_: two rings may write or copy the same descriptor at once.
+  dxmt::mutex render_targets_mutex_;
+  D3D12_CPU_DESCRIPTOR_HANDLE start_{};
+
+  bool
+  InRange(UINT Index, UINT Count) const {
+    return Index <= render_targets_.size() && Count <= render_targets_.size() - Index;
+  }
 
 public:
   MTLD3D12RenderTargetDescriptorHeapImpl(MTLD3D12Device *pDevice) :
@@ -380,8 +506,15 @@ public:
     default:
       return E_INVALIDARG;
     }
+    start_ = device_->GetDescriptorHeapTable().Register(this, desc_.Type, desc_.NumDescriptors);
+    if (!start_.ptr)
+      return E_OUTOFMEMORY;
     return S_OK;
   };
+
+  ~MTLD3D12RenderTargetDescriptorHeapImpl() {
+    device_->GetDescriptorHeapTable().Unregister(start_);
+  }
 
   HRESULT
   STDMETHODCALLTYPE
@@ -412,7 +545,7 @@ public:
 
   virtual D3D12_CPU_DESCRIPTOR_HANDLE *STDMETHODCALLTYPE
   GetCPUDescriptorHandleForHeapStart(D3D12_CPU_DESCRIPTOR_HANDLE *__ret) {
-    *__ret = GetRenderTargetDescriptor(this, 0);
+    *__ret = start_;
     return __ret;
   }
 
@@ -426,23 +559,35 @@ public:
   AddRenderTarget(UINT Index, MTL_RENDER_TARGET_DESC const *pDesc) {
     if (Index >= render_targets_.size())
       return E_INVALIDARG;
-    if (pDesc)
-      render_targets_[Index] = *pDesc;
-    else
-      render_targets_[Index] = {};
+    MTL_RENDER_TARGET_DESC desc = pDesc ? *pDesc : MTL_RENDER_TARGET_DESC{};
+    std::lock_guard<dxmt::mutex> lock(render_targets_mutex_);
+    render_targets_[Index] = std::move(desc);
     return S_OK;
   }
 
   virtual MTL_RENDER_TARGET_DESC
   GetRenderTarget(UINT Index) {
+    if (Index >= render_targets_.size())
+      return {};
+    std::lock_guard<dxmt::mutex> lock(render_targets_mutex_);
     return render_targets_[Index];
   }
 
   virtual void
   CopyDescriptors(UINT From, MTLD3D12RenderTargetDescriptorHeap *pHeapTo, UINT DescriptorTo, UINT CopyCount) {
-    for (unsigned i = 0; i < CopyCount; i++) {
-      static_cast<MTLD3D12RenderTargetDescriptorHeapImpl *>(pHeapTo)->render_targets_[DescriptorTo + i] =
-          render_targets_[From + i];
+    auto to = static_cast<MTLD3D12RenderTargetDescriptorHeapImpl *>(pHeapTo);
+    if (!InRange(From, CopyCount) || !to->InRange(DescriptorTo, CopyCount))
+      return;
+    auto copy = [&] {
+      for (unsigned i = 0; i < CopyCount; i++)
+        to->render_targets_[DescriptorTo + i] = render_targets_[From + i];
+    };
+    if (to == this) {
+      std::lock_guard<dxmt::mutex> lock(render_targets_mutex_);
+      copy();
+    } else {
+      std::scoped_lock lock(render_targets_mutex_, to->render_targets_mutex_);
+      copy();
     }
   }
 };
@@ -459,10 +604,18 @@ class MTLD3D12SamplerDescriptorHeapImpl : public MTLD3D12Pageable<MTLD3D12Sample
   D3D12_DESCRIPTOR_HEAP_DESC desc_;
 
   std::vector<Rc<Sampler>> samplers_;
+  // Guards the references in samplers_: two rings may write or copy the same descriptor at once.
+  dxmt::mutex samplers_mutex_;
 
   Rc<Buffer> buffer_;
   SamplerGPUStorage *mapped_argument_buffer_ = nullptr;
   uint64_t argument_buffer_gpu_address_ = 0;
+  D3D12_CPU_DESCRIPTOR_HANDLE start_{};
+
+  bool
+  InRange(UINT Index, UINT Count) const {
+    return Index <= samplers_.size() && Count <= samplers_.size() - Index;
+  }
 
 public:
   MTLD3D12SamplerDescriptorHeapImpl(MTLD3D12Device *pDevice) :
@@ -495,15 +648,22 @@ public:
       // FIXME: is residency required for descriptor heap? Should be the case for Metal 4
       device_->RegisterResidencyAndVA(buffer_->current());
     } else {
-      mapped_argument_buffer_ =
-          reinterpret_cast<SamplerGPUStorage *>(malloc(samplers_.size() * sizeof(SamplerGPUStorage)));
+      mapped_argument_buffer_ = reinterpret_cast<SamplerGPUStorage *>(
+          calloc(std::max<size_t>(samplers_.size(), 1), sizeof(SamplerGPUStorage))
+      );
+      if (!mapped_argument_buffer_)
+        return E_OUTOFMEMORY;
     }
 
+    start_ = device_->GetDescriptorHeapTable().Register(this, desc_.Type, desc_.NumDescriptors);
+    if (!start_.ptr)
+      return E_OUTOFMEMORY;
     return S_OK;
   };
 
   ~MTLD3D12SamplerDescriptorHeapImpl() {
-     if (buffer_) {
+    device_->GetDescriptorHeapTable().Unregister(start_);
+    if (buffer_) {
       device_->UnregisterResidencyAndVA(buffer_->current());
     } else {
       free(mapped_argument_buffer_);
@@ -539,7 +699,7 @@ public:
 
   virtual D3D12_CPU_DESCRIPTOR_HANDLE *STDMETHODCALLTYPE
   GetCPUDescriptorHandleForHeapStart(D3D12_CPU_DESCRIPTOR_HANDLE *__ret) {
-    *__ret = GetSamplerDescriptor(this, 0);
+    *__ret = start_;
     return __ret;
   }
 
@@ -561,7 +721,10 @@ public:
     PopulateWMTSamplerInfo(device_->GetMTLDevice(), info, *pDesc);
     auto sampler = Sampler::createSampler(device_->GetMTLDevice(), info, pDesc->MipLODBias);
 
-    samplers_[Index] = sampler;
+    {
+      std::lock_guard<dxmt::mutex> lock(samplers_mutex_);
+      samplers_[Index] = sampler;
+    }
     if (mapped_argument_buffer_) {
       auto &gpu_storage = mapped_argument_buffer_[Index];
       gpu_storage.sampler = sampler->sampler_state_handle;
@@ -574,10 +737,21 @@ public:
 
   virtual void
   CopyDescriptors(UINT From, MTLD3D12SamplerDescriptorHeap *pHeapTo, UINT DescriptorTo, UINT CopyCount) {
-    for (unsigned i = 0; i < CopyCount; i++) {
-      static_cast<MTLD3D12SamplerDescriptorHeapImpl *>(pHeapTo)->samplers_[DescriptorTo + i] = samplers_[From + i];
-      static_cast<MTLD3D12SamplerDescriptorHeapImpl *>(pHeapTo)->mapped_argument_buffer_[DescriptorTo + i] =
-          mapped_argument_buffer_[From + i];
+    auto to = static_cast<MTLD3D12SamplerDescriptorHeapImpl *>(pHeapTo);
+    if (!InRange(From, CopyCount) || !to->InRange(DescriptorTo, CopyCount))
+      return;
+    auto copy = [&] {
+      for (unsigned i = 0; i < CopyCount; i++) {
+        to->samplers_[DescriptorTo + i] = samplers_[From + i];
+        to->mapped_argument_buffer_[DescriptorTo + i] = mapped_argument_buffer_[From + i];
+      }
+    };
+    if (to == this) {
+      std::lock_guard<dxmt::mutex> lock(samplers_mutex_);
+      copy();
+    } else {
+      std::scoped_lock lock(samplers_mutex_, to->samplers_mutex_);
+      copy();
     }
   }
 };
@@ -589,7 +763,7 @@ CreateDescriptorHeap(
   InitReturnPtr(ppDescriptorHeap);
   if (!pDesc)
     return E_INVALIDARG;
-  if (pDesc->NumDescriptors > 0xFFFFF) {
+  if (pDesc->NumDescriptors > DescriptorHeapTable::kMaxDescriptors) {
     ERR("CreateDescriptorHeap: NumDescriptors is too large");
     return E_INVALIDARG;
   }

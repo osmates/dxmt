@@ -21,6 +21,7 @@
 #include "d3d12_pageable.hpp"
 #include "dxmt_command_clear.hpp"
 #include "dxmt_ring_bump_allocator.hpp"
+#include <deque>
 
 namespace dxmt {
 
@@ -90,16 +91,28 @@ class MTLD3D12CommandAllocatorImpl : public MTLD3D12Pageable<MTLD3D12CommandAllo
   void *cpu_heap_ = nullptr;
   size_t cpu_heap_offset_;
 
+  // Metal owns the memory, so a command buffer still in flight keeps it after a reset or release.
   WMT::Reference<WMT::Buffer> gpu_heap_buffer_;
   void *gpu_heap_ = nullptr;
   size_t gpu_heap_offset_;
   uint64_t gpu_heap_buffer_address_;
+  // What an allocation past the end of the GPU heap writes to; the list recording it fails to close.
+  std::unique_ptr<char[]> gpu_heap_overflow_;
+  bool gpu_heap_overflowed_ = false;
+
+  // Recorded commands name Metal objects by handle. Holding them until Reset keeps a guest that releases the D3D12
+  // object before ExecuteCommandLists from leaving a handle to a freed object.
+  std::vector<WMT::Reference<WMT::Object>> retained_;
+  std::vector<Rc<Texture>> retained_textures_;
+  std::vector<Rc<Buffer>> retained_buffers_;
+  uint64_t generation_ = 0;
 
   EncoderData *encoder_last;
   EncoderData *encoder_current;
   size_t encoder_count_;
 
-  small_vector<EncoderData, 64> encoder_lists_;
+  // A list keeps a pointer to its head, so recording another list must not move it.
+  std::deque<EncoderData> encoder_lists_;
 
   small_vector<WMT::Reference<WMT::IndirectCommandBuffer>, 4> icb_;
 
@@ -113,10 +126,11 @@ public:
   MTLD3D12CommandAllocatorImpl(MTLD3D12Device *pDevice, D3D12_COMMAND_LIST_TYPE Type);
 
   ~MTLD3D12CommandAllocatorImpl() {
+    for (auto ptr : spilled_cpu_heap_)
+      free(ptr);
     free(cpu_heap_);
     cpu_heap_ = nullptr;
     gpu_heap_buffer_ = {};
-    free(gpu_heap_);
     gpu_heap_ = nullptr;
   }
 
@@ -146,10 +160,12 @@ public:
   }
 
   HRESULT
-  StartRecord(EncoderData **pStartEncoder) {
+  StartRecord(EncoderData **pStartEncoder, uint64_t *pGeneration) {
     if (encoder_last)
       return E_INVALIDARG;
     *pStartEncoder = encoder_last = &encoder_lists_.emplace_back(EncoderType::Null, nullptr);
+    *pGeneration = generation_;
+    gpu_heap_overflowed_ = false;
     return S_OK;
   }
 
@@ -161,12 +177,43 @@ public:
     encoder_last = nullptr;
     *pEncoderCount = encoder_count_;
     encoder_count_ = 0;
+    if (gpu_heap_overflowed_) {
+      ERR("D3D12CommandList::Close(): the list needs more than ", kGPUHeapSize, " bytes of arguments, refused");
+      return E_OUTOFMEMORY;
+    }
     return S_OK;
+  }
+
+  uint64_t
+  Generation() const {
+    return generation_;
+  }
+
+  void
+  Retain(WMT::Object Object) {
+    if (Object.handle)
+      retained_.emplace_back(Object);
+  }
+
+  void
+  Retain(const Rc<Texture> &Texture) {
+    if (Texture)
+      retained_textures_.push_back(Texture);
+  }
+
+  void
+  Retain(const Rc<Buffer> &Buffer) {
+    if (Buffer)
+      retained_buffers_.push_back(Buffer);
   }
 
   void *
   AllocateCPUHeap(size_t Length, size_t Alignment) {
-    assert(Length < kCPUHeapSize);
+    if (unlikely(Length + Alignment >= kCPUHeapSize)) {
+      auto block = aligned_alloc(std::max<size_t>(Alignment, 16), align(Length, std::max<size_t>(Alignment, 16)));
+      spilled_cpu_heap_.push_back(block);
+      return block;
+    }
     for (;;) {
       std::size_t adjustment = align_forward_adjustment((void *)cpu_heap_offset_, Alignment);
       auto aligned = cpu_heap_offset_ + adjustment;
@@ -244,14 +291,22 @@ public:
     return *storage;
   }
 
+  // Callers keep Length at or below kGPUHeapSize; past the free space the caller writes to scratch.
   std::tuple<void *, size_t>
   AllocateGPUHeap(size_t Length, size_t Alignment) {
     if (!Length)
       return {nullptr, 0};
+    if (unlikely(Length > kGPUHeapSize))
+      abort();
     std::size_t adjustment = align_forward_adjustment((void *)gpu_heap_offset_, Alignment);
     auto aligned = gpu_heap_offset_ + adjustment;
+    if (unlikely(aligned > kGPUHeapSize - Length)) {
+      gpu_heap_overflowed_ = true;
+      if (!gpu_heap_overflow_)
+        gpu_heap_overflow_ = std::make_unique<char[]>(kGPUHeapSize);
+      return {gpu_heap_overflow_.get(), 0};
+    }
     gpu_heap_offset_ = aligned + Length;
-    assert(gpu_heap_offset_ < kGPUHeapSize);
     return {ptr_add(gpu_heap_, aligned), aligned};
   }
 

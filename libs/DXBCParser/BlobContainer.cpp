@@ -51,7 +51,7 @@ HRESULT CDXBCParser::ReadDXBC( const void* pContainer, UINT ContainerSizeInBytes
     }
     UINT OffsetOfCurrentSegmentEnd = (UINT)((BYTE*)pIndex - (const BYTE*)pContainer + sizeof( UINT ) * pHeader->BlobCount - 1);
     // Is the entire index within the container?
-    if (OffsetOfCurrentSegmentEnd > ContainerSizeInBytes)
+    if (OffsetOfCurrentSegmentEnd >= ContainerSizeInBytes)
     {
         return E_FAIL;
     }
@@ -75,7 +75,7 @@ HRESULT CDXBCParser::ReadDXBC( const void* pContainer, UINT ContainerSizeInBytes
             return E_FAIL; // overflow because of bad pBlobHeader->BlobSize value
         }
         OffsetOfCurrentSegmentEnd = pIndex[b] + sizeof( DXBCBlobHeader ) + pBlobHeader->BlobSize - 1;
-        if (OffsetOfCurrentSegmentEnd > ContainerSizeInBytes)
+        if (OffsetOfCurrentSegmentEnd >= ContainerSizeInBytes)
         {
             return E_FAIL;
         }

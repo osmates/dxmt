@@ -75,7 +75,8 @@ public:
 
     if (pHeap) {
       auto size_and_align = device_->GetMTLDevice().heapBufferSizeAndAlign(desc_.Width, {});
-      if (size_and_align.size + Offset > pHeap->GetDesc().SizeInBytes)
+      auto heap_size = pHeap->GetDesc().SizeInBytes;
+      if (Offset > heap_size || size_and_align.size > heap_size - Offset)
         return E_INVALIDARG;
     }
 
@@ -189,7 +190,9 @@ public:
     if (ViewDesc.ViewDimension != D3D12_SRV_DIMENSION_BUFFER)
       return E_INVALIDARG;
 
-    auto [Heap, Index] = GetShaderVisibleDescriptorHeap(device_, Descriptor);
+    auto [lock, Heap, Index] = LockShaderVisibleDescriptor(device_, Descriptor, "D3D12Buffer::CreateShaderResourceView");
+    if (!Heap)
+      return E_INVALIDARG;
     BufferSlice Slice;
 
     if (ViewDesc.Format == DXGI_FORMAT_UNKNOWN || ViewDesc.Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW) {
@@ -244,7 +247,9 @@ public:
     if (ViewDesc.ViewDimension != D3D12_UAV_DIMENSION_BUFFER)
       return E_INVALIDARG;
 
-    auto [Heap, Index] = GetShaderVisibleDescriptorHeap(device_, Descriptor);
+    auto [lock, Heap, Index] = LockShaderVisibleDescriptor(device_, Descriptor, "D3D12Buffer::CreateUnorderedAccessView");
+    if (!Heap)
+      return E_INVALIDARG;
     BufferSlice Slice;
 
     if (ViewDesc.Format == DXGI_FORMAT_UNKNOWN || ViewDesc.Buffer.Flags & D3D12_BUFFER_UAV_FLAG_RAW) {

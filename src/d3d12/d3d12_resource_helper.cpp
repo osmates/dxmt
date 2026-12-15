@@ -465,6 +465,34 @@ DecomposeSubresource(
   return MipLevels;
 }
 
+UINT
+GetSubresourceCount(const D3D12_RESOURCE_DESC &Desc) {
+  if (Desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
+    return 1;
+  UINT PlaneCount = 1;
+  switch (Desc.Format) {
+  case DXGI_FORMAT_R32G8X24_TYPELESS:
+  case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
+  case DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS:
+  case DXGI_FORMAT_X32_TYPELESS_G8X24_UINT:
+  case DXGI_FORMAT_R24G8_TYPELESS:
+  case DXGI_FORMAT_D24_UNORM_S8_UINT:
+  case DXGI_FORMAT_R24_UNORM_X8_TYPELESS:
+  case DXGI_FORMAT_X24_TYPELESS_G8_UINT:
+  case DXGI_FORMAT_NV12:
+  case DXGI_FORMAT_P010:
+  case DXGI_FORMAT_P016:
+  case DXGI_FORMAT_NV11:
+  case DXGI_FORMAT_420_OPAQUE:
+    PlaneCount = 2;
+    break;
+  default:
+    break;
+  }
+  UINT ArraySize = Desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? 1 : Desc.DepthOrArraySize;
+  return DecomposeSubresource(Desc) * ArraySize * PlaneCount;
+}
+
 bool
 IsD3D12BoxInBounds(D3D12_BOX &box, D3D12_BOX &bounds) {
   if (box.left < bounds.left)

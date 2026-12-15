@@ -20,60 +20,70 @@
 #include "d3d12.h"
 #include "dxmt_buffer.hpp"
 #include "dxmt_texture.hpp"
+#include "thread.hpp"
+#include <atomic>
 #include <cstdint>
-
-#if UINTPTR_MAX == 0xffffffffffffffffULL
-#define DXMT_USE_EMBEDDED_HEAP_POINTER
-#endif
+#include <deque>
+#include <mutex>
+#include <shared_mutex>
+#include <vector>
 
 namespace dxmt {
 
-struct EMBEDDED_DESCRIPTOR_HANDLE {
-#ifndef DXMT_USE_EMBEDDED_HEAP_POINTER
-  SIZE_T Tag        : 5;
-  SIZE_T Descriptor : 20;
-  SIZE_T Heap       : 7;
-#else
-  SIZE_T Tag        : 5;
-  SIZE_T Descriptor : 20;
-  SIZE_T Heap       : 39;
-
-  // assume pointer is 8-byte aligned, providing 3 free bits
-  template <typename T>
-  T *
-  extract() {
-    return reinterpret_cast<T *>((Heap << 8) | (Tag << 3));
-  }
-
-  EMBEDDED_DESCRIPTOR_HANDLE(const void *heap, SIZE_T index) {
-    Heap = (SIZE_T)heap >> 8;
-    Tag = (SIZE_T)heap >> 3;
-    Descriptor = index;
-  }
-#endif
-
-  EMBEDDED_DESCRIPTOR_HANDLE(D3D12_CPU_DESCRIPTOR_HANDLE Handle) {
-    union {
-      D3D12_CPU_DESCRIPTOR_HANDLE d3d12;
-      EMBEDDED_DESCRIPTOR_HANDLE impl;
-    } _;
-    _.d3d12 = Handle;
-    *this = _.impl;
-  }
-
-  operator D3D12_CPU_DESCRIPTOR_HANDLE() const {
-    union {
-      D3D12_CPU_DESCRIPTOR_HANDLE d3d12;
-      EMBEDDED_DESCRIPTOR_HANDLE impl;
-    } _;
-    _.impl = *this;
-    return _.d3d12;
-  };
-
-  EMBEDDED_DESCRIPTOR_HANDLE() = default;
+enum class DescriptorHeapClass : uint8_t {
+  ShaderVisible,
+  Sampler,
+  RenderTarget,
 };
 
-static_assert(sizeof(EMBEDDED_DESCRIPTOR_HANDLE) == sizeof(D3D12_CPU_DESCRIPTOR_HANDLE));
+// A CPU descriptor handle is [tag:5][index:20][generation:19][slot:20], low bit first. The guest steps it
+// by kIncrement and sends it back, so every field is checked against the live heap in `slot` before use;
+// the generation sits right above the index so an index carried past its field never names a live heap.
+class DescriptorHeapTable {
+public:
+  static constexpr unsigned kTagBits = 5;
+  static constexpr unsigned kIndexBits = 20;
+  static constexpr unsigned kGenerationBits = 19;
+  static constexpr unsigned kSlotBits = 64 - kTagBits - kIndexBits - kGenerationBits;
+  static constexpr UINT kIncrement = 1u << kTagBits;
+  static constexpr UINT kMaxDescriptors = (1u << kIndexBits) - 1;
+
+  DescriptorHeapTable() = default;
+  DescriptorHeapTable(const DescriptorHeapTable &) = delete;
+  DescriptorHeapTable &operator=(const DescriptorHeapTable &) = delete;
+
+  // Returns the handle of descriptor 0, or a null handle when every slot is taken.
+  D3D12_CPU_DESCRIPTOR_HANDLE Register(ID3D12DescriptorHeap *pHeap, D3D12_DESCRIPTOR_HEAP_TYPE Type, UINT NumDescriptors);
+
+  // Waits for every reader holding Lock() to finish.
+  void Unregister(D3D12_CPU_DESCRIPTOR_HANDLE Start);
+
+  // Resolve() and every use of the heap it returns happen under this lock. Take it once per call:
+  // a second shared lock on the same thread deadlocks against a waiting Unregister().
+  std::shared_lock<shared_mutex>
+  Lock() const {
+    return std::shared_lock<shared_mutex>(mutex_);
+  }
+
+  ID3D12DescriptorHeap *Resolve(
+      D3D12_CPU_DESCRIPTOR_HANDLE Handle, DescriptorHeapClass Class, UINT Count, UINT *pIndex, const char *pCaller
+  ) const;
+
+  void Refuse(const char *pCaller, const char *pReason, SIZE_T Handle) const;
+
+private:
+  struct Entry {
+    ID3D12DescriptorHeap *heap = nullptr;
+    uint32_t generation = 1;
+    uint32_t size = 0;
+    D3D12_DESCRIPTOR_HEAP_TYPE type{};
+  };
+
+  mutable shared_mutex mutex_;
+  std::vector<Entry> entries_;
+  std::deque<uint32_t> free_slots_;
+  mutable std::atomic<uint64_t> refusals_{0};
+};
 
 enum class ShaderVisibleDescriptorType {
   Null,
@@ -86,21 +96,6 @@ enum class ShaderVisibleDescriptorType {
   SRVBuffer,
 };
 
-struct SRVTextureCPUStorage {
-  Texture *texture = nullptr;
-  TextureViewKey view{};
-};
-
-using UAVTextureCPUStorage = SRVTextureCPUStorage;
-
-struct UAVTexelBufferCPUStorage {
-  Buffer *buffer = nullptr;
-  BufferViewKey view{};
-  BufferSlice slice{};
-};
-
-using SRVTexelBufferCPUStorage = UAVTexelBufferCPUStorage;
-
 // rows, SizeInBytes' whole 16-byte rows, is what the converter bounds a table CBV's reads by.
 struct CBVCommonStorage {
   uint64_t address = 0;
@@ -108,26 +103,14 @@ struct CBVCommonStorage {
   uint32_t rows = 0;
 };
 
-struct UAVBufferCPUStorage {
-  Buffer *buffer = nullptr;
-  BufferSlice slice{};
-};
-
-using SRVBufferCPUStorage = UAVBufferCPUStorage;
-
+// Only ClearUnorderedAccessView* reads a descriptor back on the CPU, so only UAVs keep their resource alive.
 struct ShaderVisibleDescriptorCPUStorage {
-  ShaderVisibleDescriptorType type;
-  union {
-    SRVTextureCPUStorage SRVTexture;
-    CBVCommonStorage ConstantBuffer;
-    UAVTextureCPUStorage UAVTexture;
-    UAVTexelBufferCPUStorage UAVTexelBuffer;
-    UAVBufferCPUStorage UAVBuffer;
-    SRVTexelBufferCPUStorage SRVTexelBuffer;
-    SRVBufferCPUStorage SRVBuffer;
-  };
-
-  ShaderVisibleDescriptorCPUStorage() : type(ShaderVisibleDescriptorType::Null) {}
+  ShaderVisibleDescriptorType type = ShaderVisibleDescriptorType::Null;
+  Rc<Texture> texture;
+  Rc<Buffer> buffer;
+  TextureViewKey texture_view{};
+  BufferViewKey buffer_view{};
+  BufferSlice slice{};
 };
 
 class MTLD3D12DescriptorHeap : public ID3D12DescriptorHeap {
@@ -153,7 +136,7 @@ public:
 
   virtual HRESULT AddUnorderedAccessView(UINT Index, D3D12_UNORDERED_ACCESS_VIEW_DESC const *pDesc) = 0;
 
-  virtual ShaderVisibleDescriptorCPUStorage const &GetDescriptor(UINT Index) = 0;
+  virtual ShaderVisibleDescriptorCPUStorage GetDescriptor(UINT Index) = 0;
 
   virtual void CopyDescriptors(UINT From, MTLD3D12DescriptorHeap *pHeapTo, UINT DescriptorTo, UINT CopyCount) = 0;
 };
@@ -166,13 +149,13 @@ public:
 };
 
 struct MTL_RENDER_TARGET_DESC {
-  Texture *Texture;
-  TextureViewKey View;
-  UINT Width;
-  UINT Height;
-  UINT DepthPlane;
-  UINT RenderTargetArrayLength;
-  UINT Flags;
+  Rc<dxmt::Texture> Texture;
+  TextureViewKey View{};
+  UINT Width = 0;
+  UINT Height = 0;
+  UINT DepthPlane = 0;
+  UINT RenderTargetArrayLength = 0;
+  UINT Flags = 0;
 };
 
 class MTLD3D12RenderTargetDescriptorHeap : public ID3D12DescriptorHeap {

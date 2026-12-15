@@ -25,6 +25,7 @@
 #include <memory>
 #include "d3d11_4.h"
 #include "util_win32_compat.h"
+#include "DXBCParser/BlobContainer.h"
 
 namespace dxmt {
 
@@ -212,6 +213,15 @@ public:
     return static_cast<D3D11ResourceCommon *>(pResource)->CreateDepthStencilView(pDesc, ppDepthStencilView);
   }
 
+  // The container parsers trust the container's own size field, so hold it to the bytes the caller passed.
+  static bool ContainerWithin(const void *pBytecode, SIZE_T BytecodeLength) {
+    if (!pBytecode || BytecodeLength < sizeof(microsoft::DXBCHeader))
+      return false;
+    auto header = static_cast<const microsoft::DXBCHeader *>(pBytecode);
+    return header->DXBCHeaderFourCC == microsoft::DXBC_FOURCC_NAME &&
+           header->ContainerSizeInBytes <= BytecodeLength;
+  }
+
   HRESULT STDMETHODCALLTYPE CreateInputLayout(
       const D3D11_INPUT_ELEMENT_DESC *pInputElementDescs, UINT NumElements,
       const void *pShaderBytecodeWithInputSignature, SIZE_T BytecodeLength,
@@ -220,7 +230,10 @@ public:
 
     if (!pInputElementDescs)
       return E_INVALIDARG;
-    if (!pShaderBytecodeWithInputSignature)
+    if (!ContainerWithin(pShaderBytecodeWithInputSignature, BytecodeLength))
+      return E_INVALIDARG;
+    // D3D11_IA_VERTEX_INPUT_STRUCTURE_ELEMENT_COUNT
+    if (NumElements > 32)
       return E_INVALIDARG;
 
     // TODO: must get shader reflection info
@@ -271,11 +284,13 @@ public:
     if (pClassLinkage != nullptr)
       WARN("Class linkage not supported");
 
+    if (NumEntries > D3D11_SO_STREAM_COUNT * D3D11_SO_OUTPUT_COMPONENT_COUNT ||
+        NumStrides > D3D11_SO_BUFFER_SLOT_COUNT ||
+        (NumEntries && !pSODeclaration) || (NumStrides && !pBufferStrides))
+      return E_INVALIDARG;
+
     if (NumEntries > 0 && RasterizedStream == D3D11_SO_NO_RASTERIZED_STREAM &&
-        ((char *)pShaderBytecode)[0] == 'D' &&
-        ((char *)pShaderBytecode)[1] == 'X' &&
-        ((char *)pShaderBytecode)[2] == 'B' &&
-        ((char *)pShaderBytecode)[3] == 'C') {
+        ContainerWithin(pShaderBytecode, BytecodeLength)) {
       // FIXME: ensure the input shader is a vertex shader
       WARN("Emulate stream output");
 

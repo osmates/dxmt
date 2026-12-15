@@ -48,6 +48,9 @@ public:
   EncoderData *entry;
   size_t encoder_count;
   size_t visibility_result_count;
+
+  // Closed without error, and its allocator not reset since it was recorded.
+  virtual bool IsExecutable() = 0;
 };
 
 class MTLD3D12CommandAllocator : public ID3D12CommandAllocator {
@@ -117,6 +120,8 @@ public:
   uint32_t UploadQwords;
   uint32_t ParameterSlots;
   uint32_t const *SlotQwordOffsets;
+  // How many 32-bit values each slot holds: Num32BitValues for root constants, 2 for the rest.
+  uint32_t const *SlotDwordCounts;
 
   size_t NumStaticSamplers;
   uint64_t const *EncodedStaticSamplers;
@@ -201,11 +206,14 @@ public:
 
   virtual HRESULT UnregisterResidencyAndVA(BufferAllocation *allocation) = 0;
 
-  virtual BufferAllocation *LookupBufferByVA(D3D12_GPU_VIRTUAL_ADDRESS VA, uint64_t *pOffset) = 0;
+  // The buffer holding VA, retained, or a null one when no buffer does.
+  virtual WMT::Reference<WMT::Buffer> LookupBufferByVA(D3D12_GPU_VIRTUAL_ADDRESS VA, uint64_t *pOffset) = 0;
 
   virtual InternalCommandLibrary& GetLib() = 0;
 
   virtual FormatCapability GetMTLPixelFormatCapability(WMTPixelFormat Format) = 0;
+
+  virtual DescriptorHeapTable &GetDescriptorHeapTable() = 0;
 
   EventListener event_listener;
 
@@ -298,68 +306,38 @@ void PopulateWMTSamplerInfo(WMT::Device Device, WMTSamplerInfo &InfoOut, D3D12_S
 
 void PopulateWMTSamplerInfo(WMT::Device Device, WMTSamplerInfo &InfoOut, D3D12_SAMPLER_DESC const &Desc);
 
-inline std::tuple<MTLD3D12RenderTargetDescriptorHeap *, UINT>
-GetRenderTargetHeap(MTLD3D12Device *pDevice, D3D12_CPU_DESCRIPTOR_HANDLE Handle) {
-#ifdef DXMT_USE_EMBEDDED_HEAP_POINTER
-  EMBEDDED_DESCRIPTOR_HANDLE impl(Handle);
-  return {impl.extract<MTLD3D12RenderTargetDescriptorHeap>(), (UINT)impl.Descriptor};
-#else
-  IMPLEMENT_ME
-  return {};
-#endif
+// The heap stays valid while `lock` is held; a refused handle leaves `heap` null.
+template <typename T> struct LockedDescriptorHeap {
+  std::shared_lock<shared_mutex> lock;
+  T *heap = nullptr;
+  UINT index = 0;
+};
+
+template <typename T, DescriptorHeapClass Class>
+LockedDescriptorHeap<T>
+LockDescriptor(MTLD3D12Device *pDevice, D3D12_CPU_DESCRIPTOR_HANDLE Handle, const char *pCaller) {
+  auto &table = pDevice->GetDescriptorHeapTable();
+  LockedDescriptorHeap<T> ret{table.Lock()};
+  if (auto heap = table.Resolve(Handle, Class, 1, &ret.index, pCaller))
+    ret.heap = static_cast<T *>(heap);
+  return ret;
 }
 
-inline D3D12_CPU_DESCRIPTOR_HANDLE
-GetRenderTargetDescriptor(MTLD3D12RenderTargetDescriptorHeap *pHeap, UINT Index) {
-#ifdef DXMT_USE_EMBEDDED_HEAP_POINTER
-  return EMBEDDED_DESCRIPTOR_HANDLE(pHeap, Index);
-#else
-  IMPLEMENT_ME
-  return {};
-#endif
+inline LockedDescriptorHeap<MTLD3D12DescriptorHeap>
+LockShaderVisibleDescriptor(MTLD3D12Device *pDevice, D3D12_CPU_DESCRIPTOR_HANDLE Handle, const char *pCaller) {
+  return LockDescriptor<MTLD3D12DescriptorHeap, DescriptorHeapClass::ShaderVisible>(pDevice, Handle, pCaller);
 }
 
-inline std::tuple<MTLD3D12DescriptorHeap *, UINT>
-GetShaderVisibleDescriptorHeap(MTLD3D12Device *pDevice, D3D12_CPU_DESCRIPTOR_HANDLE Handle) {
-#ifdef DXMT_USE_EMBEDDED_HEAP_POINTER
-  EMBEDDED_DESCRIPTOR_HANDLE impl(Handle);
-  return {impl.extract<MTLD3D12DescriptorHeap>(), (UINT)impl.Descriptor};
-#else
-  IMPLEMENT_ME
-  return {};
-#endif
+inline LockedDescriptorHeap<MTLD3D12SamplerDescriptorHeap>
+LockSamplerDescriptor(MTLD3D12Device *pDevice, D3D12_CPU_DESCRIPTOR_HANDLE Handle, const char *pCaller) {
+  return LockDescriptor<MTLD3D12SamplerDescriptorHeap, DescriptorHeapClass::Sampler>(pDevice, Handle, pCaller);
 }
 
-inline D3D12_CPU_DESCRIPTOR_HANDLE
-GetShaderVisibleDescriptor(MTLD3D12DescriptorHeap *pHeap, UINT Index) {
-#ifdef DXMT_USE_EMBEDDED_HEAP_POINTER
-  return EMBEDDED_DESCRIPTOR_HANDLE(pHeap, Index);
-#else
-  IMPLEMENT_ME
-  return {};
-#endif
-  //
-}
-
-inline std::tuple<MTLD3D12SamplerDescriptorHeap *, UINT>
-GetSamplerDescriptorHeap(MTLD3D12Device *pDevice, D3D12_CPU_DESCRIPTOR_HANDLE Handle) {
-#ifdef DXMT_USE_EMBEDDED_HEAP_POINTER
-  EMBEDDED_DESCRIPTOR_HANDLE impl(Handle);
-  return {impl.extract<MTLD3D12SamplerDescriptorHeap>(), (UINT)impl.Descriptor};
-#else
-  IMPLEMENT_ME
-  return {};
-#endif
-}
-
-inline D3D12_CPU_DESCRIPTOR_HANDLE
-GetSamplerDescriptor(MTLD3D12SamplerDescriptorHeap *pHeap, UINT Index) {
-#ifdef DXMT_USE_EMBEDDED_HEAP_POINTER
-  return EMBEDDED_DESCRIPTOR_HANDLE(pHeap, Index);
-#else
-  IMPLEMENT_ME
-  return {};
-#endif
+inline LockedDescriptorHeap<MTLD3D12RenderTargetDescriptorHeap>
+LockRenderTargetDescriptor(MTLD3D12Device *pDevice, D3D12_CPU_DESCRIPTOR_HANDLE Handle, const char *pCaller) {
+  return LockDescriptor<MTLD3D12RenderTargetDescriptorHeap, DescriptorHeapClass::RenderTarget>(
+      pDevice, Handle, pCaller
+  );
 }
 
 template <typename VIEW_DESC>
@@ -381,6 +359,9 @@ UINT DecomposeSubresource(
 );
 
 bool IsCpuVisibleHeap(const D3D12_HEAP_PROPERTIES *pHeapProps);
+
+// Mips times array slices times planes.
+UINT GetSubresourceCount(const D3D12_RESOURCE_DESC &Desc);
 
 bool IsD3D12BoxInBounds(D3D12_BOX &box, D3D12_BOX &bounds);
 
