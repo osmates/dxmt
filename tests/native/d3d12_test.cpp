@@ -4288,6 +4288,101 @@ static ID3D12Resource *make_texture_array(ID3D12Device *device, UINT width, UINT
   return texture;
 }
 
+// Eight threads that make views of one texture and one buffer, write them to descriptors and record clears through
+// them, each level of each slice cleared by one thread.
+static void test_views_from_threads(ID3D12Device *device) {
+  const char *T = "views_from_threads";
+  constexpr UINT kThreads = 8, kSlices = 16, kMips = 4, kViews = kSlices * kMips, kRounds = 40;
+  const DXGI_FORMAT formats[] = {
+      DXGI_FORMAT_R32_UINT,       DXGI_FORMAT_R32_SINT,     DXGI_FORMAT_R32_FLOAT,    DXGI_FORMAT_R8G8B8A8_UNORM,
+      DXGI_FORMAT_R8G8B8A8_UINT,  DXGI_FORMAT_R8G8B8A8_SINT, DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R16G16_UINT,
+      DXGI_FORMAT_R16G16_SINT,    DXGI_FORMAT_R16_UINT,     DXGI_FORMAT_R16_SINT,     DXGI_FORMAT_R16_FLOAT,
+      DXGI_FORMAT_R8_UINT,        DXGI_FORMAT_R8_SINT,      DXGI_FORMAT_R8_UNORM,     DXGI_FORMAT_R32G32_UINT,
+  };
+  constexpr UINT kFormats = sizeof(formats) / sizeof(*formats);
+  auto *srvs = make_heap(device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, kThreads * (kViews + kFormats), true);
+  auto *rtvs = make_heap(device, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, kThreads * kViews, false);
+  auto *back = make_buffer(device, D3D12_HEAP_TYPE_READBACK, kViews * 256);
+  CHECK(T, srvs && rtvs && back);
+  if (!srvs || !rtvs || !back)
+    return;
+  const UINT srv_step = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+  const UINT rtv_step = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+  UINT wrong = 0;
+  std::atomic<UINT> failed = 0;
+  for (UINT round = 0; round < kRounds; round++) {
+    auto *texture = make_texture_array(device, 16, 16, kSlices, kMips, 1, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+    auto *buffer = make_buffer(device, D3D12_HEAP_TYPE_DEFAULT, 4096);
+    std::atomic<UINT> ready = 0;
+    auto record = [&](UINT thread) {
+      OneList one(device);
+      ready++;
+      while (ready < kThreads)
+        std::this_thread::yield();
+      auto srv = srvs->GetCPUDescriptorHandleForHeapStart();
+      auto rtv = rtvs->GetCPUDescriptorHandleForHeapStart();
+      srv.ptr += (SIZE_T)srv_step * thread * (kViews + kFormats);
+      rtv.ptr += (SIZE_T)rtv_step * thread * kViews;
+      for (UINT i = 0; i < kViews; i++, srv.ptr += srv_step, rtv.ptr += rtv_step) {
+        D3D12_SHADER_RESOURCE_VIEW_DESC sd = {};
+        sd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        sd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+        sd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        sd.Texture2DArray = {i % kMips, 1, i / kMips, 1};
+        device->CreateShaderResourceView(texture, &sd, srv);
+        D3D12_RENDER_TARGET_VIEW_DESC rd = {};
+        rd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        rd.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DARRAY;
+        rd.Texture2DArray = {i % kMips, i / kMips, 1};
+        device->CreateRenderTargetView(texture, &rd, rtv);
+        const float color[4] = {(i + round) % 256 / 255.0f, 0, 0, 1};
+        if (one.ok() && i % kThreads == thread)
+          one.list->ClearRenderTargetView(rtv, color, 0, nullptr);
+      }
+      for (UINT i = 0; i < kFormats; i++, srv.ptr += srv_step) {
+        D3D12_SHADER_RESOURCE_VIEW_DESC sd = {};
+        sd.Format = formats[i];
+        sd.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+        sd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        sd.Buffer.NumElements = 256;
+        device->CreateShaderResourceView(buffer, &sd, srv);
+      }
+      failed += !one.ok() || !one.run();
+    };
+    std::vector<std::thread> threads;
+    for (UINT i = 0; i < kThreads; i++)
+      threads.emplace_back(record, i);
+    for (auto &thread : threads)
+      thread.join();
+
+    OneList one(device);
+    if (one.ok()) {
+      for (UINT i = 0; i < kViews; i++) {
+        D3D12_TEXTURE_COPY_LOCATION from = {texture, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX}, to = {back};
+        from.SubresourceIndex = i;
+        to.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        to.PlacedFootprint = {i * 256, {DXGI_FORMAT_R8G8B8A8_UNORM, 1, 1, 1, 256}};
+        const D3D12_BOX box = {0, 0, 0, 1, 1, 1};
+        one.list->CopyTextureRegion(&to, 0, 0, 0, &from, &box);
+      }
+      failed += !one.run();
+    }
+    UINT *words = nullptr;
+    if (SUCCEEDED(back->Map(0, nullptr, (void **)&words)) && words) {
+      for (UINT i = 0; i < kViews; i++)
+        wrong += words[i * 64] != (0xff000000 | (i + round) % 256);
+      back->Unmap(0, nullptr);
+    }
+    texture->Release();
+    buffer->Release();
+  }
+  printf("[INFO] %s: %u of %u levels wrong, %u lists failed\n", T, wrong, kRounds * kViews, failed.load());
+  CHECK(T, !wrong && !failed);
+  srvs->Release();
+  rtvs->Release();
+  back->Release();
+}
+
 // Views Metal cannot make of a 64x32 texture of 3 levels and 4 slices: levels
 // or slices past its end, none of them, a 3D or cube type. Each is left null
 // and a view inside it still clears.
@@ -5967,6 +6062,7 @@ static const IsolatedTest kIsolatedTests[] = {
     {"queue_commit_at_capacity", test_queue_commit_at_capacity},
     {"fence_signal_down_up", test_fence_signal_down_up},
     {"texture_view_ranges", test_texture_view_ranges},
+    {"views_from_threads", test_views_from_threads},
     {"resolve_refused", test_resolve_refused},
     {"unsupported_calls", test_unsupported_calls},
     {"bundle", test_bundle},

@@ -381,6 +381,8 @@ hands it to one:
   byte of a buffer, footprint or subresource are made, and past it, with
   offsets and pitches up to 2^64 and 2^32, change nothing. Occlusion queries
   on a heap of timestamps stay inside it;
+- eight threads make views of one texture and one buffer and record clears
+  through them, and every level of every slice ends with its own colour;
 - a pipeline without a root signature uses its shader's own, and one whose
   shader has none either isn't made; a root signature over 64 DWORDs is refused;
 - a descriptor never written in a CPU-only heap, copied to a shader-visible
