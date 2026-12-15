@@ -23,7 +23,7 @@ HRESULT DXBCGetOutputSignature(const void *pBlobContainer,
 HRESULT DXBCGetPatchConstantSignature(const void *pBlobContainer,
                                       CSignatureParser *pParserToUse,
                                       bool bForceStringReference = false);
-HRESULT DXBCGetRootSignature(const void *pBlobContainer,
+HRESULT DXBCGetRootSignature(const void *pBlobContainer, SIZE_T ContainerSize,
                                       const void **ppBlob, UINT *pByteSize);
 
 //=================================================================================================================================

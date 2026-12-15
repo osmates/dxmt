@@ -185,9 +185,13 @@ HRESULT DXBCGetPatchConstantSignature( const void* pBlobContainer, CSignaturePar
     return E_FAIL;
 }
 
-HRESULT DXBCGetRootSignature( const void *pBlobContainer, const void **ppBlob, UINT *pByteSize) {
+HRESULT DXBCGetRootSignature( const void *pBlobContainer, SIZE_T ContainerSize, const void **ppBlob, UINT *pByteSize) {
     CDXBCParser DXBCParser;
     HRESULT hr = S_OK;
+    if( !pBlobContainer || ContainerSize < sizeof( DXBCHeader ) || DXBCGetSizeAssumingValidPointer( pBlobContainer ) > ContainerSize )
+    {
+        return E_INVALIDARG;
+    }
     if( FAILED(hr = DXBCParser.ReadDXBCAssumingValidSize(pBlobContainer) ) )
     {
         assert(pBlobContainer);

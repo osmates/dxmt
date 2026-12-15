@@ -301,16 +301,6 @@ private:
   RootSignatureDeserializer impl_;
 };
 
-// DXBCGetRootSignature trusts the container's own size field, so hold it to the bytes the caller passed.
-static HRESULT
-GetRootSignaturePart(const void *pBytecode, SIZE_T BytecodeLength, const void **ppPart, UINT *pPartSize) {
-  if (!pBytecode || BytecodeLength < sizeof(microsoft::DXBCHeader))
-    return E_INVALIDARG;
-  if (static_cast<const microsoft::DXBCHeader *>(pBytecode)->ContainerSizeInBytes > BytecodeLength)
-    return E_INVALIDARG;
-  return microsoft::DXBCGetRootSignature(pBytecode, ppPart, pPartSize);
-}
-
 extern "C" HRESULT WINAPI
 D3D12CreateVersionedRootSignatureDeserializer(
     const void *pBytecode, SIZE_T DataSize, REFIID iid, void **ppDeserializer
@@ -319,7 +309,7 @@ D3D12CreateVersionedRootSignatureDeserializer(
 
   const void *pRawRootSig;
   UINT RawRootSigSize;
-  HRESULT hr = GetRootSignaturePart(pBytecode, DataSize, &pRawRootSig, &RawRootSigSize);
+  HRESULT hr = microsoft::DXBCGetRootSignature(pBytecode, DataSize, &pRawRootSig, &RawRootSigSize);
   if (FAILED(hr))
     return hr;
 
@@ -336,7 +326,7 @@ D3D12CreateRootSignatureDeserializer(const void *pBytecode, SIZE_T DataSize, REF
 
   const void *pRawRootSig;
   UINT RawRootSigSize;
-  HRESULT hr = GetRootSignaturePart(pBytecode, DataSize, &pRawRootSig, &RawRootSigSize);
+  HRESULT hr = microsoft::DXBCGetRootSignature(pBytecode, DataSize, &pRawRootSig, &RawRootSigSize);
   if (FAILED(hr))
     return hr;
 
@@ -410,7 +400,7 @@ public:
   Initialize() {
     const void *pRawRootSig;
     UINT RawRootSigSize;
-    HRESULT hr = GetRootSignaturePart(blob_.data(), blob_.size(), &pRawRootSig, &RawRootSigSize);
+    HRESULT hr = microsoft::DXBCGetRootSignature(blob_.data(), blob_.size(), &pRawRootSig, &RawRootSigSize);
     if (FAILED(hr))
       return hr;
 
