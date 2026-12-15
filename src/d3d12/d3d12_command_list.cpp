@@ -361,6 +361,7 @@ public:
     ResetState(pInitialPipelineState);
     encoder_count = 0;
     visibility_result_count = 0;
+    cmdlist_valid_ = true;
     return S_OK;
   }
 
@@ -429,8 +430,6 @@ public:
       return E_INVALIDARG;
     if (recording_)
       return E_FAIL; // still recording
-    if (!cmdlist_valid_)
-      return E_FAIL;
     return Initialize(pAllocator, pInitialState);
   };
 

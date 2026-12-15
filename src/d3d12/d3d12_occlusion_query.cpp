@@ -86,20 +86,22 @@ CommandListOcclusionQueryState::HasOutstandingQuery() {
 
 bool
 CommandListOcclusionQueryState::Flush(std::function<void(OcclusionQueryResolveInfo)> fn) {
-  std::erase_if(queries_, [fn = std::move(fn)](auto pair) {
-    auto &[heap, index] = pair.first;
-    auto &state = pair.second;
-    if (state.is_resolvable) {
-      OcclusionQueryResolveInfo InfoOut;
-      InfoOut.visibility_offset_start = state.offset_start;
-      InfoOut.visibility_offset_end = state.offset_end;
-      InfoOut.resolve_dst = heap->query_heap_address + index * sizeof(uint64_t) * 2;
-      fn(InfoOut);
-      return true;
+  bool all_ended = true;
+  for (auto &[key, state] : queries_) {
+    auto &[heap, index] = key;
+    if (!state.is_resolvable) {
+      all_ended = false;
+      continue;
     }
-    return false;
-  });
-  return queries_.size() == 0;
+    OcclusionQueryResolveInfo InfoOut;
+    InfoOut.visibility_offset_start = state.offset_start;
+    InfoOut.visibility_offset_end = state.offset_end;
+    InfoOut.resolve_dst = heap->query_heap_address + index * sizeof(uint64_t) * 2;
+    fn(InfoOut);
+  }
+  // The allocator keeps the heaps alive no longer than its next Reset.
+  queries_.clear();
+  return all_ended;
 }
 
 } // namespace dxmt
