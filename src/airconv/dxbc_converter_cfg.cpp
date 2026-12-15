@@ -153,13 +153,60 @@ calls_end(const FunctionEntries &entries, uint32_t func_id, int depth, std::unor
   return ends[func_id] = true;
 }
 
+// The converter has a value for these in some stages alone, and an input by vertex has one index more.
+static bool
+stage_has_operand(D3D10_SB_TOKENIZED_PROGRAM_TYPE stage, D3D10_SB_OPERAND_TYPE type, unsigned dimension) {
+  const bool hull = stage == D3D11_SB_HULL_SHADER, domain = stage == D3D11_SB_DOMAIN_SHADER,
+             geometry = stage == D3D10_SB_GEOMETRY_SHADER, pixel = stage == D3D10_SB_PIXEL_SHADER,
+             compute = stage == D3D11_SB_COMPUTE_SHADER;
+  switch (type) {
+  case D3D10_SB_OPERAND_TYPE_INPUT:
+    return dimension == 2 ? hull || geometry : stage == D3D10_SB_VERTEX_SHADER || pixel;
+  case D3D11_SB_OPERAND_TYPE_INPUT_CONTROL_POINT:
+  case D3D11_SB_OPERAND_TYPE_INPUT_PATCH_CONSTANT:
+    return hull || domain;
+  case D3D11_SB_OPERAND_TYPE_OUTPUT_CONTROL_POINT:
+  case D3D11_SB_OPERAND_TYPE_OUTPUT_CONTROL_POINT_ID:
+  case D3D11_SB_OPERAND_TYPE_INPUT_FORK_INSTANCE_ID:
+  case D3D11_SB_OPERAND_TYPE_INPUT_JOIN_INSTANCE_ID:
+    return hull;
+  case D3D11_SB_OPERAND_TYPE_INPUT_DOMAIN_POINT:
+    return domain;
+  case D3D10_SB_OPERAND_TYPE_INPUT_PRIMITIVEID:
+    return hull || domain || geometry;
+  case D3D11_SB_OPERAND_TYPE_INPUT_GS_INSTANCE_ID:
+    return geometry;
+  case D3D10_SB_OPERAND_TYPE_OUTPUT:
+    return !compute;
+  case D3D10_SB_OPERAND_TYPE_OUTPUT_DEPTH:
+  case D3D11_SB_OPERAND_TYPE_OUTPUT_DEPTH_GREATER_EQUAL:
+  case D3D11_SB_OPERAND_TYPE_OUTPUT_DEPTH_LESS_EQUAL:
+  case D3D10_SB_OPERAND_TYPE_OUTPUT_COVERAGE_MASK:
+  case D3D11_SB_OPERAND_TYPE_OUTPUT_STENCIL_REF:
+  case D3D11_SB_OPERAND_TYPE_INPUT_COVERAGE_MASK:
+    return pixel;
+  case D3D11_SB_OPERAND_TYPE_INPUT_THREAD_ID:
+  case D3D11_SB_OPERAND_TYPE_INPUT_THREAD_GROUP_ID:
+  case D3D11_SB_OPERAND_TYPE_INPUT_THREAD_ID_IN_GROUP:
+  case D3D11_SB_OPERAND_TYPE_INPUT_THREAD_ID_IN_GROUP_FLATTENED:
+    return compute;
+  default:
+    return true;
+  }
+}
+
 // The converter keeps an array for each of these, and only for the declared ones.
 static bool
-uses_declared_registers(const D3D10ShaderBinary::CInstruction &Inst, const ShaderInfo &shader_info, uint32_t phase) {
+uses_declared_registers(
+    const D3D10ShaderBinary::CInstruction &Inst, D3D10_SB_TOKENIZED_PROGRAM_TYPE stage, const ShaderInfo &shader_info,
+    uint32_t phase
+) {
   auto &indexable_temps = phase == ~0u ? shader_info.indexableTempRegisterCounts
                                        : shader_info.phases[phase].indexableTempRegisterCounts;
   for (unsigned i = 0; i < Inst.NumOperands(); i++) {
     auto &O = Inst.Operand(i);
+    if (!stage_has_operand(stage, O.OperandType(), O.OperandIndexDimension()))
+      return false;
     switch (O.OperandType()) {
     case D3D10_SB_OPERAND_TYPE_INDEXABLE_TEMP:
       if (!indexable_temps.contains(O.RegIndex(0)))
@@ -178,9 +225,11 @@ uses_declared_registers(const D3D10ShaderBinary::CInstruction &Inst, const Shade
     }
     for (unsigned dim = 0; dim < O.OperandIndexDimension(); dim++) {
       auto type = O.OperandIndexType(dim);
-      if ((type == D3D10_SB_OPERAND_INDEX_RELATIVE || type == D3D10_SB_OPERAND_INDEX_IMMEDIATE32_PLUS_RELATIVE) &&
-          O.OperandIndex(dim)->m_RelRegType == D3D10_SB_OPERAND_TYPE_INDEXABLE_TEMP &&
-          !indexable_temps.contains(O.OperandIndex(dim)->m_RelIndex))
+      if (type != D3D10_SB_OPERAND_INDEX_RELATIVE && type != D3D10_SB_OPERAND_INDEX_IMMEDIATE32_PLUS_RELATIVE)
+        continue;
+      auto *index = O.OperandIndex(dim);
+      if (!stage_has_operand(stage, index->m_RelRegType, 0) ||
+          (index->m_RelRegType == D3D10_SB_OPERAND_TYPE_INDEXABLE_TEMP && !indexable_temps.contains(index->m_RelIndex)))
         return false;
     }
   }
@@ -241,7 +290,8 @@ read_control_flow(
     Parser.ParseInstruction(&Inst);
     if (Parser.Malformed())
       return {};
-    if (Inst.m_OpClass != D3D10ShaderBinary::D3D10_SB_DCL_OP && !uses_declared_registers(Inst, shader_info, phase))
+    if (Inst.m_OpClass != D3D10ShaderBinary::D3D10_SB_DCL_OP &&
+        !uses_declared_registers(Inst, sm50_shader->shader_type, shader_info, phase))
       return {};
 
     switch (Inst.OpCode()) {

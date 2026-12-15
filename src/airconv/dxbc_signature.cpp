@@ -373,7 +373,7 @@ void handle_signature_ps(
     auto sig = findInputElement([=](Signature sig) { return (sig.reg() == reg) && ((sig.mask() & mask) != 0); });
     auto interpolation =
       to_air_interpolation(Inst.m_InputPSDeclSIV.InterpolationMode);
-    uint32_t assigned_index;
+    uint32_t assigned_index = ~0u;
     switch (siv) {
     case D3D10_SB_NAME_POSITION:
       // assert(
@@ -415,12 +415,14 @@ void handle_signature_ps(
       assert(0 && "Unexpected/unhandled input system value");
       break;
     }
+    max_input_register = std::max(reg + 1, max_input_register);
+    if (assigned_index == ~0u)
+      break;
     signature_handlers.push_back([=](SignatureContext &ctx) {
       ctx.prologue.Add([=](IOHelper &io) -> llvm::Error {
         return io.InitializeInput(assigned_index, reg, mask, siv == D3D10_SB_NAME_POSITION);
       });
     });
-    max_input_register = std::max(reg + 1, max_input_register);
     break;
   }
   case D3D10_SB_OPCODE_DCL_INPUT_PS_SGV: {
@@ -429,7 +431,7 @@ void handle_signature_ps(
     auto siv = Inst.m_InputPSDeclSIV.Name;
     [[maybe_unused]] auto interpolation =
       to_air_interpolation(Inst.m_InputPSDeclSGV.InterpolationMode);
-    uint32_t assigned_index;
+    uint32_t assigned_index = ~0u;
     switch (siv) {
     case microsoft::D3D10_SB_NAME_IS_FRONT_FACE:
       assert(interpolation == Interpolation::flat);
@@ -446,12 +448,14 @@ void handle_signature_ps(
       assert(0 && "Unexpected/unhandled input system value");
       break;
     }
+    max_input_register = std::max(reg + 1, max_input_register);
+    if (assigned_index == ~0u)
+      break;
     signature_handlers.push_back([=](SignatureContext &ctx) {
       ctx.prologue.Add([=](IOHelper &io) -> llvm::Error {
         return io.InitializeInput(assigned_index, reg, mask);
       });
     });
-    max_input_register = std::max(reg + 1, max_input_register);
     break;
   }
   case D3D10_SB_OPCODE_DCL_INPUT_PS: {

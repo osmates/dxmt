@@ -205,6 +205,9 @@ public:
 
   void
   StoreOperand(const DstOperand &DstOp, llvm::Value *Value, bool Saturate = false) {
+    // Metal has no such operation.
+    if (!Value)
+      return;
     std::visit(
         [=, this](auto &DstOp) {
           auto Value_ = Value;
@@ -218,6 +221,8 @@ public:
 
   void
   StoreOperandVec4(const DstOperand &DstOp, llvm::Value *ValueVec4, bool Saturate = false) {
+    if (!ValueVec4)
+      return;
     std::visit(
         [=, this](auto &DstOp) {
           auto Value_ = ValueVec4;

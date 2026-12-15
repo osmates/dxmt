@@ -279,6 +279,10 @@ Converter::LoadOperand(const SrcOperandAttribute &SrcOp, mask_t Mask) {
   }
   }
 
+  // One the shader uses but doesn't declare.
+  if (!Ret)
+    Ret = llvm::Constant::getNullValue(air.getIntTy(4));
+
   return ApplySrcModifier(SrcOp._, Ret, Mask);
 }
 
@@ -620,6 +624,8 @@ Converter::StoreOperandHull(const DstOperandOutput &DstOp, llvm::Value *Value) {
 
 void
 Converter::StoreOperand(const DstOperandOutputCoverageMask &DstOp, llvm::Value *Value) {
+  if (!res.coverage_mask_reg)
+    return;
   auto ValueInt = ZExtAndBitcastToInt32(Value);
   auto Ptr = ir.CreateConstGEP1_32(ir.getInt32Ty(), res.coverage_mask_reg, 0);
   ir.CreateStore(ExtractElement(ValueInt, 0), Ptr);
@@ -627,6 +633,8 @@ Converter::StoreOperand(const DstOperandOutputCoverageMask &DstOp, llvm::Value *
 
 void
 Converter::StoreOperand(const DstOperandOutputStencilRef &DstOp, llvm::Value *Value) {
+  if (!res.stencil_ref_reg)
+    return;
   auto ValueInt = ZExtAndBitcastToInt32(Value);
   auto Ptr = ir.CreateConstGEP1_32(ir.getInt32Ty(), res.stencil_ref_reg, 0);
   ir.CreateStore(ExtractElement(ValueInt, 0), Ptr);
@@ -634,6 +642,8 @@ Converter::StoreOperand(const DstOperandOutputStencilRef &DstOp, llvm::Value *Va
 
 void
 Converter::StoreOperand(const DstOperandOutputDepth &DstOp, llvm::Value *Value) {
+  if (!res.depth_output_reg)
+    return;
   auto ValueFloat = ZExtAndBitcastToFloat(Value);
   auto Ptr = ir.CreateConstGEP1_32(ir.getFloatTy(), res.depth_output_reg, 0);
   ir.CreateStore(ExtractElement(ValueFloat, 0), Ptr);

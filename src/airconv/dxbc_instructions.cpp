@@ -100,12 +100,21 @@ auto readDstOperand(
   const microsoft::D3D10ShaderBinary::COperandBase &O, uint32_t phase, OperandDataType write_type
 ) -> DstOperand {
   using namespace microsoft;
+  // A write mask shares its bits with a source's swizzle.
+  const uint32_t mask =
+    O.m_ComponentSelection == D3D10_SB_OPERAND_4_COMPONENT_MASK_MODE ? (O.m_WriteMask >> 4) & 0xF : 0;
+  const bool is_register = O.m_Type == D3D10_SB_OPERAND_TYPE_TEMP || O.m_Type == D3D10_SB_OPERAND_TYPE_INDEXABLE_TEMP ||
+                           O.m_Type == D3D10_SB_OPERAND_TYPE_OUTPUT;
+  if (is_register && !mask)
+    return DstOperandNull{
+      ._ = {.mask = 0, .write_type = write_type},
+    };
   switch (O.m_Type) {
   case D3D10_SB_OPERAND_TYPE_TEMP: {
     DXASSERT_DXBC(O.m_IndexDimension == D3D10_SB_OPERAND_INDEX_1D);
     unsigned Reg = O.m_Index[0].m_RegIndex;
     return DstOperandTemp{
-      ._ = {.mask = O.m_WriteMask >> 4, .write_type = write_type},
+      ._ = {.mask = mask, .write_type = write_type},
       .regid = Reg,
       .phase = phase,
     };
@@ -118,7 +127,7 @@ auto readDstOperand(
     unsigned Reg = O.m_Index[0].m_RegIndex;
 
     return DstOperandIndexableTemp{
-      ._ = {.mask = O.m_WriteMask >> 4, .write_type = write_type},
+      ._ = {.mask = mask, .write_type = write_type},
       .regfile = Reg,
       .regindex = readOperandIndex(O.m_Index[1], O.m_IndexType[1], phase),
       .phase = phase,
@@ -129,13 +138,13 @@ auto readDstOperand(
     unsigned Reg = O.m_Index[0].m_RegIndex;
     if (O.m_IndexType[0] == D3D10_SB_OPERAND_INDEX_IMMEDIATE32) {
       return DstOperandOutput{
-      ._ = {.mask = O.m_WriteMask >> 4, .write_type = write_type},
+      ._ = {.mask = mask, .write_type = write_type},
         .regid = Reg,
         .phase = phase,
       };
     }
     return DstOperandIndexableOutput{
-      ._ = {.mask = O.m_WriteMask >> 4, .write_type = write_type},
+      ._ = {.mask = mask, .write_type = write_type},
       .regindex = readOperandIndex(O.m_Index[0], O.m_IndexType[0], phase),
       .phase = phase,
     };
