@@ -39,6 +39,10 @@ enum class DescriptorHeapClass : uint8_t {
 // A CPU descriptor handle is [tag:5][index:20][generation:19][slot:20], low bit first. The guest steps it
 // by kIncrement and sends it back, so every field is checked against the live heap in `slot` before use;
 // the generation sits right above the index so an index carried past its field never names a live heap.
+// A 32-bit guest maps each heap's start into a 32-bit window of kIncrement * NumDescriptors and
+// translates by the window's offset. That holds because a heap's handles stay inside its index field,
+// any two heaps' starts are at least 1 << 25 apart, and a slot's next heap never repeats its start.
+// Slot 0 stays empty, so a value below 1 << 44, as an untranslated 32-bit one is, names no heap.
 class DescriptorHeapTable {
 public:
   static constexpr unsigned kTagBits = 5;
@@ -80,7 +84,7 @@ private:
   };
 
   mutable shared_mutex mutex_;
-  std::vector<Entry> entries_;
+  std::vector<Entry> entries_ = std::vector<Entry>(1);
   std::deque<uint32_t> free_slots_;
   mutable std::atomic<uint64_t> refusals_{0};
 };
