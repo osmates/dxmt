@@ -65,6 +65,8 @@ enum class PipelineStage { Vertex = 0, Pixel = 1, Geometry = 2, Hull = 3, Domain
 enum class PipelineKind { Ordinary, Tessellation, Geometry };
 
 constexpr unsigned kStages = 6;
+constexpr unsigned kConstantBufferBindings = 14;
+constexpr unsigned kSamplerBindings = 16;
 constexpr unsigned kSRVBindings = 128;
 constexpr unsigned kUAVBindings = 64;
 constexpr unsigned kVertexBufferSlots = 32;
@@ -434,7 +436,7 @@ public:
   template <PipelineStage stage>
   void
   bindConstantBuffer(unsigned slot, unsigned offset, Rc<Buffer> &&buffer) {
-    unsigned idx = slot + 14 * unsigned(stage);
+    unsigned idx = slot + kConstantBufferBindings * unsigned(stage);
     auto &entry = cbuf_[idx];
     entry.offset = offset;
     entry.buffer = std::move(buffer);
@@ -443,7 +445,7 @@ public:
   template <PipelineStage stage>
   void
   bindConstantBufferOffset(unsigned slot, unsigned offset) {
-    unsigned idx = slot + 14 * unsigned(stage);
+    unsigned idx = slot + kConstantBufferBindings * unsigned(stage);
     auto &entry = cbuf_[idx];
     entry.offset = offset;
   }
@@ -451,7 +453,7 @@ public:
   template <PipelineStage stage>
   void
   bindSampler(unsigned slot, Rc<Sampler> sampler) {
-    unsigned idx = slot + 16 * unsigned(stage);
+    unsigned idx = slot + kSamplerBindings * unsigned(stage);
     auto &entry = sampler_[idx];
     entry.sampler = sampler;
   }
@@ -898,8 +900,8 @@ private:
   std::array<VertexBufferBinding, kVertexBufferSlots> vbuf_;
   Rc<Buffer> ibuf_;
 
-  std::array<ConstantBufferBinding, 14 * kStages> cbuf_;
-  std::array<SamplerBinding, 16 * kStages> sampler_;
+  std::array<ConstantBufferBinding, kConstantBufferBindings * kStages> cbuf_;
+  std::array<SamplerBinding, kSamplerBindings * kStages> sampler_;
   std::array<ResourceViewBinding, kSRVBindings * kStages> resview_;
 
   std::array<UnorderedAccessViewBinding, kUAVBindings> om_uav_;

@@ -26,8 +26,11 @@
 #include <cstring>
 #include <fcntl.h>
 #include <signal.h>
-#include <sys/file.h>
+#include <spawn.h>
 #include <string>
+#include <sys/file.h>
+#include <sys/wait.h>
+#include <TargetConditionals.h>
 #include <thread>
 #include <time.h>
 #include <unistd.h>
@@ -37,6 +40,8 @@
 
 #include "../../src/dxmt-native/dxmt_native.h"
 #include <sys/mman.h>
+
+extern char **environ;
 
 static FILE *g_out = nullptr;
 static int g_fails = 0;
@@ -1168,9 +1173,10 @@ test_msaa_resolve(Ctx &c) {
   emit("[CRC] %s.rt = 0x%08x", T, crc32_of(img.data(), img.size()));
 }
 
+/* cs_main, with its buffer in SRV slot `srv_slot` and its output and counter in
+ * the UAV slots from `uav_slot`. */
 static void
-test_compute(Ctx &c) {
-  const char *T = "compute";
+check_compute(Ctx &c, const char *T, const void *bytecode, size_t length, UINT srv_slot, UINT uav_slot) {
   const UINT N = 256;
   std::vector<uint32_t> input(N);
   for (UINT i = 0; i < N; i++)
@@ -1211,12 +1217,12 @@ test_compute(Ctx &c) {
   CHECK_HR(T, c.device->CreateUnorderedAccessView(counter, &ud, &counter_uav));
 
   Com<ID3D11ComputeShader> cs;
-  CHECK_HR(T, c.device->CreateComputeShader(dxbc_cs_main, sizeof(dxbc_cs_main), nullptr, &cs));
+  CHECK_HR(T, c.device->CreateComputeShader(bytecode, length, nullptr, &cs));
 
   c.ctx->CSSetShader(cs, nullptr, 0);
-  c.ctx->CSSetShaderResources(0, 1, &srv);
+  c.ctx->CSSetShaderResources(srv_slot, 1, &srv);
   ID3D11UnorderedAccessView *uavs[2] = {uav, counter_uav};
-  c.ctx->CSSetUnorderedAccessViews(0, 2, uavs, nullptr);
+  c.ctx->CSSetUnorderedAccessViews(uav_slot, 2, uavs, nullptr);
   c.ctx->Dispatch(N / 64, 1, 1);
   c.ctx->ClearState();
 
@@ -1232,6 +1238,11 @@ test_compute(Ctx &c) {
   CHECK(T, rc.size() == 4, return);
   uint32_t sum = *(const uint32_t *)rc.data();
   CHECK(T, sum == N * (N - 1) / 2, emit("[INFO]   counter = %u expected %u", sum, N * (N - 1) / 2));
+}
+
+static void
+test_compute(Ctx &c) {
+  check_compute(c, "compute", dxbc_cs_main, sizeof(dxbc_cs_main), 0, 0);
 }
 
 static void
@@ -2460,8 +2471,209 @@ test_state_fields(Ctx &c) {
   }
 }
 
+enum OperandType : uint32_t { kSamplerOperand = 6, kResourceOperand = 7, kConstantBufferOperand = 8, kUAVOperand = 30 };
+
+/* A program whose declarations and registers a test changes. */
+struct EditedShader {
+  std::vector<uint8_t> bytes;
+  size_t chunk = 0; /* the SHEX chunk's header */
+
+  EditedShader(const void *bytecode, size_t length) : bytes((const uint8_t *)bytecode, (const uint8_t *)bytecode + length) {
+    for (uint32_t i = 0; i < at(28); i++)
+      if (!memcmp(&bytes[at(32 + i * 4)], "SHEX", 4))
+        chunk = at(32 + i * 4);
+  }
+
+  uint32_t &at(size_t offset) { return *(uint32_t *)&bytes[offset]; }
+
+  /* Puts a declaration before the others, after a hull shader's hs_decls. */
+  EditedShader &declare(std::vector<uint32_t> tokens) {
+    const uint32_t size = (uint32_t)tokens.size() * 4;
+    size_t where = chunk + 16;
+    if ((at(where) & 0x7ff) == 0x71)
+      where += 4;
+    bytes.insert(bytes.begin() + where, (uint8_t *)tokens.data(), (uint8_t *)tokens.data() + size);
+    at(24) += size;
+    at(chunk + 4) += size;
+    at(chunk + 12) += size / 4;
+    for (uint32_t i = 0; i < at(28); i++)
+      if (at(32 + i * 4) > chunk)
+        at(32 + i * 4) += size;
+    return *this;
+  }
+
+  EditedShader &renumber(OperandType type, uint32_t from, uint32_t to) {
+    const size_t end = chunk + 8 + at(chunk + 4);
+    for (size_t i = chunk + 16; i + 4 < end; i += 4)
+      if (!(at(i) >> 31) && ((at(i) >> 12) & 0xff) == type && at(i + 4) == from)
+        at(i + 4) = to;
+    return *this;
+  }
+};
+
+/* A shader that names a register past the last slot of its kind isn't made, in
+ * any stage; the last slot of each kind works. */
+static void
+test_register_limits() {
+  const char *T = "register_limits";
+  Ctx c;
+  if (!create_device(c))
+    return;
+  struct {
+    const char *name;
+    const unsigned char *bytecode;
+    size_t length;
+    HRESULT (*make)(Ctx &, const EditedShader &, ID3D11DeviceChild **);
+  } stages[] = {
+#define STAGE(name, array, Stage)                                                                                      \
+  {name, array, sizeof(array), [](Ctx &c, const EditedShader &s, ID3D11DeviceChild **out) {                            \
+     return c.device->Create##Stage(s.bytes.data(), s.bytes.size(), nullptr, (ID3D11##Stage **)out);                   \
+   }}
+      STAGE("vs", dxbc_vs_pass, VertexShader),   STAGE("ps", dxbc_ps_color, PixelShader),
+      STAGE("gs", dxbc_gs_green, GeometryShader), STAGE("hs", dxbc_hs_tri, HullShader),
+      STAGE("ds", dxbc_ds_tri, DomainShader),    STAGE("cs", dxbc_cs_main, ComputeShader),
+#undef STAGE
+  };
+  struct {
+    char kind;
+    uint32_t reg;
+    bool made;
+  } registers[] = {
+      {'b', 13, true},  {'b', 14, false},  {'b', 300, false}, {'b', 0x10000000, false},
+      {'s', 15, true},  {'s', 16, false},  {'s', 0x10000000, false},
+      {'t', 127, true}, {'t', 128, false}, {'t', 0x10000000, false},
+      {'u', 63, true},  {'u', 64, false},  {'u', 0x10000000, false},
+  };
+  for (auto &stage : stages) {
+    for (auto &r : registers) {
+      EditedShader shader(stage.bytecode, stage.length);
+      switch (r.kind) {
+      case 'b': shader.declare({0x04000059, 0x00208e46, r.reg, 1}); break;          /* dcl_constantbuffer */
+      case 's': shader.declare({0x0300005a, 0x00106000, r.reg}); break;             /* dcl_sampler */
+      case 't': shader.declare({0x04001858, 0x00107000, r.reg, 0x00005555}); break; /* dcl_resource_texture2d */
+      case 'u': shader.declare({0x0300009d, 0x0011e000, r.reg}); break;             /* dcl_uav_raw */
+      }
+      Com<ID3D11DeviceChild> made, again;
+      HRESULT hr = stage.make(c, shader, &made), second = stage.make(c, shader, &again);
+      std::string name = std::string(T) + "." + stage.name + "." + r.kind + std::to_string(r.reg);
+      CHECK(name.c_str(), SUCCEEDED(hr) == r.made && !!made == r.made);
+      CHECK(name.c_str(), SUCCEEDED(second) == r.made && !!again == r.made);
+    }
+  }
+
+  auto cs = EditedShader(dxbc_cs_main, sizeof(dxbc_cs_main))
+                .renumber(kResourceOperand, 0, 127)
+                .renumber(kUAVOperand, 1, 63)
+                .renumber(kUAVOperand, 0, 62);
+  check_compute(c, "register_limits.last_srv_uav", cs.bytes.data(), cs.bytes.size(), 127, 62);
+
+  const UINT W = 16, H = 16;
+  float color[4] = {0.25f, 0.5f, 0.75f, 1.0f};
+  D3D11_BUFFER_DESC bd = {sizeof(color), D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
+  D3D11_SUBRESOURCE_DATA init = {color, 0, 0};
+  CHECK_HR(T, c.device->CreateBuffer(&bd, &init, &g_cbuf));
+  auto ps = EditedShader(dxbc_ps_cbuf, sizeof(dxbc_ps_cbuf)).renumber(kConstantBufferOperand, 0, 13);
+  auto img = draw_and_read(
+      c, W, H, kQuadFull, 6, dxbc_vs_pass, sizeof(dxbc_vs_pass), ps.bytes.data(), ps.bytes.size(),
+      DXGI_FORMAT_R8G8B8A8_UNORM, [](Ctx &, ID3D11DeviceContext *ctx) { ctx->PSSetConstantBuffers(13, 1, &g_cbuf); }
+  );
+  CHECK("register_limits.last_cbuffer", img.size() == W * H * 4 && px_eq(img, W, 8, 8, 64, 128, 191, 255, 1));
+
+  const uint32_t texel = 0xff336699;
+  D3D11_TEXTURE2D_DESC td = {1, 1, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, {1, 0}, D3D11_USAGE_IMMUTABLE,
+                             D3D11_BIND_SHADER_RESOURCE, 0, 0};
+  init = {&texel, 4, 0};
+  Com<ID3D11Texture2D> tex;
+  CHECK_HR(T, c.device->CreateTexture2D(&td, &init, &tex));
+  CHECK_HR(T, c.device->CreateShaderResourceView(tex, nullptr, &g_srv));
+  D3D11_SAMPLER_DESC sd = {};
+  sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+  CHECK_HR(T, c.device->CreateSamplerState(&sd, &g_sampler));
+  ps = EditedShader(dxbc_ps_tex, sizeof(dxbc_ps_tex)).renumber(kResourceOperand, 0, 127).renumber(kSamplerOperand, 0, 15);
+  img = draw_and_read(
+      c, W, H, kQuadFull, 6, dxbc_vs_pass, sizeof(dxbc_vs_pass), ps.bytes.data(), ps.bytes.size(),
+      DXGI_FORMAT_R8G8B8A8_UNORM, [](Ctx &, ID3D11DeviceContext *ctx) {
+        ctx->PSSetShaderResources(127, 1, &g_srv);
+        ctx->PSSetSamplers(15, 1, &g_sampler);
+      }
+  );
+  CHECK("register_limits.last_srv_sampler", img.size() == W * H * 4 && px_eq(img, W, 8, 8, 0x99, 0x66, 0x33, 0xff, 0));
+}
+
+/* Each of these makes its own device and runs in a process of its own: a crash
+ * is one failure and the suite goes on. */
+struct IsolatedTest {
+  const char *name;
+  void (*run)();
+};
+
+static const IsolatedTest kIsolatedTests[] = {
+    {"register_limits", test_register_limits},
+};
+
+static int
+run_only(const char *name) {
+  g_out = stdout;
+  alarm(180);
+  for (auto &test : kIsolatedTests)
+    if (!strcmp(test.name, name))
+      test.run();
+  dprintf(3, "%d %d\n", g_passes, g_fails);
+  return g_fails;
+}
+
+static void
+run_isolated(const char *self, const IsolatedTest &test) {
+#if TARGET_OS_OSX
+  int counts[2], output[2];
+  CHECK(test.name, pipe(counts) == 0 && pipe(output) == 0, return);
+  for (int fd : {counts[0], output[0]})
+    fcntl(fd, F_SETFD, FD_CLOEXEC);
+  posix_spawn_file_actions_t actions;
+  posix_spawn_file_actions_init(&actions);
+  posix_spawn_file_actions_adddup2(&actions, output[1], 1);
+  posix_spawn_file_actions_adddup2(&actions, counts[1], 3);
+  char *argv[] = {(char *)self, (char *)"--only", (char *)test.name, nullptr};
+  pid_t pid = -1;
+  int spawned = posix_spawn(&pid, self, &actions, nullptr, argv, environ);
+  posix_spawn_file_actions_destroy(&actions);
+  close(counts[1]);
+  close(output[1]);
+  CHECK(test.name, spawned == 0, close(counts[0]); close(output[0]); return);
+
+  FILE *lines = fdopen(output[0], "r");
+  char line[1024];
+  while (lines && fgets(line, sizeof(line), lines)) {
+    line[strcspn(line, "\n")] = 0;
+    emit("%s", line);
+  }
+  if (lines)
+    fclose(lines);
+  int status = 0, passes = 0, fails = 0;
+  waitpid(pid, &status, 0);
+  FILE *in = fdopen(counts[0], "r");
+  bool reported = in && fscanf(in, "%d %d", &passes, &fails) == 2;
+  if (in)
+    fclose(in);
+  g_passes += passes;
+  g_fails += fails;
+  if (!reported || !WIFEXITED(status)) {
+    g_fails++;
+    if (WIFSIGNALED(status))
+      emit("[FAIL] %s: crashed with signal %d", test.name, WTERMSIG(status));
+    else
+      emit("[FAIL] %s: exited without its counts", test.name);
+  }
+#else
+  test.run();
+#endif
+}
+
 int
 main(int argc, char **argv) {
+  if (argc == 3 && !strcmp(argv[1], "--only"))
+    return run_only(argv[2]);
+
   g_out = stdout;
   std::string out_path;
   if (argc > 1) {
@@ -2532,6 +2744,9 @@ main(int argc, char **argv) {
   test_view_limits(c);
   test_clear_view_uav(c);
   test_state_fields(c);
+
+  for (auto &test : kIsolatedTests)
+    run_isolated(argv[0], test);
 
   emit("[SUMMARY] passed=%d failed=%d", g_passes, g_fails);
   if (g_out != stdout)

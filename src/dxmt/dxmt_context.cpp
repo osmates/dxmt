@@ -212,11 +212,12 @@ ArgumentEncodingContext::encodeConstantBuffers(const MTL_SHADER_REFLECTION *refl
 
   for (unsigned i = 0; i < reflection->NumConstantBuffers; i++) {
     auto &arg = constant_buffers[i];
-    auto slot = 14 * unsigned(stage) + arg.SM50BindingSlot;
+    const bool in_table = arg.SM50BindingSlot < kConstantBufferBindings;
+    auto slot = kConstantBufferBindings * unsigned(stage) + (in_table ? arg.SM50BindingSlot : 0);
     switch (arg.Type) {
     case SM50BindingType::ConstantBuffer: {
       auto &cbuf = cbuf_[slot];
-      if (!cbuf.buffer.ptr()) {
+      if (!in_table || !cbuf.buffer.ptr()) {
         encoded_buffer[arg.StructurePtrOffset] = dummy_cbuffer_info_.gpu_address;
         makeResident<stage, kind>(dummy_cbuffer_, GetResidencyMask<kind>(stage, true, false));
         continue;
@@ -317,9 +318,10 @@ ArgumentEncodingContext::encodeShaderResources(
       DXMT_UNREACHABLE
     }
     case SM50BindingType::Sampler: {
-      auto slot = 16 * unsigned(stage) + arg.SM50BindingSlot;
+      const bool in_table = arg.SM50BindingSlot < kSamplerBindings;
+      auto slot = kSamplerBindings * unsigned(stage) + (in_table ? arg.SM50BindingSlot : 0);
       auto &sampler = sampler_[slot].sampler;
-      if (!sampler) {
+      if (!in_table || !sampler) {
         encoded_buffer[arg.StructurePtrOffset] = dummy_sampler_info_.gpu_resource_id;
         encoded_buffer[arg.StructurePtrOffset + 1] = dummy_sampler_info_.gpu_resource_id;
         encoded_buffer[arg.StructurePtrOffset + 2] = (uint64_t)std::bit_cast<uint32_t>(0.0f);
@@ -331,7 +333,12 @@ ArgumentEncodingContext::encodeShaderResources(
       break;
     }
     case SM50BindingType::SRV: {
-      auto slot = 128 * unsigned(stage) + arg.SM50BindingSlot;
+      if (arg.SM50BindingSlot >= kSRVBindings) {
+        encoded_buffer[arg.StructurePtrOffset] = 0;
+        encoded_buffer[arg.StructurePtrOffset + 1] = 0;
+        break;
+      }
+      auto slot = kSRVBindings * unsigned(stage) + arg.SM50BindingSlot;
       auto &srv = resview_[slot];
 
       if (arg.Flags & MTL_SM50_SHADER_ARGUMENT_BUFFER) {
@@ -370,6 +377,13 @@ ArgumentEncodingContext::encodeShaderResources(
       break;
     }
     case SM50BindingType::UAV: {
+      if (arg.SM50BindingSlot >= kUAVBindings) {
+        encoded_buffer[arg.StructurePtrOffset] = 0;
+        encoded_buffer[arg.StructurePtrOffset + 1] = 0;
+        if (arg.Flags & MTL_SM50_SHADER_ARGUMENT_UAV_COUNTER)
+          encoded_buffer[arg.StructurePtrOffset + 2] = 0;
+        break;
+      }
       auto &uav = UAVBindingSet[arg.SM50BindingSlot];
       bool read = (arg.Flags >> 10) & 1, write = (arg.Flags >> 10) & 2;
       int access_flags =  ((arg.Flags >> 10) & 3) | ResourceAccess::UAV;

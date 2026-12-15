@@ -65,6 +65,12 @@ its thread wrote; with an unlocked store this aborts on a corrupt heap.
 spends no measurable CPU on it, and its own Leave without an Enter is
 ignored rather than letting it in early, as the spinning lock did.
 
+Tests that can take the process down run in a process of their own on macOS,
+listed in `kIsolatedTests`; `./d3d11_test --only <name>` runs one.  They cover:
+
+- shaders that declare registers up to and past the last slot of each kind, in
+  every stage
+
 Shaders are compiled offline with fxc (SM 5.0), or with `D3DCompile` of
 Windows' `d3dcompiler_47.dll`, which fxc uses, and embedded as DXBC
 (`shaders_dxbc.h`, regenerate with `xxd -n dxbc_<name> -i <name>.cso`); there

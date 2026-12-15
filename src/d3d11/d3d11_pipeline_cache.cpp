@@ -9,6 +9,7 @@
 #include "sha1/sha1_util.hpp"
 #include "../d3d10/d3d10_shader.hpp"
 #include "../d3d10/d3d10_input_layout.hpp"
+#include <algorithm>
 #include <cstring>
 #include <shared_mutex>
 
@@ -217,6 +218,26 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
   std::unordered_map<ManagedShader, std::unique_ptr<MTLCompiledComputePipeline>> pipelines_cs_;
   dxmt::mutex mutex_cs_;
 
+  // The slots a context has. A shader may declare any register number.
+  static bool FitsBindingSlots(CachedSM50Shader &shader) {
+    auto fits = [](const MTL_SM50_SHADER_ARGUMENT &arg) {
+      switch (arg.Type) {
+      case SM50BindingType::ConstantBuffer:
+        return arg.SM50BindingSlot < kConstantBufferBindings;
+      case SM50BindingType::Sampler:
+        return arg.SM50BindingSlot < kSamplerBindings;
+      case SM50BindingType::SRV:
+        return arg.SM50BindingSlot < kSRVBindings;
+      case SM50BindingType::UAV:
+        return arg.SM50BindingSlot < kUAVBindings;
+      }
+      return false;
+    };
+    auto &reflection = shader.reflection();
+    return std::all_of(shader.constant_buffers_info(), shader.constant_buffers_info() + reflection.NumConstantBuffers, fits) &&
+           std::all_of(shader.arguments_info(), shader.arguments_info() + reflection.NumArguments, fits);
+  }
+
   CachedSM50Shader *CreateShader(const void *pBytecode,
                                  uint32_t BytecodeLength) {
     auto sha1 = Sha1HashState::compute(pBytecode, BytecodeLength);
@@ -236,6 +257,10 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
       return nullptr;
     }
     auto shader = std::make_unique<CachedSM50Shader>(this, sm50, sha1, reflection);
+    if (!FitsBindingSlots(*shader)) {
+      ERR("Failed to create shader: a register is past the last slot of its kind");
+      return nullptr;
+    }
     {
       std::unique_lock<std::shared_mutex> lock(mutex_shares);
       auto result = shaders_.find(sha1);
