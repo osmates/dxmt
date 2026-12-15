@@ -94,7 +94,7 @@ crc32_of(const void *data, size_t len) {
   static uint32_t table[256];
   static bool init = false;
   if (!init) {
-    for (uint32_t i = 0; i < 4096; i++) {
+    for (uint32_t i = 0; i < std::size(table); i++) {
       uint32_t c = i;
       for (int k = 0; k < 8; k++)
         c = (c & 1) ? 0xEDB88320u ^ (c >> 1) : c >> 1;
