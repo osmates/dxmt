@@ -442,6 +442,8 @@ Converter::MapGlobal(llvm::GlobalVariable *Global) {
   if (Global->getAddressSpace() == 3) {
     if (Global->hasInitializer() && !isa<llvm::UndefValue>(Global->getInitializer()))
       return unsupported("dxil: unsupported tgsm initializer");
+    if (!Type->isSized() || air.getModule()->getDataLayout().getTypeAllocSize(Type).getFixedSize() > 32768)
+      return unsupported("dxil: more group memory than D3D has");
     Mapped = new llvm::GlobalVariable(
         *air.getModule(), Type, false, llvm::GlobalValue::InternalLinkage, llvm::UndefValue::get(Type),
         Global->getName(), nullptr, Global->getThreadLocalMode(), 3

@@ -418,6 +418,17 @@ std::vector<std::unique_ptr<BasicBlock>> read_control_flow(
 
 uint32_t next_pow2(uint32_t x);
 
+// D3D's limits for a compute shader: 1024 threads a group, 32 KB of group memory.
+inline bool
+valid_thread_group(uint64_t x, uint64_t y, uint64_t z) {
+  return x && y && z && x <= 1024 && y <= 1024 && z <= 1024 && x * y * z <= 1024;
+}
+
+inline bool
+valid_group_memory(uint64_t stride, uint64_t count) {
+  return stride <= 32768 && count <= 32768 && stride * count <= 32768 && !(stride * count & 3);
+}
+
 size_t estimate_payload_size(SM50ShaderInternal *pHullStage, float factor, uint32_t patch_per_group);
 
 size_t estimate_mesh_size(SM50ShaderInternal *pDomainStage, uint32_t max_potential_factor_int);

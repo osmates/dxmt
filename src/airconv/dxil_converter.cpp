@@ -996,6 +996,8 @@ initialize_shader(dxmt::dxbc::SM50ShaderInternal *shader, const Info &info) {
     }
     case EntryPropertyTag::NumThreads: {
       auto n = property.num_threads;
+      if (!dxbc::valid_thread_group(n.x, n.y, n.z))
+        return llvm::make_error<UnsupportedFeature>("dxil: a thread group past D3D's limits");
       shader->threadgroup_size[0] = n.x;
       shader->threadgroup_size[1] = n.y;
       shader->threadgroup_size[2] = n.z;

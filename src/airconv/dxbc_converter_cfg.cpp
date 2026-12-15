@@ -673,6 +673,8 @@ read_control_flow(
       break;
     }
     case D3D11_SB_OPCODE_DCL_THREAD_GROUP: {
+      if (!valid_thread_group(Inst.m_ThreadGroupDecl.x, Inst.m_ThreadGroupDecl.y, Inst.m_ThreadGroupDecl.z))
+        return {};
       sm50_shader->threadgroup_size[0] = Inst.m_ThreadGroupDecl.x;
       sm50_shader->threadgroup_size[1] = Inst.m_ThreadGroupDecl.y;
       sm50_shader->threadgroup_size[2] = Inst.m_ThreadGroupDecl.z;
@@ -689,13 +691,15 @@ read_control_flow(
         tgsm.size = Inst.m_RawTGSMDecl.ByteCount;
         tgsm.size_in_uint = tgsm.size / 4;
         tgsm.structured = false;
-        assert((Inst.m_RawTGSMDecl.ByteCount & 0b11) == 0); // is multiple of 4
+        if (!valid_group_memory(1, Inst.m_RawTGSMDecl.ByteCount))
+          return {};
       } else {
         tgsm.stride = Inst.m_StructuredTGSMDecl.StructByteStride;
         tgsm.size = Inst.m_StructuredTGSMDecl.StructCount;
         tgsm.size_in_uint = tgsm.stride * tgsm.size / 4;
         tgsm.structured = true;
-        assert((Inst.m_StructuredTGSMDecl.StructByteStride & 0b11) == 0); // is multiple of 4
+        if (tgsm.stride & 3 || !valid_group_memory(tgsm.stride, tgsm.size))
+          return {};
       }
 
       shader_info.tgsmMap[Inst.m_Operands[0].m_Index[0].m_RegIndex] = tgsm;
