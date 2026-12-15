@@ -315,6 +315,50 @@ public:
   };
 };
 
+// The first format of those a copy takes for each other.
+inline DXGI_FORMAT
+GetFormatFamily(DXGI_FORMAT Format) {
+  static constexpr std::pair<DXGI_FORMAT, DXGI_FORMAT> families[] = {
+      {DXGI_FORMAT_R32G32B32A32_TYPELESS, DXGI_FORMAT_R32G32B32A32_SINT},
+      {DXGI_FORMAT_R32G32B32_TYPELESS, DXGI_FORMAT_R32G32B32_SINT},
+      {DXGI_FORMAT_R16G16B16A16_TYPELESS, DXGI_FORMAT_R16G16B16A16_SINT},
+      {DXGI_FORMAT_R32G32_TYPELESS, DXGI_FORMAT_R32G32_SINT},
+      {DXGI_FORMAT_R32G8X24_TYPELESS, DXGI_FORMAT_X32_TYPELESS_G8X24_UINT},
+      {DXGI_FORMAT_R10G10B10A2_TYPELESS, DXGI_FORMAT_R10G10B10A2_UINT},
+      {DXGI_FORMAT_R8G8B8A8_TYPELESS, DXGI_FORMAT_R8G8B8A8_SINT},
+      {DXGI_FORMAT_R16G16_TYPELESS, DXGI_FORMAT_R16G16_SINT},
+      {DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R32_SINT},
+      {DXGI_FORMAT_R24G8_TYPELESS, DXGI_FORMAT_X24_TYPELESS_G8_UINT},
+      {DXGI_FORMAT_R8G8_TYPELESS, DXGI_FORMAT_R8G8_SINT},
+      {DXGI_FORMAT_R16_TYPELESS, DXGI_FORMAT_R16_SINT},
+      {DXGI_FORMAT_R8_TYPELESS, DXGI_FORMAT_R8_SINT},
+      {DXGI_FORMAT_BC1_TYPELESS, DXGI_FORMAT_BC1_UNORM_SRGB},
+      {DXGI_FORMAT_BC2_TYPELESS, DXGI_FORMAT_BC2_UNORM_SRGB},
+      {DXGI_FORMAT_BC3_TYPELESS, DXGI_FORMAT_BC3_UNORM_SRGB},
+      {DXGI_FORMAT_BC4_TYPELESS, DXGI_FORMAT_BC4_SNORM},
+      {DXGI_FORMAT_BC5_TYPELESS, DXGI_FORMAT_BC5_SNORM},
+      {DXGI_FORMAT_BC6H_TYPELESS, DXGI_FORMAT_BC6H_SF16},
+      {DXGI_FORMAT_BC7_TYPELESS, DXGI_FORMAT_BC7_UNORM_SRGB},
+  };
+  switch (Format) {
+  case DXGI_FORMAT_B8G8R8A8_TYPELESS:
+  case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+    return DXGI_FORMAT_B8G8R8A8_UNORM;
+  case DXGI_FORMAT_B8G8R8X8_TYPELESS:
+  case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB:
+    return DXGI_FORMAT_B8G8R8X8_UNORM;
+  case DXGI_FORMAT_R10G10B10_XR_BIAS_A2_UNORM:
+    return DXGI_FORMAT_R10G10B10A2_TYPELESS;
+  default:
+    break;
+  }
+  for (auto &[first, last] : families) {
+    if (Format >= first && Format <= last)
+      return first;
+  }
+  return Format;
+}
+
 class TextureCopyCommand {
 public:
   ID3D11Resource *pSrc;
@@ -332,6 +376,7 @@ public:
   MTL_DXGI_FORMAT_DESC DstFormat;
 
   bool DimensionIncompatible;
+  bool WholeSubresource = false;
   bool Invalid = true;
 
   TextureCopyCommand(
@@ -437,6 +482,21 @@ public:
     }
     }
 
+    const bool src_compressed = SrcFormat.Flag & MTL_DXGI_FORMAT_BC;
+    const bool dst_compressed = DstFormat.Flag & MTL_DXGI_FORMAT_BC;
+    // Blocks also copy to and from texels of their size.
+    if (GetFormatFamily(Src.Format) != GetFormatFamily(Dst.Format) &&
+        (src_compressed == dst_compressed || SrcFormat.BytesPerTexel != DstFormat.BytesPerTexel))
+      return;
+    if (DimensionIncompatible && !SrcFormat.BytesPerTexel)
+      return;
+
+    auto sample_count = [](BlitObject &object) {
+      return object.Dimension == D3D11_RESOURCE_DIMENSION_TEXTURE2D ? object.Texture2DDesc.SampleDesc.Count : 1u;
+    };
+    if (sample_count(Src_) != sample_count(Dst_))
+      return;
+
     D3D11_BOX SrcBox;
 
     if (pSrcBox) {
@@ -475,19 +535,33 @@ public:
     SrcBox.bottom = std::min(SrcBox.bottom, Src.Height);
     SrcBox.back = std::min(SrcBox.back, Src.Depth);
 
-    if ((DstFormat.Flag & MTL_DXGI_FORMAT_BC) == (SrcFormat.Flag & MTL_DXGI_FORMAT_BC)) {
-      // Discard, if the copy overflow
-      if ((DstX + SrcBox.right - SrcBox.left) > Dst.Width)
-        return;
-      if ((DstY + SrcBox.bottom - SrcBox.top) > Dst.Height)
-        return;
-      if ((DstZ + SrcBox.back - SrcBox.front) > Dst.Depth)
-        return;
-    }
+    // A copy takes whole blocks, or what is left of one at the edge.
+    if (src_compressed && ((SrcBox.left & 3) || (SrcBox.top & 3) ||
+                           ((SrcBox.right & 3) && SrcBox.right != Src.Width) ||
+                           ((SrcBox.bottom & 3) && SrcBox.bottom != Src.Height)))
+      return;
+    if (dst_compressed && ((DstX & 3) || (DstY & 3)))
+      return;
 
     DstOrigin = {DstX, DstY, DstZ};
     SrcOrigin = {SrcBox.left, SrcBox.top, SrcBox.front};
     SrcSize = {SrcBox.right - SrcBox.left, SrcBox.bottom - SrcBox.top, SrcBox.back - SrcBox.front};
+
+    // Discard, if the copy overflow
+    WMTSize needed = SrcSize;
+    WMTSize left = {Dst.Width - DstX, Dst.Height - DstY, Dst.Depth - DstZ};
+    if (src_compressed && !dst_compressed) {
+      needed.width = (needed.width + 3) >> 2;
+      needed.height = (needed.height + 3) >> 2;
+    } else if (!src_compressed && dst_compressed) {
+      left.width = (left.width + 3) >> 2;
+      left.height = (left.height + 3) >> 2;
+    }
+    if (needed.width > left.width || needed.height > left.height || needed.depth > left.depth)
+      return;
+
+    WholeSubresource = !DstX && !DstY && !SrcBox.left && !SrcBox.top && SrcSize.width == Src.Width &&
+                       SrcSize.height == Src.Height && Src.Width == Dst.Width && Src.Height == Dst.Height;
 
     Invalid = false;
   }
@@ -4069,6 +4143,8 @@ public:
         promote_flush = true;
       } else if (auto src = GetTexture(cmd.pSrc)) {
         if (cmd.DstFormat.Flag & MTL_DXGI_FORMAT_EMULATED_LINEAR_DEPTH_STENCIL) {
+          if (!cmd.WholeSubresource)
+            return RefuseUnsupported(UnsupportedCall::Copy, "a copy of a part of a depth-stencil texture");
           InvalidateCurrentPass(true);
           UseCopyDestination(staging_dst);
           EmitOP([src_ = std::move(src), dst_ = std::move(staging_dst),
@@ -4115,6 +4191,8 @@ public:
     } else if (auto dst = GetTexture(cmd.pDst)) {
       if (auto staging_src = GetStagingResource(cmd.pSrc, cmd.SrcSubresource)) {
         if (cmd.SrcFormat.Flag & MTL_DXGI_FORMAT_EMULATED_LINEAR_DEPTH_STENCIL) {
+          if (!cmd.WholeSubresource)
+            return RefuseUnsupported(UnsupportedCall::Copy, "a copy to a part of a depth-stencil texture");
           InvalidateCurrentPass(true);
           UseCopySource(staging_src);
           EmitOP([dst_ = std::move(dst), src_ = std::move(staging_src),
@@ -4175,6 +4253,11 @@ public:
           auto src = enc.access(src_, cmd.Src.MipLevel, cmd.Src.ArraySlice, ResourceAccess::Read);
           auto dst = enc.access(dst_, cmd.Dst.MipLevel, cmd.Dst.ArraySlice, ResourceAccess::Write);
           if (Forget_sRGB(dst_format) != Forget_sRGB(src_format) || cmd.DimensionIncompatible) {
+            if (src_->sampleCount() > 1) {
+              ERR("CopyTexture: a multisampled copy between formats is not supported (src_dxgi=", cmd.Src.Format,
+                  " dst_dxgi=", cmd.Dst.Format, ")");
+              return;
+            }
 
             if (cmd.SrcFormat.Flag & MTL_DXGI_FORMAT_EMULATED_BC) {
               /* the textures hold texels, not block bytes: reinterpreting
@@ -4196,6 +4279,8 @@ public:
             bytes_total = bytes_per_image * cmd.SrcSize.depth;
 
             auto [buffer, offset] = enc.allocateTempBuffer(bytes_total, 256);
+            if (!buffer)
+              return;
             auto &cmd_cpbuf = enc.encodeBlitCommand<wmtcmd_blit_copy_from_texture_to_buffer>();
             cmd_cpbuf.type = WMTBlitCommandCopyFromTextureToBuffer;
             cmd_cpbuf.src = src;
@@ -4328,6 +4413,8 @@ public:
           auto bytes_per_row = block_w * cmd.SrcFormat.BytesPerTexel;
           auto bytes_per_image = bytes_per_row * block_h;
           auto [buffer, offset] = enc.allocateTempBuffer(bytes_per_image * cmd.SrcSize.depth, 256);
+          if (!buffer)
+            return;
           auto &cmd_cpbuf = enc.encodeBlitCommand<wmtcmd_blit_copy_from_texture_to_buffer>();
           cmd_cpbuf.type = WMTBlitCommandCopyFromTextureToBuffer;
           cmd_cpbuf.src = src;
@@ -4454,6 +4541,8 @@ public:
           auto bytes_per_row = cmd.SrcSize.width * cmd.SrcFormat.BytesPerTexel;
           auto bytes_per_image = cmd.SrcSize.height * bytes_per_row;
           auto [buffer, offset] = enc.allocateTempBuffer(bytes_per_image * cmd.SrcSize.depth, 256);
+          if (!buffer)
+            return;
           auto clamped_src_width = std::min(
               cmd.SrcSize.width << 2, std::max<uint32_t>(dst.width() >> cmd.Dst.MipLevel, 1u) - cmd.DstOrigin.x
           );
