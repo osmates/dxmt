@@ -101,16 +101,16 @@ DescriptorHeapTable::Resolve(
   uint32_t generation = (value >> kGenerationShift) & kGenerationMask;
   uint32_t index = (value >> kIndexShift) & kIndexMask;
   if (slot >= entries_.size() || !entries_[slot].heap || entries_[slot].generation != generation) {
-    Refuse(pCaller, "names no live descriptor heap", Handle.ptr);
+    Refuse(pCaller, Refusal::NoHeap, Handle.ptr);
     return nullptr;
   }
   auto &entry = entries_[slot];
   if ((value & kTagMask) != HandleTag(entry.type) || !TypeInClass(entry.type, Class)) {
-    Refuse(pCaller, "names a descriptor heap of another type", Handle.ptr);
+    Refuse(pCaller, Refusal::OtherType, Handle.ptr);
     return nullptr;
   }
   if (index >= entry.size || Count > entry.size - index) {
-    Refuse(pCaller, "runs past the end of its descriptor heap", Handle.ptr);
+    Refuse(pCaller, Refusal::PastEnd, Handle.ptr);
     return nullptr;
   }
   *pIndex = index;
@@ -118,11 +118,27 @@ DescriptorHeapTable::Resolve(
 }
 
 void
-DescriptorHeapTable::Refuse(const char *pCaller, const char *pReason, SIZE_T Handle) const {
+DescriptorHeapTable::Refuse(const char *pCaller, Refusal Reason, SIZE_T Handle) const {
+  static const char *const kReasons[] = {
+      nullptr,
+      "names no live descriptor heap",
+      "names a descriptor heap of another type",
+      "runs past the end of its descriptor heap",
+  };
+  refusals_by_reason_[(uint32_t)Reason].fetch_add(1, std::memory_order_relaxed);
   uint64_t n = refusals_.fetch_add(1, std::memory_order_relaxed);
   if (n < 32 || (n & 0xFFF) == 0)
-    WARN("D3D12: ", pCaller, ": descriptor handle 0x", std::hex, Handle, std::dec, " ", pReason, ", ignored (", n + 1,
-         " so far)");
+    WARN("D3D12: ", pCaller, ": descriptor handle 0x", std::hex, Handle, std::dec, " ", kReasons[(uint32_t)Reason],
+         ", ignored (", n + 1, " so far)");
+}
+
+uint64_t
+DescriptorHeapTable::Refusals(Refusal Reason) const {
+  if (Reason == Refusal::Any)
+    return refusals_.load(std::memory_order_relaxed);
+  if (!(uint32_t)Reason || (uint32_t)Reason > (uint32_t)Refusal::Any)
+    return 0;
+  return refusals_by_reason_[(uint32_t)Reason].load(std::memory_order_relaxed);
 }
 
 struct SRVTextureGPUStorage {
@@ -801,5 +817,18 @@ CreateDescriptorHeap(
   }
   return E_INVALIDARG;
 }
+
+#ifdef DXMT_NATIVE
+
+extern "C" __attribute__((visibility("default"))) uint64_t
+dxmt_d3d12_descriptor_refusals(void *device, uint32_t reason) {
+  Com<ID3D12Device> d3d12_device;
+  if (!device || FAILED(static_cast<IUnknown *>(device)->QueryInterface(IID_PPV_ARGS(&d3d12_device))))
+    return 0;
+  auto mtl_device = static_cast<MTLD3D12Device *>(static_cast<ID3D12Device5 *>(d3d12_device.ptr()));
+  return mtl_device->GetDescriptorHeapTable().Refusals((DescriptorHeapTable::Refusal)reason);
+}
+
+#endif
 
 } // namespace dxmt

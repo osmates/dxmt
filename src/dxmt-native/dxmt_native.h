@@ -14,6 +14,8 @@
  *    with (dxn_embedder.h).
  *  - dxmt_open_existing_heap_from_fd: directx-native's D3D12 heap import,
  *    exported only when D3D12 is built in (enable_d3d12).
+ *  - dxmt_d3d12_descriptor_refusals: how many CPU descriptor handles a
+ *    D3D12 device has refused, also only with D3D12.
  */
 
 #ifndef DXMT_NATIVE_H
@@ -68,6 +70,18 @@ int dxmt_d3d11_buffer_external_cookie(void *d3d11_buffer, const void *mapped_ptr
  * or CUSTOM.  The fd is dup'ed; the caller keeps its own. */
 int32_t dxmt_open_existing_heap_from_fd(void *device, int fd, uint64_t offset, uint64_t size, uint32_t heap_type,
                                         uint32_t heap_flags, const void *iid, void **heap);
+
+/* == D3D12 descriptor handles ============================================== */
+
+/* A device logs only some of the handles it refuses; these count all. */
+enum dxmt_descriptor_refusal {
+  DXMT_DESCRIPTOR_REFUSAL_NO_HEAP = 1,
+  DXMT_DESCRIPTOR_REFUSAL_OTHER_TYPE,
+  DXMT_DESCRIPTOR_REFUSAL_PAST_END,
+  DXMT_DESCRIPTOR_REFUSAL_ANY,
+};
+
+uint64_t dxmt_d3d12_descriptor_refusals(void *device, uint32_t reason);
 
 #ifdef __cplusplus
 }

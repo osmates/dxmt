@@ -73,7 +73,12 @@ public:
       D3D12_CPU_DESCRIPTOR_HANDLE Handle, DescriptorHeapClass Class, UINT Count, UINT *pIndex, const char *pCaller
   ) const;
 
-  void Refuse(const char *pCaller, const char *pReason, SIZE_T Handle) const;
+  enum class Refusal : uint32_t { NoHeap = 1, OtherType, PastEnd, Any };
+
+  void Refuse(const char *pCaller, Refusal Reason, SIZE_T Handle) const;
+
+  // Every refusal for `Reason`, logged or not.
+  uint64_t Refusals(Refusal Reason) const;
 
 private:
   struct Entry {
@@ -87,6 +92,7 @@ private:
   std::vector<Entry> entries_ = std::vector<Entry>(1);
   std::deque<uint32_t> free_slots_;
   mutable std::atomic<uint64_t> refusals_{0};
+  mutable std::atomic<uint64_t> refusals_by_reason_[(uint32_t)Refusal::Any]{};
 };
 
 enum class ShaderVisibleDescriptorType {

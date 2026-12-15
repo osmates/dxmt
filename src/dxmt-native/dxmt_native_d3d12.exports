@@ -7,5 +7,6 @@ _D3D12SerializeRootSignature
 _D3D12SerializeVersionedRootSignature
 _D3D12GetInterface
 
-# Embedder API with D3D12, src/d3d12/d3d12_heap.cpp
+# Embedder API with D3D12, src/d3d12/d3d12_heap.cpp and d3d12_descriptor_heap.cpp
 _dxmt_open_existing_heap_from_fd
+_dxmt_d3d12_descriptor_refusals
