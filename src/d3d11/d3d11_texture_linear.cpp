@@ -17,6 +17,7 @@ private:
   Rc<DynamicLinearTexture> dynamic_;
   size_t bytes_per_image_;
   size_t bytes_per_row_;
+  bool allocated_;
 
   using SRVBase = TResourceViewBase<tag_shader_resource_view<TDynamicLinearTexture>>;
 
@@ -59,20 +60,22 @@ TDynamicLinearTexture(
     auto _ = this->texture_->rename(Rc(allocation));
     D3D11_ASSERT(_.ptr() == nullptr);
 
-    if (pInitialData) {
-      if (pInitialData->SysMemPitch != bytes_per_row_) {
-        for (unsigned row = 0; row < this->texture_->height(); row++) {
-          memcpy(
-              ptr_add(allocation->mappedMemory, row * bytes_per_row_),
-              ptr_add(pInitialData->pSysMem, row * pInitialData->SysMemPitch),
-              pInitialData->SysMemPitch);
-        }
-      } else {
-        memcpy(allocation->mappedMemory, pInitialData->pSysMem, bytes_per_image);
-      }
+    allocated_ = allocation->mappedMemory != nullptr;
+    uint32_t row_bytes, _image, _slice;
+    if (allocated_ && pInitialData &&
+        SUCCEEDED(GetLinearTextureLayout(device, *pDesc, 0, row_bytes, _image, _slice, false))) {
+      const size_t rows = this->texture_->height(), pitch = pInitialData->SysMemPitch;
+      // A 1D texture has no pitch.
+      const bool is_1d = tag_texture::dimension == D3D11_RESOURCE_DIMENSION_TEXTURE1D;
+      const size_t copied = is_1d ? row_bytes : std::min<size_t>(row_bytes, pitch);
+      for (size_t row = 0; row < rows; row++)
+        memcpy(
+            ptr_add(allocation->mappedMemory, row * bytes_per_row_), ptr_add(pInitialData->pSysMem, row * pitch), copied
+        );
     }
     dynamic_ = new DynamicLinearTexture(this->texture_.ptr(), flags);
   }
+  bool allocated() const { return allocated_; }
   Rc<StagingResource> staging(UINT) final { return nullptr; }
   Rc<DynamicBuffer> dynamicBuffer(UINT*, UINT*) final { return {}; };
   Rc<DynamicLinearTexture> dynamicLinearTexture(UINT* pBytesPerRow, UINT* pBytesPerImage) final {
@@ -208,9 +211,11 @@ CreateDynamicLinearTexture2D(
   if (HRESULT hr = GetLinearTextureLayout(pDevice, finalDesc, 0, bytesPerRow, bytesPerImage, bufferLen); FAILED(hr))
     return hr;
 
-  *ppTexture = reinterpret_cast<ID3D11Texture2D1 *>(
-      ref(new TDynamicLinearTexture<tag_texture_2d>(&finalDesc, info, pInitialData, bufferLen, bytesPerRow, pDevice))
-  );
+  Com<TDynamicLinearTexture<tag_texture_2d>> texture =
+      new TDynamicLinearTexture<tag_texture_2d>(&finalDesc, info, pInitialData, bufferLen, bytesPerRow, pDevice);
+  if (!texture->allocated())
+    return E_OUTOFMEMORY;
+  *ppTexture = reinterpret_cast<ID3D11Texture2D1 *>(texture.takeOwnership());
   return S_OK;
 }
 
@@ -245,9 +250,11 @@ CreateDynamicLinearTexture1D(
   if (HRESULT hr = GetLinearTextureLayout(pDevice, finalDesc, 0, bytesPerRow, bytesPerImage, bufferLen); FAILED(hr))
     return hr;
 
-  *ppTexture = reinterpret_cast<ID3D11Texture1D *>(
-      ref(new TDynamicLinearTexture<tag_texture_1d>(&finalDesc, info, pInitialData, bufferLen, bytesPerRow, pDevice))
-  );
+  Com<TDynamicLinearTexture<tag_texture_1d>> texture =
+      new TDynamicLinearTexture<tag_texture_1d>(&finalDesc, info, pInitialData, bufferLen, bytesPerRow, pDevice);
+  if (!texture->allocated())
+    return E_OUTOFMEMORY;
+  *ppTexture = reinterpret_cast<ID3D11Texture1D *>(texture.takeOwnership());
   return S_OK;
 }
 

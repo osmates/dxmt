@@ -3339,6 +3339,51 @@ test_texture_limits() {
   }
 }
 
+/* Rows of initial data further apart than a row is long. */
+static void
+test_initial_row_pitch() {
+  const char *T = "initial_row_pitch";
+  Ctx c;
+  if (!create_device(c))
+    return;
+  const UINT size = 16, pitch = 4 << 20;
+  std::vector<uint8_t> source(size * (size_t)pitch, 0xee);
+  std::vector<uint32_t> expected;
+  for (UINT y = 0; y < size; y++)
+    for (UINT x = 0; x < size; x++) {
+      uint32_t texel = 0xff000000 | y << 8 | x;
+      expected.push_back(texel);
+      memcpy(&source[y * (size_t)pitch + x * 4], &texel, 4);
+    }
+  for (auto usage : {D3D11_USAGE_STAGING, D3D11_USAGE_DYNAMIC, D3D11_USAGE_DEFAULT}) {
+    D3D11_TEXTURE2D_DESC desc = {size, size, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, {1, 0}, usage, 0, 0, 0};
+    desc.BindFlags = usage == D3D11_USAGE_STAGING ? 0 : D3D11_BIND_SHADER_RESOURCE;
+    desc.CPUAccessFlags = usage == D3D11_USAGE_STAGING ? D3D11_CPU_ACCESS_READ
+                          : usage == D3D11_USAGE_DYNAMIC ? D3D11_CPU_ACCESS_WRITE : 0;
+    D3D11_SUBRESOURCE_DATA data = {source.data(), pitch, 0};
+    Com<ID3D11Texture2D> texture;
+    CHECK_HR(T, c.device->CreateTexture2D(&desc, &data, &texture));
+    auto image = readback_tex2d(c, texture, 0, 4);
+    CHECK(T, image.size() == expected.size() * 4 && !memcmp(image.data(), expected.data(), image.size()));
+  }
+  // A 1D texture has no pitch.
+  D3D11_TEXTURE1D_DESC desc = {size, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ, 0};
+  D3D11_SUBRESOURCE_DATA data = {source.data(), 0, 0};
+  Com<ID3D11Texture1D> row, dynamic;
+  CHECK_HR(T, c.device->CreateTexture1D(&desc, &data, &row));
+  desc.Usage = D3D11_USAGE_DYNAMIC;
+  desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+  desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+  CHECK_HR(T, c.device->CreateTexture1D(&desc, &data, &dynamic));
+  for (int i = 0; i < 2; i++) {
+    D3D11_MAPPED_SUBRESOURCE mapped;
+    CHECK_HR(T, c.ctx->Map(row, 0, D3D11_MAP_READ, 0, &mapped));
+    CHECK(T, !memcmp(mapped.pData, expected.data(), size * 4));
+    c.ctx->Unmap(row, 0);
+    c.ctx->CopyResource(row, dynamic);
+  }
+}
+
 /* Each of these makes its own device and runs in a process of its own: a crash
  * is one failure and the suite goes on. */
 struct IsolatedTest {
@@ -3353,6 +3398,7 @@ static const IsolatedTest kIsolatedTests[] = {
     {"container_tables", test_container_tables},
     {"program_blocks", test_program_blocks},
     {"texture_limits", test_texture_limits},
+    {"initial_row_pitch", test_initial_row_pitch},
     {"child_keeps_device", test_child_keeps_device},
     {"bound_frees_device", test_bound_frees_device},
     {"release_with_pending_work", test_release_with_pending_work},
