@@ -196,6 +196,14 @@ struct CopySize {
   uint64_t width, height, depth;
 };
 
+// What Metal moves for a texel, or a block, of a plane.
+static uint32_t
+PlaneTexelSize(const MTL_DXGI_FORMAT_DESC &Format, uint32_t Plane) {
+  if (Format.PlanarCount > 1)
+    return Plane ? 1 : 4;
+  return Format.BytesPerTexel;
+}
+
 static uint32_t
 BlockSize(const MTL_DXGI_FORMAT_DESC &Format) {
   return Format.Flag & MTL_DXGI_FORMAT_BC ? 4 : 1;
@@ -219,17 +227,16 @@ CopyInSubresource(uint64_t X, uint64_t Y, uint64_t Z, const CopySize &Size, cons
 static bool
 CopyInFootprint(
     uint64_t X, uint64_t Y, uint64_t Z, const CopySize &Size, const D3D12_PLACED_SUBRESOURCE_FOOTPRINT &At,
-    const MTL_DXGI_FORMAT_DESC &Format, uint64_t DepthPitch, uint64_t BufferLength
+    uint32_t Block, uint32_t TexelSize, uint64_t DepthPitch, uint64_t BufferLength
 ) {
   constexpr uint64_t kMaxExtent = D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION;
   // Keeps the sums below within 64 bits.
   if (At.Offset > BufferLength || At.Footprint.Height > kMaxExtent || X + Size.width > kMaxExtent ||
       Y + Size.height > kMaxExtent || Z + Size.depth > kMaxExtent)
     return false;
-  const uint64_t block = BlockSize(Format);
-  const uint64_t columns = X / block + align(Size.width, block) / block;
-  const uint64_t rows = Y / block + align(Size.height, block) / block;
-  return columns * Format.BytesPerTexel + (rows - 1) * At.Footprint.RowPitch + (Z + Size.depth - 1) * DepthPitch <=
+  const uint64_t columns = X / Block + align(Size.width, Block) / Block;
+  const uint64_t rows = Y / Block + align(Size.height, Block) / Block;
+  return columns * TexelSize + (rows - 1) * At.Footprint.RowPitch + (Z + Size.depth - 1) * DepthPitch <=
          BufferLength - At.Offset;
 }
 
@@ -1045,6 +1052,9 @@ public:
         (pDst->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX &&
          pDst->SubresourceIndex >= GetSubresourceCount(dst_desc)))
       return;
+    // Metal moves every sample, which a buffer or a texture with fewer has no room for.
+    if (src_desc.SampleDesc.Count != dst_desc.SampleDesc.Count)
+      return;
     allocator_->Retain(static_cast<MTLD3D12Resource *>(pSrc->pResource)->texture);
     allocator_->Retain(static_cast<MTLD3D12Resource *>(pSrc->pResource)->buffer);
     allocator_->Retain(static_cast<MTLD3D12Resource *>(pDst->pResource)->texture);
@@ -1098,12 +1108,16 @@ public:
         }
 
         const uint64_t block_width = BlockSize(src_format);
+        const uint32_t texel_size = PlaneTexelSize(dst_format, dst_planar);
+        // Metal sizes the copy by the texture.
+        if (PlaneTexelSize(src_format, dst_planar) != texel_size)
+          return;
         const uint64_t src_depth_pitch = dst->textureType() == WMTTextureType3D
                                    ? (pSrc->PlacedFootprint.Footprint.Height / block_width) * pSrc->PlacedFootprint.Footprint.RowPitch
                                    : 0;
         if (!CopyInFootprint(
-                src_box.left, src_box.top, src_box.front, ConvertCopySize(src_box, 1, 1), pSrc->PlacedFootprint, src_format,
-                src_depth_pitch, src->length()
+                src_box.left, src_box.top, src_box.front, ConvertCopySize(src_box, 1, 1), pSrc->PlacedFootprint,
+                block_width, texel_size, src_depth_pitch, src->length()
             ) ||
             !CopyInSubresource(
                 DstX, DstY, DstZ, ConvertCopySize(src_box, block_width, BlockSize(dst_format)),
@@ -1114,7 +1128,7 @@ public:
         auto &cmd_cp = allocator_->EncodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_texture_withblitoption>();
         cmd_cp.type = WMTBlitCommandCopyFromBufferToTextureWithBlitOption;
         cmd_cp.src = src->current()->buffer();
-        cmd_cp.src_offset = pSrc->PlacedFootprint.Offset + (src_box.left / block_width) * src_format.BytesPerTexel +
+        cmd_cp.src_offset = pSrc->PlacedFootprint.Offset + (src_box.left / block_width) * texel_size +
                             (src_box.top / block_width) * pSrc->PlacedFootprint.Footprint.RowPitch + src_box.front * src_depth_pitch;
         cmd_cp.bytes_per_row = pSrc->PlacedFootprint.Footprint.RowPitch;
         cmd_cp.bytes_per_image = src_depth_pitch;
@@ -1137,6 +1151,9 @@ public:
           return;
         }
         auto src_planar_count = src_format.PlanarCount;
+        const uint32_t texel_size = PlaneTexelSize(src_format, src_planar);
+        if (texel_size != PlaneTexelSize(dst_format, dst_planar))
+          return;
         if (!CopyInSubresource(
                 src_box.left, src_box.top, src_box.front, ConvertCopySize(src_box, 1, 1), full_src_box,
                 BlockSize(src_format)
@@ -1155,8 +1172,9 @@ public:
             WARN("CopyTextureRegion: unmatched planar"); // just in case
             return;
           }
+          if (src_desc.SampleDesc.Count > 1)
+            return RefuseUnsupported(UnsupportedCall::Copy, "CopyTextureRegion of multisampled depth");
 
-          auto texel_size = (dst_planar == 1 || src_planar == 1) ? 1 : 4;
           auto width = src_box.right - src_box.left;
           auto height = src_box.bottom - src_box.top;
           auto bytes_per_row = align(width * texel_size, 256);
@@ -1234,6 +1252,10 @@ public:
         auto src_planar_count = src_format.PlanarCount;
 
         const uint64_t block_width = BlockSize(dst_format);
+        const uint32_t texel_size = PlaneTexelSize(src_format, src_planar);
+        // Metal sizes the copy by the texture.
+        if (PlaneTexelSize(dst_format, src_planar) != texel_size)
+          return;
         const uint64_t dst_depth_pitch = src->textureType() == WMTTextureType3D
                                    ? (pDst->PlacedFootprint.Footprint.Height / block_width) * pDst->PlacedFootprint.Footprint.RowPitch
                                    : 0;
@@ -1243,7 +1265,7 @@ public:
             ) ||
             !CopyInFootprint(
                 DstX, DstY, DstZ, ConvertCopySize(src_box, BlockSize(src_format), block_width), pDst->PlacedFootprint,
-                dst_format, dst_depth_pitch, dst->length()
+                block_width, texel_size, dst_depth_pitch, dst->length()
             ))
           return;
 
@@ -1255,7 +1277,7 @@ public:
         cmd_cp.origin = {src_box.left, src_box.top, src_box.front};
         cmd_cp.size = {src_box.right - src_box.left, src_box.bottom - src_box.top, src_box.back - src_box.front};
         cmd_cp.dst = dst->current()->buffer();
-        cmd_cp.offset = pDst->PlacedFootprint.Offset + (DstX / block_width) * dst_format.BytesPerTexel +
+        cmd_cp.offset = pDst->PlacedFootprint.Offset + (DstX / block_width) * texel_size +
                         (DstY / block_width) * pDst->PlacedFootprint.Footprint.RowPitch + DstZ * dst_depth_pitch;
         cmd_cp.bytes_per_row = pDst->PlacedFootprint.Footprint.RowPitch;
         cmd_cp.bytes_per_image = dst_depth_pitch;
@@ -1279,7 +1301,7 @@ public:
 
     auto DstDesc = pDst->GetDesc();
     auto SrcDesc = pSrc->GetDesc();
-    if (DstDesc.Dimension != SrcDesc.Dimension)
+    if (DstDesc.Dimension != SrcDesc.Dimension || DstDesc.SampleDesc.Count != SrcDesc.SampleDesc.Count)
       return;
 
     if (DstDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ? (!pDst->buffer || !pSrc->buffer)
