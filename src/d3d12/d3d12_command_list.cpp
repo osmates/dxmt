@@ -841,7 +841,7 @@ public:
   ) {
     if (!Recording())
       return;
-    if(!IndexCountPerInstance || !InstanceCount)
+    if (!IndexCountPerInstance || !InstanceCount || !index_buffer)
       return;
     WMTPrimitiveType primitive_type;
     uint32_t cp_count;
@@ -2188,6 +2188,8 @@ public:
     if (dispatch ? !pso_compute_ : !pso_graphics_)
       return;
     if ((!dispatch || sig->UpdateRootArguments) && !rootsig)
+      return;
+    if (sig->CommandType == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED && !sig->UpdateIndexBuffer && !index_buffer)
       return;
     // Every per-command array is carved from the allocator's GPU heap in one piece.
     uint64_t per_command = std::max<uint64_t>(
