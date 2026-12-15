@@ -2502,6 +2502,23 @@ struct EditedShader {
     return *this;
   }
 
+  /* Replaces what follows the program's version and length. */
+  EditedShader &program(const std::vector<uint32_t> &tokens) {
+    const uint32_t old_size = at(chunk + 4), size = (uint32_t)tokens.size() * 4 + 8;
+    auto first = bytes.begin() + chunk + 16;
+    bytes.erase(first, bytes.begin() + chunk + 8 + old_size);
+    bytes.insert(bytes.begin() + chunk + 16, (uint8_t *)tokens.data(), (uint8_t *)tokens.data() + size - 8);
+    at(24) += size - old_size;
+    at(chunk + 4) = size;
+    at(chunk + 12) = size / 4;
+    for (uint32_t i = 0; i < at(28); i++)
+      if (at(32 + i * 4) > chunk)
+        at(32 + i * 4) += size - old_size;
+    return *this;
+  }
+
+  size_t chunk_at(uint32_t i) { return at(32 + i * 4); }
+
   EditedShader &renumber(OperandType type, uint32_t from, uint32_t to) {
     const size_t end = chunk + 8 + at(chunk + 4);
     for (size_t i = chunk + 16; i + 4 < end; i += 4)
@@ -2600,6 +2617,157 @@ test_register_limits() {
   CHECK("register_limits.last_srv_sampler", img.size() == W * H * 4 && px_eq(img, W, 8, 8, 0x99, 0x66, 0x33, 0xff, 0));
 }
 
+static std::vector<uint32_t>
+tokens(std::initializer_list<std::vector<uint32_t>> parts) {
+  std::vector<uint32_t> all;
+  for (auto &part : parts)
+    all.insert(all.end(), part.begin(), part.end());
+  return all;
+}
+
+static const std::vector<uint32_t> kDeclareColor = {0x03000065, 0x001020f2, 0};               /* dcl_output o0.xyzw */
+static const std::vector<uint32_t> kReturn = {0x0100003e};
+/* mov o0.xyzw, l(0.25, 0.5, 0.75, 1) */
+static const std::vector<uint32_t> kMoveColor = {0x08000036, 0x001020f2, 0,          0x00004002,
+                                                 0x3e800000, 0x3f000000, 0x3f400000, 0x3f800000};
+static const std::vector<uint32_t> kMoveZero = {0x08000036, 0x001020f2, 0, 0x00004002, 0, 0, 0, 0};
+
+static bool
+pixel_shader_made(Ctx &c, EditedShader &shader) {
+  Com<ID3D11PixelShader> ps;
+  HRESULT hr = c.device->CreatePixelShader(shader.bytes.data(), shader.bytes.size(), nullptr, &ps);
+  return SUCCEEDED(hr) || ps;
+}
+
+static bool
+draws_color(Ctx &c, EditedShader &shader) {
+  auto img = draw_and_read(
+      c, 16, 16, kQuadFull, 6, dxbc_vs_pass, sizeof(dxbc_vs_pass), shader.bytes.data(), shader.bytes.size()
+  );
+  return img.size() == 16 * 16 * 4 && px_eq(img, 16, 8, 8, 64, 128, 191, 255, 1);
+}
+
+static EditedShader
+pixel_program(std::initializer_list<std::vector<uint32_t>> parts) {
+  return EditedShader(dxbc_ps_color, sizeof(dxbc_ps_color)).program(tokens(parts));
+}
+
+/* Programs whose lengths don't fit what they are in. */
+static void
+test_program_lengths() {
+  const char *T = "program_lengths";
+  Ctx c;
+  if (!create_device(c))
+    return;
+
+  /* dcl_immediateConstantBuffer {{0, 0, 0, 0}, {0.25, 0.5, 0.75, 1}}; mov o0.xyzw, icb[1].xyzw */
+  auto with_table = [](uint32_t length) {
+    return pixel_program(
+        {{0x00001835, length, 0, 0, 0, 0, 0x3e800000, 0x3f000000, 0x3f400000, 0x3f800000},
+         kDeclareColor,
+         {0x05000036, 0x001020f2, 0, 0x00109e46, 1},
+         kReturn}
+    );
+  };
+  auto shader = with_table(10);
+  CHECK("program_lengths.table", draws_color(c, shader));
+  const uint32_t left = shader.at(shader.chunk + 12) - 2;
+  for (uint32_t length : {left + 1, left + 8, 0x400u}) {
+    shader = with_table(length);
+    CHECK((std::string(T) + ".table_of_" + std::to_string(length)).c_str(), !pixel_shader_made(c, shader));
+  }
+
+  auto plain = pixel_program({kDeclareColor, kMoveColor, kReturn});
+  CHECK("program_lengths.plain", draws_color(c, plain));
+  const uint32_t whole = plain.at(plain.chunk + 12);
+  for (uint32_t length : {whole + 1, whole + 8, whole + 0x400, whole - 4, whole - 8, 1u, 0u}) {
+    shader = plain;
+    shader.at(shader.chunk + 12) = length;
+    CHECK((std::string(T) + ".program_of_" + std::to_string(length)).c_str(), !pixel_shader_made(c, shader));
+  }
+
+  /* The last instruction or operand is cut. */
+  std::vector<uint32_t> cut[] = {
+      {0x05000036, 0x001020f2},
+      {0x05000036, 0x001020f2, 0, 0x00109e46},
+      {0x08000036, 0x001020f2, 0, 0x00004002, 0x3e800000},
+      {0x05000036, 0x001020f2, 0, 0x00909e46, 0x0010000a},
+      {0x05000036, 0x001020f2, 0, 0x80100e46},
+      {0x85000036},
+      {0x00001835},
+      {0x03000065, 0x001020f2},
+      {0x04001858, 0x00107000, 0},
+  };
+  for (auto &last : cut) {
+    shader = pixel_program({kDeclareColor, kMoveColor, last});
+    CHECK((std::string(T) + ".cut_" + std::to_string(&last - cut)).c_str(), !pixel_shader_made(c, shader));
+  }
+  shader = pixel_program({kDeclareColor, {0x010007ff}, kMoveColor, kReturn});
+  CHECK("program_lengths.unknown_opcode", !pixel_shader_made(c, shader));
+  for (uint32_t length : {1u, 0u}) {
+    shader = with_table(length);
+    CHECK((std::string(T) + ".table_of_" + std::to_string(length)).c_str(), !pixel_shader_made(c, shader));
+  }
+  /* Never ends and takes memory all the while where it isn't refused. */
+  if (g_fails)
+    return;
+  shader = pixel_program({kDeclareColor, {0x00000036, 0x001020f2, 0, 0x00004001, 0}, kReturn});
+  CHECK("program_lengths.instruction_of_0", !pixel_shader_made(c, shader));
+}
+
+/* An index whose register has an index, and so on. */
+static void
+test_program_nesting() {
+  Ctx c;
+  if (!create_device(c))
+    return;
+  std::vector<uint32_t> nested(400000, 0x0090000a);
+  auto shader = pixel_program({kDeclareColor, {0x7f000036, 0x001020f2, 0}, nested, kReturn});
+  CHECK("program_nesting", !pixel_shader_made(c, shader));
+}
+
+/* Containers whose chunks or signatures don't fit what they are in. */
+static void
+test_container_tables() {
+  const char *T = "container_tables";
+  Ctx c;
+  if (!create_device(c))
+    return;
+  EditedShader whole(dxbc_ps_color, sizeof(dxbc_ps_color));
+  const size_t input = whole.chunk_at(1), last = whole.chunk_at(whole.at(28) - 1);
+  CHECK(T, pixel_shader_made(c, whole));
+  struct {
+    const char *name;
+    size_t offset;
+    uint32_t value;
+  } edits[] = {
+      {"last_chunk_one_more", last + 4, whole.at(last + 4) + 4},
+      {"first_chunk_moved", 32, whole.at(32) + 4},
+      {"input_name_at_end", input + 8 + 8, whole.at(input + 4)},
+      {"input_parameters_moved", input + 8 + 4, 0x10000},
+      {"input_count", input + 8, 0x10000},
+      {"input_count_wraps", input + 8, 0x0aaaaaab},
+      {"input_name_far", input + 8 + 8, 0x7ffffff0},
+      {"last_chunk_wraps", last + 4, 0xfffffff0},
+      {"chunk_count_wraps", 28, 0x40000001},
+  };
+  for (auto &edit : edits) {
+    auto shader = whole;
+    shader.at(edit.offset) = edit.value;
+    CHECK((std::string(T) + "." + edit.name).c_str(), !pixel_shader_made(c, shader));
+  }
+  auto shader = whole;
+  memcpy(&shader.bytes[input], "ISG1", 4);
+  shader.at(input + 8) = 0x08000001;
+  CHECK("container_tables.isg1_count_wraps", !pixel_shader_made(c, shader));
+
+  EditedShader gs(dxbc_gs_green, sizeof(dxbc_gs_green));
+  Com<ID3D11GeometryShader> made;
+  gs.at(gs.chunk_at(2) + 8 + 8) = 7; /* the first output's stream */
+  HRESULT hr = c.device->CreateGeometryShader(gs.bytes.data(), gs.bytes.size(), nullptr, &made);
+  CHECK("container_tables.stream", FAILED(hr) && !made);
+}
+
 /* Each of these makes its own device and runs in a process of its own: a crash
  * is one failure and the suite goes on. */
 struct IsolatedTest {
@@ -2609,6 +2777,9 @@ struct IsolatedTest {
 
 static const IsolatedTest kIsolatedTests[] = {
     {"register_limits", test_register_limits},
+    {"program_lengths", test_program_lengths},
+    {"program_nesting", test_program_nesting},
+    {"container_tables", test_container_tables},
 };
 
 static int

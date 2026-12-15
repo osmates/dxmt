@@ -37,6 +37,7 @@ to_shader_resource_type(D3D10_SB_RESOURCE_DIMENSION dim) {
     return ResourceType::TextureCubeArray;
   }
   assert(0 && "invalid D3D10_SB_RESOURCE_DIMENSION");
+  return ResourceType::Texture2D;
 };
 
 inline ScalerDataType
@@ -59,8 +60,10 @@ to_shader_scaler_type(microsoft::D3D10_SB_RESOURCE_RETURN_TYPE type) {
     break;
   }
   assert(0 && "invalid D3D10_SB_RESOURCE_RETURN_TYPE");
+  return ScalerDataType::Float;
 };
 
+// Returns no blocks for a malformed program.
 std::vector<std::unique_ptr<BasicBlock>>
 read_control_flow(
     D3D10ShaderBinary::CShaderCodeParser &Parser, SM50ShaderInternal *sm50_shader, CSignatureParser &inputParser,
@@ -99,9 +102,13 @@ read_control_flow(
   auto &shader_info = sm50_shader->shader_info;
   auto &func_signature = sm50_shader->func_signature;
 
+  if (Parser.Malformed())
+    return {};
   while (!Parser.EndOfShader()) {
     D3D10ShaderBinary::CInstruction Inst;
     Parser.ParseInstruction(&Inst);
+    if (Parser.Malformed())
+      return {};
 
     switch (Inst.OpCode()) {
 
@@ -338,7 +345,7 @@ read_control_flow(
                         : UINT_MAX;
         break;
       default:
-        DXASSERT_DXBC(false);
+        return {};
       }
       shader_info.cbufferMap[RangeID] = {
           .range =
@@ -364,7 +371,7 @@ read_control_flow(
                         : UINT_MAX;
         break;
       default:
-        DXASSERT_DXBC(false);
+        return {};
       }
       shader_info.samplerMap[RangeID] = {
           .range = {.range_id = RangeID, .lower_bound = LB, .size = RangeSize, .space = Inst.m_SamplerDecl.Space},

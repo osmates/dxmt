@@ -64,6 +64,7 @@ to_shader_resource_type(microsoft::D3D10_SB_RESOURCE_DIMENSION dim) {
     return shader::common::ResourceType::TextureCubeArray;
   }
   assert(0 && "invalid D3D10_SB_RESOURCE_DIMENSION");
+  return shader::common::ResourceType::Texture2D;
 };
 
 inline dxmt::shader::common::ScalerDataType
@@ -86,6 +87,7 @@ to_shader_scaler_type(microsoft::D3D10_SB_RESOURCE_RETURN_TYPE type) {
     break;
   }
   assert(0 && "invalid D3D10_SB_RESOURCE_RETURN_TYPE");
+  return shader::common::ScalerDataType::Float;
 }
 
 uint32_t next_pow2(uint32_t x) {
@@ -978,7 +980,9 @@ AIRCONV_API int SM50Initialize(
 
   CShaderToken *ShaderCode = (CShaderToken *)(BYTE *)codeBlob;
   // 1. Collect information about the shader.
-  D3D10ShaderBinary::CShaderCodeParser CodeParser(ShaderCode);
+  D3D10ShaderBinary::CShaderCodeParser CodeParser(
+    ShaderCode, DXBCParser.GetBlobSize(codeBlobIdx) / sizeof(CShaderToken)
+  );
   CSignatureParser inputParser;
   if (DXBCGetInputSignature(pBytecode, &inputParser) != S_OK) {
     errorOut << "Invalid DXBC bytecode: input signature not found\0";
@@ -1003,6 +1007,10 @@ AIRCONV_API int SM50Initialize(
   }
 
   sm50_shader->bbs = read_control_flow(CodeParser, sm50_shader.get(), inputParser, outputParser);
+  if (sm50_shader->bbs.empty()) {
+    errorOut << "Invalid DXBC bytecode: malformed program\0";
+    SM50_RETURN_ERROR(errorObj, ppError, 1);
+  }
 
   auto &binding_table = shader_info->binding_table;
   auto &binding_table_cbuffer = shader_info->binding_table_cbuffer;

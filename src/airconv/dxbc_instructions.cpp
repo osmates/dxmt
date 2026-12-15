@@ -93,6 +93,7 @@ auto readOperandIndex(
     DXASSERT_DXBC(false);
     break;
   }
+  return 0u;
 };
 
 auto readDstOperand(
@@ -166,6 +167,9 @@ auto readDstOperand(
 
   default:
     assert(0 && "Unhandled operand type");
+    return DstOperandNull{
+      ._ = {.mask = 0, .write_type = write_type},
+    };
   }
 }
 
@@ -190,9 +194,9 @@ auto readSrcOperandSwizzle(const microsoft::D3D10ShaderBinary::COperandBase &O
   }
   default: {
     DXASSERT_DXBC(false && "can not read swizzle from mask");
-    return swizzle_identity;
   }
   }
+  return swizzle_identity;
 }
 
 auto readSrcOperandCommon(
@@ -417,6 +421,10 @@ SrcOperand readSrcOperand(
   default:
     DXASSERT_DXBC(false && "unhandled src operand");
   }
+  return SrcOperandImmediate32{
+    ._ = {swizzle_identity, false, false, read_type},
+    .uvalue = {0, 0, 0, 0},
+  };
 };
 
 auto readSrcOperandResource(
@@ -440,6 +448,9 @@ auto readSrcOperandResource(
     }
   } else {
     assert(0 && "interface resource is not supported yet");
+    return SrcOperandResource{
+      .range_id = ~0u, .index = 0u, .read_swizzle = swizzle_identity
+    };
   }
 }
 
@@ -528,6 +539,7 @@ std::variant<AtomicDstOperandUAV, AtomicOperandTGSM> readAtomicDst(
     };
   }
   assert(0 && "unexpected atomic operation destination");
+  return AtomicDstOperandUAV{.range_id = ~0u, .index = 0u, .mask = 0};
 }
 
 std::variant<SrcOperandResource, SrcOperandUAV, SrcOperandTGSM> readTypelessSrc(
@@ -542,6 +554,9 @@ std::variant<SrcOperandResource, SrcOperandUAV, SrcOperandTGSM> readTypelessSrc(
     return readSrcOperandTGSM(O);
   }
   assert(0 && "unexpected typeless load/store operation destination");
+  return SrcOperandUAV{
+    .range_id = ~0u, .index = 0u, .read_swizzle = swizzle_identity
+  };
 }
 
 std::variant<SrcOperandResource, SrcOperandUAV> readSrcResourceOrUAV(
@@ -553,6 +568,9 @@ std::variant<SrcOperandResource, SrcOperandUAV> readSrcResourceOrUAV(
     return readSrcOperandResource(O, phase);
   }
   assert(0 && "unexpected resource operation destination");
+  return SrcOperandUAV{
+    .range_id = ~0u, .index = 0u, .read_swizzle = swizzle_identity
+  };
 }
 
 auto

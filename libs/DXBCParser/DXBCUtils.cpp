@@ -401,6 +401,22 @@ typedef struct _D3D11_INTERNALSHADER_PARAMETER_FOR_GS
     };
 } D3D11_INTERNALSHADER_PARAMETER_FOR_GS, *LPD3D11_INTERNALSHADER_PARAMETER_FOR_GS;
 
+// Parameters can share one name, so this isn't bounded by the size of the signature.
+static const size_t MaxSemanticNamesSize = 16 << 20;
+
+//---------------------------------------------------------------------------------------------------------------------------------
+// Returns NULL unless all the parameters are within the signature.
+template <typename PARAMETER>
+static const PARAMETER* FindParameterInfo(const D3D10_INTERNALSHADER_SIGNATURE* pHeader, UINT BlobSize)
+{
+    if( pHeader->ParameterInfo > BlobSize ||
+        pHeader->Parameters > (BlobSize - pHeader->ParameterInfo) / sizeof(PARAMETER) )
+    {
+        return NULL;
+    }
+    return (const PARAMETER*)((const BYTE*)pHeader + pHeader->ParameterInfo);
+}
+
 inline D3D10_SB_NAME ConvertToSB(D3D10_NAME Value, UINT SemanticIndex)
 {
     switch (Value)
@@ -596,27 +612,14 @@ HRESULT CSignatureParser::ReadSignature11_1(const void* pSignature, UINT BlobSiz
         return S_OK;
     }
 
-    // If parameter count is less than MaxParameters calculation of SignatureAndParameterInfoSize will not overflow.
-    const UINT MaxParameters = ((UINT_MAX - sizeof(D3D10_INTERNALSHADER_SIGNATURE)) / sizeof(D3D10_INTERNALSHADER_PARAMETER));
-
-    if (pHeader->Parameters > MaxParameters)
+    const D3D11_INTERNALSHADER_PARAMETER_11_1* pParameterInfo = FindParameterInfo<D3D11_INTERNALSHADER_PARAMETER_11_1>(pHeader, BlobSize);
+    if( !pParameterInfo )
     {
         return E_FAIL;
     }
-    
-    UINT ParameterInfoSize = pHeader->Parameters * sizeof(D3D11_INTERNALSHADER_PARAMETER_11_1);
-    UINT SignatureAndParameterInfoSize = ParameterInfoSize + sizeof(D3D10_INTERNALSHADER_SIGNATURE);
-    
-    if (BlobSize < SignatureAndParameterInfoSize)
-    {
-        return E_FAIL;
-    }
-
-    // Keep end pointer around for checking
     const void *pEnd = static_cast<const BYTE*>(pSignature) + BlobSize;
-    const D3D11_INTERNALSHADER_PARAMETER_11_1* pParameterInfo = (D3D11_INTERNALSHADER_PARAMETER_11_1*)((const BYTE*)pSignature + pHeader->ParameterInfo);
     UINT cParameters = pHeader->Parameters;
-    UINT TotalStringLength = 0;
+    size_t TotalStringLength = 0;
     UINT LastRegister = 0;
     for( UINT i = 0; i < cParameters; i++ )
     {
@@ -641,8 +644,12 @@ HRESULT CSignatureParser::ReadSignature11_1(const void* pSignature, UINT BlobSiz
         }
         LastRegister = pParameterInfo[i].Register;
     }
-    UINT TotalParameterSize = pHeader->Parameters*sizeof(D3D11_SIGNATURE_PARAMETER);
-    UINT TotalCharSumsSize = sizeof(UINT)*cParameters; // char sums for each SemanticName
+    if( TotalStringLength > MaxSemanticNamesSize )
+    {
+        return E_FAIL;
+    }
+    size_t TotalParameterSize = cParameters*sizeof(D3D11_SIGNATURE_PARAMETER);
+    size_t TotalCharSumsSize = sizeof(UINT)*cParameters; // char sums for each SemanticName
     m_pSignatureParameters = (D3D11_SIGNATURE_PARAMETER*)malloc((TotalParameterSize + TotalCharSumsSize + TotalStringLength)*sizeof(BYTE));
     if( !m_pSignatureParameters )
     {
@@ -706,27 +713,14 @@ HRESULT CSignatureParser::ReadSignature4(const void* pSignature, UINT BlobSize, 
         return S_OK;
     }
 
-    // If parameter count is less than MaxParameters calculation of SignatureAndParameterInfoSize will not overflow.
-    const UINT MaxParameters = ((UINT_MAX - sizeof(D3D10_INTERNALSHADER_SIGNATURE)) / sizeof(D3D10_INTERNALSHADER_PARAMETER));
-
-    if (pHeader->Parameters > MaxParameters)
+    const D3D10_INTERNALSHADER_PARAMETER* pParameterInfo = FindParameterInfo<D3D10_INTERNALSHADER_PARAMETER>(pHeader, BlobSize);
+    if( !pParameterInfo )
     {
         return E_FAIL;
     }
-    
-    UINT ParameterInfoSize = pHeader->Parameters * sizeof(D3D10_INTERNALSHADER_PARAMETER);
-    UINT SignatureAndParameterInfoSize = ParameterInfoSize + sizeof(D3D10_INTERNALSHADER_SIGNATURE);
-    
-    if (BlobSize < SignatureAndParameterInfoSize)
-    {
-        return E_FAIL;
-    }
-
-    // Keep end pointer around for checking
     const void *pEnd = static_cast<const BYTE*>(pSignature) + BlobSize;
-    const D3D10_INTERNALSHADER_PARAMETER* pParameterInfo = (D3D10_INTERNALSHADER_PARAMETER*)((const BYTE*)pSignature + pHeader->ParameterInfo);
     UINT cParameters = pHeader->Parameters;
-    UINT TotalStringLength = 0;
+    size_t TotalStringLength = 0;
     UINT LastRegister = 0;
     for( UINT i = 0; i < cParameters; i++ )
     {
@@ -751,8 +745,12 @@ HRESULT CSignatureParser::ReadSignature4(const void* pSignature, UINT BlobSize, 
         }
         LastRegister = pParameterInfo[i].Register;
     }
-    UINT TotalParameterSize = pHeader->Parameters*sizeof(D3D11_SIGNATURE_PARAMETER);
-    UINT TotalCharSumsSize = sizeof(UINT)*cParameters; // char sums for each SemanticName
+    if( TotalStringLength > MaxSemanticNamesSize )
+    {
+        return E_FAIL;
+    }
+    size_t TotalParameterSize = cParameters*sizeof(D3D11_SIGNATURE_PARAMETER);
+    size_t TotalCharSumsSize = sizeof(UINT)*cParameters; // char sums for each SemanticName
     m_pSignatureParameters = (D3D11_SIGNATURE_PARAMETER*)malloc((TotalParameterSize + TotalCharSumsSize + TotalStringLength)*sizeof(BYTE));
     if( !m_pSignatureParameters )
     {
@@ -889,28 +887,14 @@ HRESULT CSignatureParser5::ReadSignature11_1(const void* pSignature, UINT BlobSi
         return S_OK;
     }
 
-    // If parameter count is less than MaxParameters calculation of SignatureAndParameterInfoSize will not overflow.
-    const UINT MaxParameters = ((UINT_MAX - sizeof(D3D10_INTERNALSHADER_SIGNATURE)) / sizeof(D3D11_INTERNALSHADER_PARAMETER_11_1));
-
-    if (pHeader->Parameters > MaxParameters)
+    const D3D11_INTERNALSHADER_PARAMETER_11_1* pParameterInfo = FindParameterInfo<D3D11_INTERNALSHADER_PARAMETER_11_1>(pHeader, BlobSize);
+    if( !pParameterInfo )
     {
         return E_FAIL;
     }
-    
-    UINT ParameterInfoSize = pHeader->Parameters * sizeof(D3D11_INTERNALSHADER_PARAMETER_11_1);
-    UINT SignatureAndParameterInfoSize = ParameterInfoSize + sizeof(D3D10_INTERNALSHADER_SIGNATURE);
-    
-    if (BlobSize < SignatureAndParameterInfoSize)
-    {
-        return E_FAIL;
-    }
-
-    // Keep end pointer around for checking
     const void *pEnd = static_cast<const BYTE*>(pSignature) + BlobSize;
-    
-    const D3D11_INTERNALSHADER_PARAMETER_11_1* pParameterInfo = (D3D11_INTERNALSHADER_PARAMETER_11_1*)((const BYTE*)pSignature + pHeader->ParameterInfo);
     UINT cParameters = pHeader->Parameters;
-    UINT TotalStringLength = 0;
+    size_t TotalStringLength = 0;
     UINT StreamParameters[D3D11_SO_STREAM_COUNT] = {0};
     UINT i = 0;
     for( UINT s = 0; s < D3D11_SO_STREAM_COUNT; s++ )
@@ -949,8 +933,17 @@ HRESULT CSignatureParser5::ReadSignature11_1(const void* pSignature, UINT BlobSi
             m_NumSigs = s + 1;
         }
     }
-    UINT TotalParameterSize = pHeader->Parameters*sizeof(D3D11_SIGNATURE_PARAMETER);
-    UINT TotalCharSumsSize = sizeof(UINT)*cParameters; // char sums for each SemanticName
+    if( i != cParameters )
+    {
+        // A stream past the last, or out of order.
+        return E_FAIL;
+    }
+    if( TotalStringLength > MaxSemanticNamesSize )
+    {
+        return E_FAIL;
+    }
+    size_t TotalParameterSize = cParameters*sizeof(D3D11_SIGNATURE_PARAMETER);
+    size_t TotalCharSumsSize = sizeof(UINT)*cParameters; // char sums for each SemanticName
     m_pSignatureParameters = (D3D11_SIGNATURE_PARAMETER*)malloc((TotalParameterSize + TotalCharSumsSize + TotalStringLength)*sizeof(BYTE));
     if( !m_pSignatureParameters )
     {
@@ -1022,28 +1015,14 @@ HRESULT CSignatureParser5::ReadSignature5(const void* pSignature, UINT BlobSize,
         return S_OK;
     }
 
-    // If parameter count is less than MaxParameters calculation of SignatureAndParameterInfoSize will not overflow.
-    const UINT MaxParameters = ((UINT_MAX - sizeof(D3D10_INTERNALSHADER_SIGNATURE)) / sizeof(D3D11_INTERNALSHADER_PARAMETER_FOR_GS));
-
-    if (pHeader->Parameters > MaxParameters)
+    const D3D11_INTERNALSHADER_PARAMETER_FOR_GS* pParameterInfo = FindParameterInfo<D3D11_INTERNALSHADER_PARAMETER_FOR_GS>(pHeader, BlobSize);
+    if( !pParameterInfo )
     {
         return E_FAIL;
     }
-    
-    UINT ParameterInfoSize = pHeader->Parameters * sizeof(D3D11_INTERNALSHADER_PARAMETER_FOR_GS);
-    UINT SignatureAndParameterInfoSize = ParameterInfoSize + sizeof(D3D10_INTERNALSHADER_SIGNATURE);
-    
-    if (BlobSize < SignatureAndParameterInfoSize)
-    {
-        return E_FAIL;
-    }
-
-    // Keep end pointer around for checking
     const void *pEnd = static_cast<const BYTE*>(pSignature) + BlobSize;
-    
-    const D3D11_INTERNALSHADER_PARAMETER_FOR_GS* pParameterInfo = (D3D11_INTERNALSHADER_PARAMETER_FOR_GS*)((const BYTE*)pSignature + pHeader->ParameterInfo);
     UINT cParameters = pHeader->Parameters;
-    UINT TotalStringLength = 0;
+    size_t TotalStringLength = 0;
     UINT StreamParameters[D3D11_SO_STREAM_COUNT] = {0};
     UINT i = 0;
     for( UINT s = 0; s < D3D11_SO_STREAM_COUNT; s++ )
@@ -1082,8 +1061,17 @@ HRESULT CSignatureParser5::ReadSignature5(const void* pSignature, UINT BlobSize,
             m_NumSigs = s + 1;
         }
     }
-    UINT TotalParameterSize = pHeader->Parameters*sizeof(D3D11_SIGNATURE_PARAMETER);
-    UINT TotalCharSumsSize = sizeof(UINT)*cParameters; // char sums for each SemanticName
+    if( i != cParameters )
+    {
+        // A stream past the last, or out of order.
+        return E_FAIL;
+    }
+    if( TotalStringLength > MaxSemanticNamesSize )
+    {
+        return E_FAIL;
+    }
+    size_t TotalParameterSize = cParameters*sizeof(D3D11_SIGNATURE_PARAMETER);
+    size_t TotalCharSumsSize = sizeof(UINT)*cParameters; // char sums for each SemanticName
     m_pSignatureParameters = (D3D11_SIGNATURE_PARAMETER*)malloc((TotalParameterSize + TotalCharSumsSize + TotalStringLength)*sizeof(BYTE));
     if( !m_pSignatureParameters )
     {

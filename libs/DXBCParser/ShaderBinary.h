@@ -1417,15 +1417,13 @@ class CShaderAsm {};
 
 class CShaderCodeParser {
 public:
-  CShaderCodeParser()
-      : m_pCurrentToken(NULL), m_pShaderCode(NULL), m_pShaderEndToken(NULL) {
-  }
-  CShaderCodeParser(CONST CShaderToken *pBuffer)
-      : m_pCurrentToken(NULL), m_pShaderCode(NULL), m_pShaderEndToken(NULL) {
-    SetShader(pBuffer);
+  CShaderCodeParser(CONST CShaderToken *pBuffer, UINT SizeInTokens) {
+    SetShader(pBuffer, SizeInTokens);
   }
   ~CShaderCodeParser() {}
-  void SetShader(CONST CShaderToken *pBuffer);
+  void SetShader(CONST CShaderToken *pBuffer, UINT SizeInTokens);
+  // Set once a read would leave the program. What was parsed isn't usable then.
+  bool Malformed() const { return m_bMalformed; }
   void ParseInstruction(CInstruction *pInstruction);
   void ParseIndex(COperandIndex *pOperandIndex,
                   D3D10_SB_OPERAND_INDEX_REPRESENTATION IndexType);
@@ -1439,7 +1437,6 @@ public:
   UINT CurrentTokenOffsetInBytes() {
     return CurrentTokenOffset() * sizeof(CShaderToken);
   }
-  void SetCurrentTokenOffset(UINT Offset);
 
   CONST CShaderToken *ParseOperandAt(COperandBase *pOperand,
                                      CONST CShaderToken *pBuffer,
@@ -1461,10 +1458,17 @@ public:
   }
 
 protected:
+  CShaderToken NextToken();
+  UINT *CopyTokens(UINT Count);
+  UINT TokensLeft() const { return (UINT)(m_pShaderEndToken - m_pCurrentToken); }
+  void ParseRelativeIndex(COperandIndex *pOperandIndex);
+
   const CShaderToken *m_pCurrentToken;
   const CShaderToken *m_pShaderCode;
-  // Points to the last token of the current shader
+  // Points past the last token of the current shader
   const CShaderToken *m_pShaderEndToken;
+  UINT m_IndexDepth = 0;
+  bool m_bMalformed = false;
 };
 
 }; // namespace D3D10ShaderBinary

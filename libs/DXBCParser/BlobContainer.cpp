@@ -39,51 +39,27 @@ HRESULT CDXBCParser::ReadDXBC( const void* pContainer, UINT ContainerSizeInBytes
     {
         return E_FAIL;
     }
-    const void* pContainerEnd = ((const BYTE*)pHeader + ContainerSizeInBytes);
-    if (pContainerEnd < pContainer)
-    {
-        return E_FAIL;
-    }
     UINT* pIndex = (UINT*)((BYTE*)pHeader + sizeof( DXBCHeader ));
-    if ((const BYTE*)pContainer + sizeof( UINT ) * pHeader->BlobCount < (const BYTE*)pContainer)
-    {
-        return E_FAIL; // overflow would break the calculation of OffsetOfCurrentSegmentEnd below
-    }
-    UINT OffsetOfCurrentSegmentEnd = (UINT)((BYTE*)pIndex - (const BYTE*)pContainer + sizeof( UINT ) * pHeader->BlobCount - 1);
     // Is the entire index within the container?
-    if (OffsetOfCurrentSegmentEnd >= ContainerSizeInBytes)
+    if (pHeader->BlobCount > (ContainerSizeInBytes - sizeof( DXBCHeader )) / sizeof( UINT ))
     {
         return E_FAIL;
     }
     // Is each blob in the index directly after the previous entry and not past the end of the container?
-    UINT OffsetOfLastSegmentEnd = OffsetOfCurrentSegmentEnd;
+    size_t SegmentEnd = sizeof( DXBCHeader ) + sizeof( UINT ) * pHeader->BlobCount;
     for (UINT b = 0; b < pHeader->BlobCount; b++)
     {
-        DXBCBlobHeader* pBlobHeader = (DXBCBlobHeader*)((const BYTE*)pContainer + pIndex[b]);
-        DXBCBlobHeader* pAfterBlobHeader = pBlobHeader + 1;
-
-        if (pAfterBlobHeader < pBlobHeader || pAfterBlobHeader > pContainerEnd)
+        if (pIndex[b] != SegmentEnd || ContainerSizeInBytes - SegmentEnd < sizeof( DXBCBlobHeader ))
         {
             return E_FAIL;
         }
-        if (((BYTE*)pBlobHeader < (const BYTE*)pContainer) || (pIndex[b] + sizeof( DXBCBlobHeader ) < pIndex[b]))
-        {
-            return E_FAIL; // overflow because of bad pIndex[b] value
-        }
-        if (pIndex[b] + sizeof( DXBCBlobHeader ) + pBlobHeader->BlobSize < pIndex[b])
-        {
-            return E_FAIL; // overflow because of bad pBlobHeader->BlobSize value
-        }
-        OffsetOfCurrentSegmentEnd = pIndex[b] + sizeof( DXBCBlobHeader ) + pBlobHeader->BlobSize - 1;
-        if (OffsetOfCurrentSegmentEnd >= ContainerSizeInBytes)
+        SegmentEnd += sizeof( DXBCBlobHeader );
+        const UINT BlobSize = ((const DXBCBlobHeader*)((const BYTE*)pContainer + pIndex[b]))->BlobSize;
+        if (BlobSize > ContainerSizeInBytes - SegmentEnd)
         {
             return E_FAIL;
         }
-        if (OffsetOfLastSegmentEnd != pIndex[b] - 1)
-        {
-            return E_FAIL;
-        }
-        OffsetOfLastSegmentEnd = OffsetOfCurrentSegmentEnd;
+        SegmentEnd += BlobSize;
     }
 
     // Ok, satisfied with integrity of container, store info.

@@ -223,7 +223,7 @@ constexpr air::MSLScalerOrVectorType to_msl_type(RegisterComponentType type) {
   default:
   case RegisterComponentType::Unknown: {
     assert(0 && "unknown component type");
-    break;
+    return air::msl_float4;
   }
   case RegisterComponentType::Uint:
     return air::msl_uint4;

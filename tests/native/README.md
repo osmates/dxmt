@@ -70,6 +70,8 @@ listed in `kIsolatedTests`; `./d3d11_test --only <name>` runs one.  They cover:
 
 - shaders that declare registers up to and past the last slot of each kind, in
   every stage
+- containers, signatures and programs whose counts, offsets and lengths don't
+  fit what they are in
 
 Shaders are compiled offline with fxc (SM 5.0), or with `D3DCompile` of
 Windows' `d3dcompiler_47.dll`, which fxc uses, and embedded as DXBC

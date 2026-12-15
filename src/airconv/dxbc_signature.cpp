@@ -45,6 +45,7 @@ to_air_interpolation(microsoft::D3D10_SB_INTERPOLATION_MODE mode) {
     return air::Interpolation::center_no_perspective;
   default:
     assert(0 && "Unexpected D3D10_SB_INTERPOLATION_MODE");
+    return air::Interpolation::center_perspective;
   }
 }
 

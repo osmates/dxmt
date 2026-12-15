@@ -357,11 +357,37 @@ GlobalInfoInitializer init;
 //
 //*****************************************************************************
 
-void CShaderCodeParser::SetShader(CONST CShaderToken *pBuffer) {
+void CShaderCodeParser::SetShader(CONST CShaderToken *pBuffer,
+                                  UINT SizeInTokens) {
+  static const CShaderToken Empty[2] = {0, 2};
+  m_bMalformed = SizeInTokens < 2 || pBuffer[1] < 2 || pBuffer[1] > SizeInTokens;
+  if (m_bMalformed)
+    pBuffer = Empty;
   m_pShaderCode = pBuffer;
   m_pShaderEndToken = pBuffer + pBuffer[1];
   // First OpCode token
   m_pCurrentToken = &pBuffer[2];
+}
+
+CShaderToken CShaderCodeParser::NextToken() {
+  if (m_pCurrentToken >= m_pShaderEndToken) {
+    m_bMalformed = true;
+    return 0;
+  }
+  return *m_pCurrentToken++;
+}
+
+UINT *CShaderCodeParser::CopyTokens(UINT Count) {
+  if (Count > TokensLeft()) {
+    m_bMalformed = true;
+    return NULL;
+  }
+  UINT *pTokens = (UINT *)malloc(Count * sizeof(UINT));
+  if (pTokens)
+    memcpy(pTokens, m_pCurrentToken, Count * sizeof(UINT));
+  else
+    m_bMalformed = true;
+  return pTokens;
 }
 
 D3D10_SB_TOKENIZED_PROGRAM_TYPE CShaderCodeParser::ShaderType() {
@@ -371,10 +397,6 @@ D3D10_SB_TOKENIZED_PROGRAM_TYPE CShaderCodeParser::ShaderType() {
 
 UINT CShaderCodeParser::CurrentTokenOffset() const {
   return (UINT)(m_pCurrentToken - m_pShaderCode);
-}
-
-void CShaderCodeParser::SetCurrentTokenOffset(UINT Offset) {
-  m_pCurrentToken = m_pShaderCode + Offset;
 }
 
 UINT CShaderCodeParser::ShaderLengthInTokens() { return m_pShaderCode[1]; }
@@ -392,45 +414,49 @@ void CShaderCodeParser::ParseIndex(
     D3D10_SB_OPERAND_INDEX_REPRESENTATION IndexType) {
   switch (IndexType) {
   case D3D10_SB_OPERAND_INDEX_IMMEDIATE32:
-    pOperandIndex->m_RegIndex = *m_pCurrentToken++;
+    pOperandIndex->m_RegIndex = NextToken();
     pOperandIndex->m_ComponentName = D3D10_SB_4_COMPONENT_X;
     pOperandIndex->m_RelRegType = D3D10_SB_OPERAND_TYPE_IMMEDIATE32;
     break;
   case D3D10_SB_OPERAND_INDEX_IMMEDIATE64:
-    pOperandIndex->m_RegIndexA[0] = *m_pCurrentToken++;
-    pOperandIndex->m_RegIndexA[1] = *m_pCurrentToken++;
+    pOperandIndex->m_RegIndexA[0] = NextToken();
+    pOperandIndex->m_RegIndexA[1] = NextToken();
     pOperandIndex->m_ComponentName = D3D10_SB_4_COMPONENT_X;
     pOperandIndex->m_RelRegType = D3D10_SB_OPERAND_TYPE_IMMEDIATE64;
     break;
-  case D3D10_SB_OPERAND_INDEX_RELATIVE: {
-    COperand operand;
-    ParseOperand(&operand);
-    pOperandIndex->m_RelIndex = operand.m_Index[0].m_RegIndex;
-    pOperandIndex->m_RelIndex1 = operand.m_Index[1].m_RegIndex;
-    pOperandIndex->m_RelRegType = operand.m_Type;
-    pOperandIndex->m_IndexDimension = operand.m_IndexDimension;
-    pOperandIndex->m_ComponentName = operand.m_ComponentName;
-    pOperandIndex->m_MinPrecision = operand.m_MinPrecision;
+  case D3D10_SB_OPERAND_INDEX_RELATIVE:
+    ParseRelativeIndex(pOperandIndex);
     break;
-  }
-  case D3D10_SB_OPERAND_INDEX_IMMEDIATE32_PLUS_RELATIVE: {
-    pOperandIndex->m_RegIndex = *m_pCurrentToken++;
-    COperand operand;
-    ParseOperand(&operand);
-    pOperandIndex->m_RelIndex = operand.m_Index[0].m_RegIndex;
-    pOperandIndex->m_RelIndex1 = operand.m_Index[1].m_RegIndex;
-    pOperandIndex->m_RelRegType = operand.m_Type;
-    pOperandIndex->m_IndexDimension = operand.m_IndexDimension;
-    pOperandIndex->m_ComponentName = operand.m_ComponentName;
-    pOperandIndex->m_MinPrecision = operand.m_MinPrecision;
-  } break;
+  case D3D10_SB_OPERAND_INDEX_IMMEDIATE32_PLUS_RELATIVE:
+    pOperandIndex->m_RegIndex = NextToken();
+    ParseRelativeIndex(pOperandIndex);
+    break;
   default:
-    throw E_FAIL;
+    m_bMalformed = true;
+    break;
   }
 }
 
+void CShaderCodeParser::ParseRelativeIndex(COperandIndex *pOperandIndex) {
+  // Each level is a call, and the shader decides how many there are.
+  if (m_IndexDepth == 8) {
+    m_bMalformed = true;
+    return;
+  }
+  m_IndexDepth++;
+  COperand operand;
+  ParseOperand(&operand);
+  m_IndexDepth--;
+  pOperandIndex->m_RelIndex = operand.m_Index[0].m_RegIndex;
+  pOperandIndex->m_RelIndex1 = operand.m_Index[1].m_RegIndex;
+  pOperandIndex->m_RelRegType = operand.m_Type;
+  pOperandIndex->m_IndexDimension = operand.m_IndexDimension;
+  pOperandIndex->m_ComponentName = operand.m_ComponentName;
+  pOperandIndex->m_MinPrecision = operand.m_MinPrecision;
+}
+
 void CShaderCodeParser::ParseOperand(COperandBase *pOperand) {
-  CShaderToken Token = *m_pCurrentToken++;
+  CShaderToken Token = NextToken();
 
   pOperand->m_Type = DECODE_D3D10_SB_OPERAND_TYPE(Token);
   pOperand->m_NumComponents = DECODE_D3D10_SB_OPERAND_NUM_COMPONENTS(Token);
@@ -482,7 +508,8 @@ void CShaderCodeParser::ParseOperand(COperandBase *pOperand) {
         break;
       }
       default:
-        throw E_FAIL;
+        m_bMalformed = true;
+        break;
       }
     }
     pOperand->m_IndexDimension = DECODE_D3D10_SB_OPERAND_INDEX_DIMENSION(Token);
@@ -500,7 +527,7 @@ void CShaderCodeParser::ParseOperand(COperandBase *pOperand) {
 
   // Extended operand
   if (pOperand->m_bExtendedOperand) {
-    Token = *m_pCurrentToken++;
+    Token = NextToken();
     pOperand->m_ExtendedOperandType =
         DECODE_D3D10_SB_EXTENDED_OPERAND_TYPE(Token);
     if (pOperand->m_ExtendedOperandType == D3D10_SB_EXTENDED_OPERAND_MODIFIER) {
@@ -514,7 +541,7 @@ void CShaderCodeParser::ParseOperand(COperandBase *pOperand) {
   case D3D10_SB_OPERAND_TYPE_IMMEDIATE32:
   case D3D10_SB_OPERAND_TYPE_IMMEDIATE64:
     for (UINT i = 0; i < NumComponents; i++) {
-      pOperand->m_Value[i] = *m_pCurrentToken++;
+      pOperand->m_Value[i] = NextToken();
     }
     break;
   default:
@@ -534,7 +561,12 @@ void CShaderCodeParser::ParseOperand(COperandBase *pOperand) {
 void CShaderCodeParser::ParseInstruction(CInstruction *pInstruction) {
   pInstruction->Clear(true);
   const CShaderToken *pStart = m_pCurrentToken;
-  const CShaderToken Token = *m_pCurrentToken++;
+  const UINT TokensAtStart = TokensLeft();
+  const CShaderToken Token = NextToken();
+  if (!IsOpCodeValid(DECODE_D3D10_SB_OPCODE_TYPE(Token))) {
+    m_bMalformed = true;
+    return;
+  }
   pInstruction->m_OpCode = DECODE_D3D10_SB_OPCODE_TYPE(Token);
   pInstruction->m_OpClass = g_InstructionInfo[pInstruction->m_OpCode].m_OpClass;
   pInstruction->m_PreciseMask =
@@ -542,6 +574,7 @@ void CShaderCodeParser::ParseInstruction(CInstruction *pInstruction) {
   pInstruction->m_bSaturate =
       DECODE_IS_D3D10_SB_INSTRUCTION_SATURATE_ENABLED(Token);
   UINT InstructionLength = DECODE_D3D10_SB_TOKENIZED_INSTRUCTION_LENGTH(Token);
+  UINT NumComponents;
   pInstruction->m_NumOperands =
       GetNumInstructionOperands(pInstruction->m_OpCode);
 
@@ -553,7 +586,7 @@ void CShaderCodeParser::ParseInstruction(CInstruction *pInstruction) {
       ((pInstruction->m_OpCode == D3D11_SB_OPCODE_DCL_INTERFACE) ||
        (pInstruction->m_OpCode == D3D11_SB_OPCODE_DCL_FUNCTION_TABLE))) {
     pInstruction->m_ExtendedOpCodeCount = 1;
-    CShaderToken Token = *m_pCurrentToken++;
+    CShaderToken Token = NextToken();
     // these instructions may be longer than can fit in the normal
     // instructionlength field
     InstructionLength = (UINT)(Token);
@@ -563,7 +596,7 @@ void CShaderCodeParser::ParseInstruction(CInstruction *pInstruction) {
          i < (bExtended ? D3D11_SB_MAX_SIMULTANEOUS_EXTENDED_OPCODES : 0);
          i++) {
       pInstruction->m_ExtendedOpCodeCount++;
-      CShaderToken Token = *m_pCurrentToken++;
+      CShaderToken Token = NextToken();
       bExtended = DECODE_IS_D3D10_SB_OPCODE_EXTENDED(Token);
       pInstruction->m_OpCodeEx[i] = DECODE_D3D10_SB_EXTENDED_OPCODE_TYPE(Token);
       switch (pInstruction->m_OpCodeEx[i]) {
@@ -609,22 +642,18 @@ void CShaderCodeParser::ParseInstruction(CInstruction *pInstruction) {
     pInstruction->m_bSaturate = false;
     pInstruction->m_NumOperands = 0;
 
-    // not bothering to keep custom-data for now. TODO: store
     pInstruction->m_CustomData.Type = DECODE_D3D10_SB_CUSTOMDATA_CLASS(Token);
-    InstructionLength = *m_pCurrentToken;
-    if (*m_pCurrentToken < 2) {
-      InstructionLength = 2;
-      pInstruction->m_CustomData.pData = 0;
-      pInstruction->m_CustomData.DataSizeInBytes = 0;
+    // Counts the opcode and itself.
+    InstructionLength = NextToken();
+    if (InstructionLength < 2) {
+      m_bMalformed = true;
     } else {
-      pInstruction->m_CustomData.DataSizeInBytes = (*m_pCurrentToken - 2) * 4;
-      pInstruction->m_CustomData.pData =
-          malloc((*m_pCurrentToken - 2) * sizeof(UINT));
+      pInstruction->m_CustomData.pData = CopyTokens(InstructionLength - 2);
       if (NULL == pInstruction->m_CustomData.pData) {
-        throw E_OUTOFMEMORY;
+        break;
       }
-      memcpy(pInstruction->m_CustomData.pData, m_pCurrentToken + 1,
-             (*m_pCurrentToken - 2) * 4);
+      pInstruction->m_CustomData.DataSizeInBytes =
+          (InstructionLength - 2) * sizeof(UINT);
 
       switch (pInstruction->m_CustomData.Type) {
       case D3D11_SB_CUSTOMDATA_SHADER_MESSAGE: {
@@ -656,7 +685,8 @@ void CShaderCodeParser::ParseInstruction(CInstruction *pInstruction) {
         pMessage->pOperands =
             (COperand *)malloc(NumOperands * sizeof(COperand));
         if (!pMessage->pOperands) {
-          throw E_OUTOFMEMORY;
+          m_bMalformed = true;
+          break;
         }
 
         CONST CShaderToken *pOperands = (CShaderToken *)&pData[5];
@@ -685,8 +715,9 @@ void CShaderCodeParser::ParseInstruction(CInstruction *pInstruction) {
       }
       case D3D10_SB_CUSTOMDATA_COMMENT: {
         // Guarantee that the C string comment is Null-terminated
-        *((LPSTR)pInstruction->m_CustomData.pData +
-          pInstruction->m_CustomData.DataSizeInBytes - 1) = '\0';
+        if (pInstruction->m_CustomData.DataSizeInBytes)
+          *((LPSTR)pInstruction->m_CustomData.pData +
+            pInstruction->m_CustomData.DataSizeInBytes - 1) = '\0';
         break;
       }
       default:
@@ -695,15 +726,11 @@ void CShaderCodeParser::ParseInstruction(CInstruction *pInstruction) {
     }
     break;
   case D3D11_SB_OPCODE_DCL_FUNCTION_BODY:
-    pInstruction->m_FunctionBodyDecl.FunctionBodyNumber =
-        (UINT)(*m_pCurrentToken);
-    m_pCurrentToken++;
+    pInstruction->m_FunctionBodyDecl.FunctionBodyNumber = NextToken();
     break;
   case D3D11_SB_OPCODE_DCL_FUNCTION_TABLE:
-    pInstruction->m_FunctionTableDecl.FunctionTableNumber =
-        (UINT)(*m_pCurrentToken);
-    m_pCurrentToken++;
-    pInstruction->m_FunctionTableDecl.TableLength = (UINT)(*m_pCurrentToken);
+    pInstruction->m_FunctionTableDecl.FunctionTableNumber = NextToken();
+    pInstruction->m_FunctionTableDecl.TableLength = NextToken();
 
     // opcode
     // instruction length if extended instruction
@@ -714,32 +741,23 @@ void CShaderCodeParser::ParseInstruction(CInstruction *pInstruction) {
            (3 + (bExtended ? 1 : 0) +
             pInstruction->m_FunctionTableDecl.TableLength));
 
-    pInstruction->m_FunctionTableDecl.pFunctionIdentifiers = (UINT *)malloc(
-        pInstruction->m_FunctionTableDecl.TableLength * sizeof(UINT));
-
-    if (NULL == pInstruction->m_FunctionTableDecl.pFunctionIdentifiers) {
-      throw E_OUTOFMEMORY;
-    }
-
-    m_pCurrentToken++;
-
-    memcpy(pInstruction->m_FunctionTableDecl.pFunctionIdentifiers,
-           m_pCurrentToken,
-           pInstruction->m_FunctionTableDecl.TableLength * sizeof(UINT));
+    pInstruction->m_FunctionTableDecl.pFunctionIdentifiers =
+        CopyTokens(pInstruction->m_FunctionTableDecl.TableLength);
     break;
   case D3D11_SB_OPCODE_DCL_INTERFACE:
     pInstruction->m_InterfaceDecl.bDynamicallyIndexed =
         DECODE_D3D11_SB_INTERFACE_INDEXED_BIT(Token);
-    pInstruction->m_InterfaceDecl.InterfaceNumber = (WORD)(*m_pCurrentToken);
-    m_pCurrentToken++;
-    pInstruction->m_InterfaceDecl.ExpectedTableSize = (UINT)(*m_pCurrentToken);
-    m_pCurrentToken++;
-    // there's a limit of 64k types, so that gives a max length on this table.
-    pInstruction->m_InterfaceDecl.TableLength =
-        DECODE_D3D11_SB_INTERFACE_TABLE_LENGTH(*m_pCurrentToken);
-    // this puts a limit on the size of interface arrays at 64k
-    pInstruction->m_InterfaceDecl.ArrayLength =
-        DECODE_D3D11_SB_INTERFACE_ARRAY_LENGTH(*m_pCurrentToken);
+    pInstruction->m_InterfaceDecl.InterfaceNumber = (WORD)NextToken();
+    pInstruction->m_InterfaceDecl.ExpectedTableSize = NextToken();
+    {
+      const CShaderToken Lengths = NextToken();
+      // there's a limit of 64k types, so that gives a max length on this table.
+      pInstruction->m_InterfaceDecl.TableLength =
+          DECODE_D3D11_SB_INTERFACE_TABLE_LENGTH(Lengths);
+      // this puts a limit on the size of interface arrays at 64k
+      pInstruction->m_InterfaceDecl.ArrayLength =
+          DECODE_D3D11_SB_INTERFACE_ARRAY_LENGTH(Lengths);
+    }
 
     // opcode
     // instruction length if extended instruction
@@ -750,21 +768,11 @@ void CShaderCodeParser::ParseInstruction(CInstruction *pInstruction) {
     assert(InstructionLength == (4 + (bExtended ? 1 : 0) +
                                  pInstruction->m_InterfaceDecl.TableLength));
 
-    pInstruction->m_InterfaceDecl.pFunctionTableIdentifiers = (UINT *)malloc(
-        pInstruction->m_InterfaceDecl.TableLength * sizeof(UINT));
-
-    if (NULL == pInstruction->m_InterfaceDecl.pFunctionTableIdentifiers) {
-      throw E_OUTOFMEMORY;
-    }
-
-    m_pCurrentToken++;
-
-    memcpy(pInstruction->m_InterfaceDecl.pFunctionTableIdentifiers,
-           m_pCurrentToken,
-           pInstruction->m_InterfaceDecl.TableLength * sizeof(UINT));
+    pInstruction->m_InterfaceDecl.pFunctionTableIdentifiers =
+        CopyTokens(pInstruction->m_InterfaceDecl.TableLength);
     break;
   case D3D11_SB_OPCODE_INTERFACE_CALL:
-    pInstruction->m_InterfaceCall.FunctionIndex = *m_pCurrentToken++;
+    pInstruction->m_InterfaceCall.FunctionIndex = NextToken();
     pInstruction->m_InterfaceCall.pInterfaceOperand = pInstruction->m_Operands;
     ParseOperand(pInstruction->m_InterfaceCall.pInterfaceOperand);
     break;
@@ -772,20 +780,18 @@ void CShaderCodeParser::ParseInstruction(CInstruction *pInstruction) {
     pInstruction->m_ResourceDecl.Dimension =
         DECODE_D3D10_SB_RESOURCE_DIMENSION(Token);
     ParseOperand(&pInstruction->m_Operands[0]);
-    pInstruction->m_ResourceDecl.ReturnType[0] =
-        DECODE_D3D10_SB_RESOURCE_RETURN_TYPE(*m_pCurrentToken, 0);
-    pInstruction->m_ResourceDecl.ReturnType[1] =
-        DECODE_D3D10_SB_RESOURCE_RETURN_TYPE(*m_pCurrentToken, 1);
-    pInstruction->m_ResourceDecl.ReturnType[2] =
-        DECODE_D3D10_SB_RESOURCE_RETURN_TYPE(*m_pCurrentToken, 2);
-    pInstruction->m_ResourceDecl.ReturnType[3] =
-        DECODE_D3D10_SB_RESOURCE_RETURN_TYPE(*m_pCurrentToken, 3);
+    {
+      const CShaderToken ReturnTypes = NextToken();
+      for (UINT i = 0; i < 4; i++) {
+        pInstruction->m_ResourceDecl.ReturnType[i] =
+            DECODE_D3D10_SB_RESOURCE_RETURN_TYPE(ReturnTypes, i);
+      }
+    }
     pInstruction->m_ResourceDecl.SampleCount =
         DECODE_D3D10_SB_RESOURCE_SAMPLE_COUNT(Token);
-    m_pCurrentToken++;
     pInstruction->m_ResourceDecl.Space = 0;
     if (b51PlusShader) {
-      pInstruction->m_ResourceDecl.Space = (UINT)(*m_pCurrentToken++);
+      pInstruction->m_ResourceDecl.Space = NextToken();
     }
     break;
 
@@ -795,7 +801,7 @@ void CShaderCodeParser::ParseInstruction(CInstruction *pInstruction) {
     ParseOperand(&pInstruction->m_Operands[0]);
     pInstruction->m_SamplerDecl.Space = 0;
     if (b51PlusShader) {
-      pInstruction->m_SamplerDecl.Space = (UINT)(*m_pCurrentToken++);
+      pInstruction->m_SamplerDecl.Space = NextToken();
     }
     break;
 
@@ -804,17 +810,14 @@ void CShaderCodeParser::ParseInstruction(CInstruction *pInstruction) {
     break;
 
   case D3D10_SB_OPCODE_DCL_TEMPS:
-    pInstruction->m_TempsDecl.NumTemps = (UINT)(*m_pCurrentToken);
-    m_pCurrentToken++;
+    pInstruction->m_TempsDecl.NumTemps = NextToken();
     break;
 
   case D3D10_SB_OPCODE_DCL_INDEXABLE_TEMP:
-    pInstruction->m_IndexableTempDecl.IndexableTempNumber =
-        (UINT)(*m_pCurrentToken);
-    m_pCurrentToken++;
-    pInstruction->m_IndexableTempDecl.NumRegisters = (UINT)(*m_pCurrentToken);
-    m_pCurrentToken++;
-    switch (min(4u, max(1u, (UINT)(*m_pCurrentToken)))) {
+    pInstruction->m_IndexableTempDecl.IndexableTempNumber = NextToken();
+    pInstruction->m_IndexableTempDecl.NumRegisters = NextToken();
+    NumComponents = NextToken();
+    switch (min(4u, max(1u, NumComponents))) {
     case 1:
       pInstruction->m_IndexableTempDecl.Mask =
           D3D10_SB_OPERAND_4_COMPONENT_MASK_X;
@@ -835,7 +838,6 @@ void CShaderCodeParser::ParseInstruction(CInstruction *pInstruction) {
           D3D10_SB_OPERAND_4_COMPONENT_MASK_ALL;
       break;
     }
-    m_pCurrentToken++;
     break;
 
   case D3D10_SB_OPCODE_DCL_INPUT:
@@ -845,14 +847,12 @@ void CShaderCodeParser::ParseInstruction(CInstruction *pInstruction) {
 
   case D3D10_SB_OPCODE_DCL_INPUT_SIV:
     ParseOperand(&pInstruction->m_Operands[0]);
-    pInstruction->m_InputDeclSIV.Name = DECODE_D3D10_SB_NAME(*m_pCurrentToken);
-    m_pCurrentToken++;
+    pInstruction->m_InputDeclSIV.Name = DECODE_D3D10_SB_NAME(NextToken());
     break;
 
   case D3D10_SB_OPCODE_DCL_INPUT_SGV:
     ParseOperand(&pInstruction->m_Operands[0]);
-    pInstruction->m_InputDeclSIV.Name = DECODE_D3D10_SB_NAME(*m_pCurrentToken);
-    m_pCurrentToken++;
+    pInstruction->m_InputDeclSIV.Name = DECODE_D3D10_SB_NAME(NextToken());
     break;
 
   case D3D10_SB_OPCODE_DCL_INPUT_PS:
@@ -865,36 +865,29 @@ void CShaderCodeParser::ParseInstruction(CInstruction *pInstruction) {
     pInstruction->m_InputPSDeclSIV.InterpolationMode =
         DECODE_D3D10_SB_INPUT_INTERPOLATION_MODE(Token);
     ParseOperand(&pInstruction->m_Operands[0]);
-    pInstruction->m_InputPSDeclSIV.Name =
-        DECODE_D3D10_SB_NAME(*m_pCurrentToken);
-    m_pCurrentToken++;
+    pInstruction->m_InputPSDeclSIV.Name = DECODE_D3D10_SB_NAME(NextToken());
     break;
 
   case D3D10_SB_OPCODE_DCL_INPUT_PS_SGV:
     pInstruction->m_InputPSDeclSGV.InterpolationMode =
         DECODE_D3D10_SB_INPUT_INTERPOLATION_MODE(Token);
     ParseOperand(&pInstruction->m_Operands[0]);
-    pInstruction->m_InputPSDeclSGV.Name =
-        DECODE_D3D10_SB_NAME(*m_pCurrentToken);
-    m_pCurrentToken++;
+    pInstruction->m_InputPSDeclSGV.Name = DECODE_D3D10_SB_NAME(NextToken());
     break;
 
   case D3D10_SB_OPCODE_DCL_OUTPUT_SIV:
     ParseOperand(&pInstruction->m_Operands[0]);
-    pInstruction->m_OutputDeclSIV.Name = DECODE_D3D10_SB_NAME(*m_pCurrentToken);
-    m_pCurrentToken++;
+    pInstruction->m_OutputDeclSIV.Name = DECODE_D3D10_SB_NAME(NextToken());
     break;
 
   case D3D10_SB_OPCODE_DCL_OUTPUT_SGV:
     ParseOperand(&pInstruction->m_Operands[0]);
-    pInstruction->m_OutputDeclSGV.Name = DECODE_D3D10_SB_NAME(*m_pCurrentToken);
-    m_pCurrentToken++;
+    pInstruction->m_OutputDeclSGV.Name = DECODE_D3D10_SB_NAME(NextToken());
     break;
 
   case D3D10_SB_OPCODE_DCL_INDEX_RANGE:
     ParseOperand(&pInstruction->m_Operands[0]);
-    pInstruction->m_IndexRangeDecl.RegCount = (UINT)(*m_pCurrentToken);
-    m_pCurrentToken++;
+    pInstruction->m_IndexRangeDecl.RegCount = NextToken();
     break;
 
   case D3D10_SB_OPCODE_DCL_CONSTANT_BUFFER:
@@ -903,8 +896,8 @@ void CShaderCodeParser::ParseInstruction(CInstruction *pInstruction) {
     ParseOperand(&pInstruction->m_Operands[0]);
     pInstruction->m_ConstantBufferDecl.Space = 0;
     if (b51PlusShader) {
-      pInstruction->m_ConstantBufferDecl.Size = (UINT)(*m_pCurrentToken++);
-      pInstruction->m_ConstantBufferDecl.Space = (UINT)(*m_pCurrentToken++);
+      pInstruction->m_ConstantBufferDecl.Size = NextToken();
+      pInstruction->m_ConstantBufferDecl.Space = NextToken();
     } else {
       pInstruction->m_ConstantBufferDecl.Size =
           pInstruction->m_Operands[0].m_Index[1].m_RegIndex;
@@ -923,14 +916,11 @@ void CShaderCodeParser::ParseInstruction(CInstruction *pInstruction) {
 
   case D3D10_SB_OPCODE_DCL_MAX_OUTPUT_VERTEX_COUNT:
     pInstruction->m_GSMaxOutputVertexCountDecl.MaxOutputVertexCount =
-        (UINT)(*m_pCurrentToken);
-    m_pCurrentToken++;
+        NextToken();
     break;
 
   case D3D11_SB_OPCODE_DCL_GS_INSTANCE_COUNT:
-    pInstruction->m_GSInstanceCountDecl.InstanceCount =
-        (UINT)(*m_pCurrentToken);
-    m_pCurrentToken++;
+    pInstruction->m_GSInstanceCountDecl.InstanceCount = NextToken();
     break;
 
   case D3D10_SB_OPCODE_DCL_GLOBAL_FLAGS:
@@ -963,43 +953,39 @@ void CShaderCodeParser::ParseInstruction(CInstruction *pInstruction) {
     break;
 
   case D3D11_SB_OPCODE_DCL_HS_MAX_TESSFACTOR:
-    pInstruction->m_HSMaxTessFactorDecl.MaxTessFactor =
-        *(const float *)m_pCurrentToken;
-    m_pCurrentToken++;
+    {
+      const CShaderToken MaxTessFactor = NextToken();
+      memcpy(&pInstruction->m_HSMaxTessFactorDecl.MaxTessFactor, &MaxTessFactor,
+             sizeof(MaxTessFactor));
+    }
     break;
 
   case D3D11_SB_OPCODE_DCL_HS_FORK_PHASE_INSTANCE_COUNT:
-    pInstruction->m_HSForkPhaseInstanceCountDecl.InstanceCount =
-        *(const UINT *)m_pCurrentToken;
-    m_pCurrentToken++;
+    pInstruction->m_HSForkPhaseInstanceCountDecl.InstanceCount = NextToken();
     break;
   case D3D11_SB_OPCODE_DCL_HS_JOIN_PHASE_INSTANCE_COUNT:
-    pInstruction->m_HSJoinPhaseInstanceCountDecl.InstanceCount =
-        *(const UINT *)m_pCurrentToken;
-    m_pCurrentToken++;
+    pInstruction->m_HSJoinPhaseInstanceCountDecl.InstanceCount = NextToken();
     break;
   case D3D11_SB_OPCODE_DCL_THREAD_GROUP:
-    pInstruction->m_ThreadGroupDecl.x = *(const UINT *)m_pCurrentToken++;
-    pInstruction->m_ThreadGroupDecl.y = *(const UINT *)m_pCurrentToken++;
-    pInstruction->m_ThreadGroupDecl.z = *(const UINT *)m_pCurrentToken++;
+    pInstruction->m_ThreadGroupDecl.x = NextToken();
+    pInstruction->m_ThreadGroupDecl.y = NextToken();
+    pInstruction->m_ThreadGroupDecl.z = NextToken();
     break;
   case D3D11_SB_OPCODE_DCL_UNORDERED_ACCESS_VIEW_TYPED:
     pInstruction->m_TypedUAVDecl.Dimension =
         DECODE_D3D10_SB_RESOURCE_DIMENSION(Token);
     pInstruction->m_TypedUAVDecl.Flags = DECODE_D3D11_SB_RESOURCE_FLAGS(Token);
     ParseOperand(&pInstruction->m_Operands[0]);
-    pInstruction->m_TypedUAVDecl.ReturnType[0] =
-        DECODE_D3D10_SB_RESOURCE_RETURN_TYPE(*m_pCurrentToken, 0);
-    pInstruction->m_TypedUAVDecl.ReturnType[1] =
-        DECODE_D3D10_SB_RESOURCE_RETURN_TYPE(*m_pCurrentToken, 1);
-    pInstruction->m_TypedUAVDecl.ReturnType[2] =
-        DECODE_D3D10_SB_RESOURCE_RETURN_TYPE(*m_pCurrentToken, 2);
-    pInstruction->m_TypedUAVDecl.ReturnType[3] =
-        DECODE_D3D10_SB_RESOURCE_RETURN_TYPE(*m_pCurrentToken, 3);
-    m_pCurrentToken++;
+    {
+      const CShaderToken ReturnTypes = NextToken();
+      for (UINT i = 0; i < 4; i++) {
+        pInstruction->m_TypedUAVDecl.ReturnType[i] =
+            DECODE_D3D10_SB_RESOURCE_RETURN_TYPE(ReturnTypes, i);
+      }
+    }
     pInstruction->m_TypedUAVDecl.Space = 0;
     if (b51PlusShader) {
-      pInstruction->m_TypedUAVDecl.Space = (UINT)(*m_pCurrentToken++);
+      pInstruction->m_TypedUAVDecl.Space = NextToken();
     }
     break;
   case D3D11_SB_OPCODE_DCL_UNORDERED_ACCESS_VIEW_RAW:
@@ -1007,45 +993,41 @@ void CShaderCodeParser::ParseInstruction(CInstruction *pInstruction) {
     ParseOperand(&pInstruction->m_Operands[0]);
     pInstruction->m_RawUAVDecl.Space = 0;
     if (b51PlusShader) {
-      pInstruction->m_RawUAVDecl.Space = (UINT)(*m_pCurrentToken++);
+      pInstruction->m_RawUAVDecl.Space = NextToken();
     }
     break;
   case D3D11_SB_OPCODE_DCL_UNORDERED_ACCESS_VIEW_STRUCTURED:
     pInstruction->m_StructuredUAVDecl.Flags =
         DECODE_D3D11_SB_RESOURCE_FLAGS(Token);
     ParseOperand(&pInstruction->m_Operands[0]);
-    pInstruction->m_StructuredUAVDecl.ByteStride =
-        *(const UINT *)m_pCurrentToken++;
+    pInstruction->m_StructuredUAVDecl.ByteStride = NextToken();
     pInstruction->m_StructuredUAVDecl.Space = 0;
     if (b51PlusShader) {
-      pInstruction->m_StructuredUAVDecl.Space = (UINT)(*m_pCurrentToken++);
+      pInstruction->m_StructuredUAVDecl.Space = NextToken();
     }
     break;
   case D3D11_SB_OPCODE_DCL_THREAD_GROUP_SHARED_MEMORY_RAW:
     ParseOperand(&pInstruction->m_Operands[0]);
-    pInstruction->m_RawTGSMDecl.ByteCount = *(const UINT *)m_pCurrentToken++;
+    pInstruction->m_RawTGSMDecl.ByteCount = NextToken();
     break;
   case D3D11_SB_OPCODE_DCL_THREAD_GROUP_SHARED_MEMORY_STRUCTURED:
     ParseOperand(&pInstruction->m_Operands[0]);
-    pInstruction->m_StructuredTGSMDecl.StructByteStride =
-        *(const UINT *)m_pCurrentToken++;
-    pInstruction->m_StructuredTGSMDecl.StructCount =
-        *(const UINT *)m_pCurrentToken++;
+    pInstruction->m_StructuredTGSMDecl.StructByteStride = NextToken();
+    pInstruction->m_StructuredTGSMDecl.StructCount = NextToken();
     break;
   case D3D11_SB_OPCODE_DCL_RESOURCE_RAW:
     ParseOperand(&pInstruction->m_Operands[0]);
     pInstruction->m_RawSRVDecl.Space = 0;
     if (b51PlusShader) {
-      pInstruction->m_RawSRVDecl.Space = (UINT)(*m_pCurrentToken++);
+      pInstruction->m_RawSRVDecl.Space = NextToken();
     }
     break;
   case D3D11_SB_OPCODE_DCL_RESOURCE_STRUCTURED:
     ParseOperand(&pInstruction->m_Operands[0]);
-    pInstruction->m_StructuredSRVDecl.ByteStride =
-        *(const UINT *)m_pCurrentToken++;
+    pInstruction->m_StructuredSRVDecl.ByteStride = NextToken();
     pInstruction->m_StructuredSRVDecl.Space = 0;
     if (b51PlusShader) {
-      pInstruction->m_StructuredSRVDecl.Space = (UINT)(*m_pCurrentToken++);
+      pInstruction->m_StructuredSRVDecl.Space = NextToken();
     }
     break;
   case D3D11_SB_OPCODE_SYNC: {
@@ -1096,6 +1078,11 @@ void CShaderCodeParser::ParseInstruction(CInstruction *pInstruction) {
     }
     break;
   }
+  }
+  if (m_bMalformed || InstructionLength == 0 ||
+      InstructionLength > TokensAtStart) {
+    m_bMalformed = true;
+    return;
   }
   m_pCurrentToken = pStart + InstructionLength;
 }
