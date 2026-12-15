@@ -4,12 +4,13 @@
 
 AIRCONV_API int
 SM50Initialize(
-    const void *pBytecode, size_t BytecodeSize, sm50_shader_t *ppShader, struct MTL_SHADER_REFLECTION *pRefl,
-    sm50_error_t *ppError
+    const void *pBytecode, size_t BytecodeSize, uint32_t Flags, sm50_shader_t *ppShader,
+    struct MTL_SHADER_REFLECTION *pRefl, sm50_error_t *ppError
 ) {
   struct sm50_initialize_params params;
   params.bytecode = pBytecode;
   params.bytecode_size = BytecodeSize;
+  params.flags = Flags;
   params.shader = ppShader;
   params.reflection = pRefl;
   params.error = ppError;

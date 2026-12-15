@@ -314,7 +314,9 @@ MTLD3D12PipelineState::InitializeShader(
   }
 
   SM50Error error;
-  if (SM50Initialize(Bytecode.pShaderBytecode, Bytecode.BytecodeLength, ppShader, pRefl, &error)) {
+  if (SM50Initialize(
+          Bytecode.pShaderBytecode, Bytecode.BytecodeLength, SM50_INITIALIZE_FLAG_DXIL, ppShader, pRefl, &error
+      )) {
     ERR("Failed to initialize shader: ", SM50GetErrorMessageString(error));
     return E_FAIL;
   }

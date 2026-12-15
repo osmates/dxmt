@@ -38,6 +38,7 @@
 #include <vector>
 
 #include "shaders_dxbc.h"
+#include "shaders_dxil.h"
 
 #include "../../src/dxmt-native/dxmt_native.h"
 #include <sys/mman.h>
@@ -2944,6 +2945,26 @@ struct EditedShader {
 
   size_t chunk_at(uint32_t i) { return at(32 + i * 4); }
 
+  /* Adds a copy of another container's chunk as the last one. */
+  EditedShader &append(EditedShader from, const char *fourcc) {
+    for (uint32_t i = 0; i < from.at(28); i++) {
+      auto first = from.bytes.begin() + from.chunk_at(i);
+      if (memcmp(&*first, fourcc, 4))
+        continue;
+      const std::vector<uint8_t> added(first, first + 8 + from.at(from.chunk_at(i) + 4));
+      const uint32_t count = at(28), end = (uint32_t)bytes.size() + 4;
+      for (uint32_t j = 0; j < count; j++)
+        at(32 + j * 4) += 4;
+      bytes.insert(bytes.end(), added.begin(), added.end());
+      bytes.insert(bytes.begin() + 32 + count * 4, (const uint8_t *)&end, (const uint8_t *)&end + 4);
+      at(28) = count + 1;
+      at(24) = (uint32_t)bytes.size();
+      chunk += 4;
+      break;
+    }
+    return *this;
+  }
+
   EditedShader &renumber(OperandType type, uint32_t from, uint32_t to) {
     const size_t end = chunk + 8 + at(chunk + 4);
     for (size_t i = chunk + 16; i + 4 < end; i += 4)
@@ -3191,6 +3212,58 @@ test_container_tables() {
   gs.at(gs.chunk_at(2) + 8 + 8) = 7; /* the first output's stream */
   HRESULT hr = c.device->CreateGeometryShader(gs.bytes.data(), gs.bytes.size(), nullptr, &made);
   CHECK("container_tables.stream", FAILED(hr) && !made);
+}
+
+/* DXIL is Direct3D 12's alone, next to a DXBC program as well. */
+static void
+test_dxil_containers() {
+  const char *T = "dxil_containers";
+  Ctx c;
+  if (!create_device(c))
+    return;
+  auto made = [&](uint32_t call, EditedShader &shader) {
+    const void *code = shader.bytes.data();
+    const size_t size = shader.bytes.size();
+    Com<ID3D11DeviceChild> child;
+    HRESULT hr = E_FAIL;
+    switch (call) {
+    case 0: hr = c.device->CreateVertexShader(code, size, nullptr, (ID3D11VertexShader **)&child); break;
+    case 1: hr = c.device->CreatePixelShader(code, size, nullptr, (ID3D11PixelShader **)&child); break;
+    case 2: hr = c.device->CreateGeometryShader(code, size, nullptr, (ID3D11GeometryShader **)&child); break;
+    case 3: hr = c.device->CreateHullShader(code, size, nullptr, (ID3D11HullShader **)&child); break;
+    case 4: hr = c.device->CreateDomainShader(code, size, nullptr, (ID3D11DomainShader **)&child); break;
+    case 5: hr = c.device->CreateComputeShader(code, size, nullptr, (ID3D11ComputeShader **)&child); break;
+    case 6: {
+      const D3D11_SO_DECLARATION_ENTRY entry = {0, "SV_Position", 0, 0, 4, 0};
+      const UINT stride = 16;
+      hr = c.device->CreateGeometryShaderWithStreamOutput(
+          code, size, &entry, 1, &stride, 1, 0, nullptr, (ID3D11GeometryShader **)&child
+      );
+      break;
+    }
+    }
+    return SUCCEEDED(hr) && child;
+  };
+  const EditedShader vs(dxil_vs_vertex_id, sizeof(dxil_vs_vertex_id)), ps(dxil_ps_viewid_sm61, sizeof(dxil_ps_viewid_sm61)),
+      cs(dxil_cs_bounds_raw_sm62, sizeof(dxil_cs_bounds_raw_sm62));
+  struct {
+    const char *name;
+    EditedShader dxbc, dxil;
+  } calls[] = {
+      {"vertex", {dxbc_vs_pass, sizeof(dxbc_vs_pass)}, vs},   {"pixel", {dxbc_ps_color, sizeof(dxbc_ps_color)}, ps},
+      {"geometry", {dxbc_gs_green, sizeof(dxbc_gs_green)}, vs}, {"hull", {dxbc_hs_tri, sizeof(dxbc_hs_tri)}, vs},
+      {"domain", {dxbc_ds_tri, sizeof(dxbc_ds_tri)}, vs},     {"compute", {dxbc_cs_main, sizeof(dxbc_cs_main)}, cs},
+      {"stream_output", {dxbc_gs_green, sizeof(dxbc_gs_green)}, vs},
+  };
+  for (uint32_t i = 0; i < 7; i++) {
+    const auto name = std::string(T) + "." + calls[i].name;
+    auto other = calls[i].dxbc;
+    other.append(calls[i].dxbc, "SHEX");
+    CHECK((name + "_dxbc").c_str(), made(i, calls[i].dxbc));
+    CHECK((name + "_two_chunks").c_str(), made(i, other));
+    CHECK((name + "_dxil").c_str(), !made(i, calls[i].dxil));
+    CHECK((name + "_both").c_str(), !made(i, calls[i].dxbc.append(calls[i].dxil, "DXIL")));
+  }
 }
 
 /* Programs whose blocks don't pair up, or that use what they don't declare. */
@@ -4101,6 +4174,7 @@ static const IsolatedTest kIsolatedTests[] = {
     {"program_lengths", test_program_lengths},
     {"program_nesting", test_program_nesting},
     {"container_tables", test_container_tables},
+    {"dxil_containers", test_dxil_containers},
     {"program_blocks", test_program_blocks},
     {"texture_limits", test_texture_limits},
     {"initial_row_pitch", test_initial_row_pitch},

@@ -943,7 +943,7 @@ bool CheckGSSignatureIsPassThrough(
 };
 
 AIRCONV_API int SM50Initialize(
-  const void *pBytecode, size_t BytecodeSize, sm50_shader_t *ppShader,
+  const void *pBytecode, size_t BytecodeSize, uint32_t Flags, sm50_shader_t *ppShader,
   MTL_SHADER_REFLECTION *pRefl, sm50_error_t *ppError
 ) {
   using namespace microsoft;
@@ -968,11 +968,15 @@ AIRCONV_API int SM50Initialize(
   }
 
   UINT32 dxilBlobIdx = DXBCParser.FindNextMatchingBlob(microsoft::DXBC_DXIL, 0);
-  if (dxilBlobIdx != DXBC_BLOB_NOT_FOUND)
-    return dxmt::dxil::initialize(
-      DXBCParser.GetBlob(dxilBlobIdx), DXBCParser.GetBlobSize(dxilBlobIdx), ppShader,
-      pRefl, ppError
-    );
+  if (dxilBlobIdx != DXBC_BLOB_NOT_FOUND) {
+    if (Flags & SM50_INITIALIZE_FLAG_DXIL)
+      return dxmt::dxil::initialize(
+        DXBCParser.GetBlob(dxilBlobIdx), DXBCParser.GetBlobSize(dxilBlobIdx), ppShader,
+        pRefl, ppError
+      );
+    errorOut << "Invalid DXBC bytecode: a DXIL program, which only Direct3D 12 takes\0";
+    SM50_RETURN_ERROR(errorObj, ppError, 1);
+  }
 
   UINT codeBlobIdx = DXBCParser.FindNextMatchingBlob(DXBC_GenericShaderEx);
   if (codeBlobIdx == DXBC_BLOB_NOT_FOUND) {

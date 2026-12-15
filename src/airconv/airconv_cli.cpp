@@ -218,7 +218,7 @@ int main(int argc, char **argv) {
   sm50_shader_t sm50;
   sm50_error_t err;
   if (SM50Initialize(
-        MemRef.getBufferStart(), MemRef.getBufferSize(), &sm50, nullptr, &err
+        MemRef.getBufferStart(), MemRef.getBufferSize(), SM50_INITIALIZE_FLAG_DXIL, &sm50, nullptr, &err
       )) {
     errs() << SM50GetErrorMessageString(err) << '\n';
     SM50FreeError(err);
@@ -245,7 +245,7 @@ int main(int argc, char **argv) {
     auto MemRef = FileOrErr->get()->getMemBufferRef();
     sm50_shader_t sm50_hull;
     if (SM50Initialize(
-          MemRef.getBufferStart(), MemRef.getBufferSize(), &sm50_hull, nullptr,
+          MemRef.getBufferStart(), MemRef.getBufferSize(), SM50_INITIALIZE_FLAG_DXIL, &sm50_hull, nullptr,
           &err
         )) {
       errs() << SM50GetErrorMessageString(err) << '\n';
@@ -273,7 +273,7 @@ int main(int argc, char **argv) {
     auto MemRef = FileOrErr->get()->getMemBufferRef();
     sm50_shader_t sm50_vertex;
     if (SM50Initialize(
-          MemRef.getBufferStart(), MemRef.getBufferSize(), &sm50_vertex, nullptr,
+          MemRef.getBufferStart(), MemRef.getBufferSize(), SM50_INITIALIZE_FLAG_DXIL, &sm50_vertex, nullptr,
           &err
         )) {
       errs() << SM50GetErrorMessageString(err) << '\n';
@@ -301,7 +301,7 @@ int main(int argc, char **argv) {
     auto MemRef = FileOrErr->get()->getMemBufferRef();
     sm50_shader_t sm50_hull;
     if (SM50Initialize(
-          MemRef.getBufferStart(), MemRef.getBufferSize(), &sm50_hull, nullptr,
+          MemRef.getBufferStart(), MemRef.getBufferSize(), SM50_INITIALIZE_FLAG_DXIL, &sm50_hull, nullptr,
           &err
         )) {
       errs() << SM50GetErrorMessageString(err) << '\n';
@@ -329,7 +329,7 @@ int main(int argc, char **argv) {
     auto MemRef = FileOrErr->get()->getMemBufferRef();
     sm50_shader_t sm50_vertex;
     if (SM50Initialize(
-          MemRef.getBufferStart(), MemRef.getBufferSize(), &sm50_vertex, nullptr,
+          MemRef.getBufferStart(), MemRef.getBufferSize(), SM50_INITIALIZE_FLAG_DXIL, &sm50_vertex, nullptr,
           &err
         )) {
       errs() << SM50GetErrorMessageString(err) << '\n';
@@ -357,7 +357,7 @@ int main(int argc, char **argv) {
     auto MemRef = FileOrErr->get()->getMemBufferRef();
     sm50_shader_t sm50_geometry;
     if (SM50Initialize(
-          MemRef.getBufferStart(), MemRef.getBufferSize(), &sm50_geometry, nullptr,
+          MemRef.getBufferStart(), MemRef.getBufferSize(), SM50_INITIALIZE_FLAG_DXIL, &sm50_geometry, nullptr,
           &err
         )) {
       errs() << SM50GetErrorMessageString(err) << '\n';

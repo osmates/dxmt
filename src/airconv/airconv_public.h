@@ -324,8 +324,14 @@ struct SM50_SHADER_ROOT_SIGNATURE_DATA {
   size_t bytecode_length;
 };
 
+enum SM50_INITIALIZE_FLAG {
+  /* Takes a container's DXIL program, read by LLVM, before its DXBC one. A
+   * shader made of it shares one LLVMContext between its compilations. */
+  SM50_INITIALIZE_FLAG_DXIL = 1 << 0,
+};
+
 AIRCONV_API int SM50Initialize(
-  const void *pBytecode, size_t BytecodeSize, sm50_shader_t *ppShader,
+  const void *pBytecode, size_t BytecodeSize, uint32_t Flags, sm50_shader_t *ppShader,
   struct MTL_SHADER_REFLECTION *pRefl, sm50_error_t *ppError
 );
 AIRCONV_API void SM50Destroy(sm50_shader_t pShader);

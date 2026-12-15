@@ -1889,8 +1889,9 @@ static NTSTATUS
 thunk_SM50Initialize(void *args) {
   struct sm50_initialize_params *params = args;
 
-  params->ret =
-      SM50Initialize(params->bytecode, params->bytecode_size, params->shader, params->reflection, params->error);
+  params->ret = SM50Initialize(
+      params->bytecode, params->bytecode_size, params->flags, params->shader, params->reflection, params->error
+  );
 
   return STATUS_SUCCESS;
 }
@@ -2032,7 +2033,7 @@ thunk32_SM50Initialize(void *args) {
   struct sm50_initialize_params32 *params = args;
 
   params->ret = SM50Initialize(
-      UInt32ToPtr(params->bytecode), params->bytecode_size, UInt32ToPtr(params->shader),
+      UInt32ToPtr(params->bytecode), params->bytecode_size, params->flags, UInt32ToPtr(params->shader),
       UInt32ToPtr(params->reflection), UInt32ToPtr(params->error)
   );
 

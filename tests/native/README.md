@@ -73,6 +73,8 @@ listed in `kIsolatedTests`; `./d3d11_test --only <name>` runs one.  They cover:
   every stage
 - containers, signatures and programs whose counts, offsets and lengths don't
   fit what they are in
+- every `Create*Shader` call refuses a container with a DXIL program, next to a
+  DXBC one as well
 - programs whose blocks don't pair up, or whose functions call themselves, and a
   geometry shader that loops with nothing to do.
   Those that work are drawn only with `DXMT_TEST_DRAW_BLOCKS=1`: converted
