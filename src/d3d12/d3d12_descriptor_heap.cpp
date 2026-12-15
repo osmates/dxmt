@@ -736,6 +736,8 @@ public:
     WMTSamplerInfo info;
     PopulateWMTSamplerInfo(device_->GetMTLDevice(), info, *pDesc);
     auto sampler = Sampler::createSampler(device_->GetMTLDevice(), info, pDesc->MipLODBias);
+    if (!sampler)
+      return E_FAIL;
 
     {
       std::lock_guard<dxmt::mutex> lock(samplers_mutex_);

@@ -26,6 +26,20 @@ public:
   void Inspect(WMT::Device device);
 };
 
+// A ForcedSampleCount as Direct3D defines it, 0 for none.
+inline bool
+IsForcedSampleCount(uint32_t count) {
+  return count <= 16 && !(count & (count - 1));
+}
+
+// The driver ends the process on a pass of a sample count the device lacks, 8 on an M4.
+inline uint32_t
+SupportedSampleCount(WMT::Device device, uint32_t count) {
+  while (count > 1 && !device.supportsTextureSampleCount(count))
+    count /= 2;
+  return count;
+}
+
 WMTPixelFormat Forget_sRGB(WMTPixelFormat format);
 WMTPixelFormat Recall_sRGB(WMTPixelFormat format);
 

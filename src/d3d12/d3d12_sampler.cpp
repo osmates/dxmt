@@ -66,6 +66,15 @@ constexpr WMTSamplerAddressMode kAddressModeMap[] = {
     WMTSamplerAddressModeMirrorClampToEdge // 5 - 1
 };
 
+static WMTSamplerAddressMode
+AddressMode(D3D12_TEXTURE_ADDRESS_MODE Mode) {
+  if (Mode < D3D12_TEXTURE_ADDRESS_MODE_WRAP || Mode > D3D12_TEXTURE_ADDRESS_MODE_MIRROR_ONCE) {
+    WARN("CreateSamplerState: invalid address mode ", Mode);
+    return WMTSamplerAddressModeClampToEdge;
+  }
+  return kAddressModeMap[Mode - 1];
+}
+
 void
 PopulateWMTSamplerInfo(WMT::Device Device, WMTSamplerInfo &InfoOut, D3D12_STATIC_SAMPLER_DESC const &Desc) {
 
@@ -100,15 +109,9 @@ PopulateWMTSamplerInfo(WMT::Device Device, WMTSamplerInfo &InfoOut, D3D12_STATIC
 
   // address modes
   // U-S  V-T W-R
-  if (Desc.AddressU > 0 && Desc.AddressU < 6) {
-    InfoOut.s_address_mode = kAddressModeMap[Desc.AddressU - 1];
-  }
-  if (Desc.AddressV > 0 && Desc.AddressV < 6) {
-    InfoOut.t_address_mode = kAddressModeMap[Desc.AddressV - 1];
-  }
-  if (Desc.AddressW > 0 && Desc.AddressW < 6) {
-    InfoOut.r_address_mode = kAddressModeMap[Desc.AddressW - 1];
-  }
+  InfoOut.s_address_mode = AddressMode(Desc.AddressU);
+  InfoOut.t_address_mode = AddressMode(Desc.AddressV);
+  InfoOut.r_address_mode = AddressMode(Desc.AddressW);
 
   InfoOut.compare_function = WMTCompareFunctionNever;
   if (D3D12_DECODE_IS_COMPARISON_FILTER(Desc.Filter)) {
@@ -167,15 +170,9 @@ PopulateWMTSamplerInfo(WMT::Device Device, WMTSamplerInfo &InfoOut, D3D12_SAMPLE
 
   // address modes
   // U-S  V-T W-R
-  if (Desc.AddressU > 0 && Desc.AddressU < 6) {
-    InfoOut.s_address_mode = kAddressModeMap[Desc.AddressU - 1];
-  }
-  if (Desc.AddressV > 0 && Desc.AddressV < 6) {
-    InfoOut.t_address_mode = kAddressModeMap[Desc.AddressV - 1];
-  }
-  if (Desc.AddressW > 0 && Desc.AddressW < 6) {
-    InfoOut.r_address_mode = kAddressModeMap[Desc.AddressW - 1];
-  }
+  InfoOut.s_address_mode = AddressMode(Desc.AddressU);
+  InfoOut.t_address_mode = AddressMode(Desc.AddressV);
+  InfoOut.r_address_mode = AddressMode(Desc.AddressW);
 
   InfoOut.compare_function = WMTCompareFunctionNever;
   if (D3D12_DECODE_IS_COMPARISON_FILTER(Desc.Filter)) {

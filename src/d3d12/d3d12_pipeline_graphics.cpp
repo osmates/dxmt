@@ -154,6 +154,43 @@ constexpr WMTColorWriteMask kColorWriteMaskMap[] = {
     WMTColorWriteMaskAlpha | WMTColorWriteMaskBlue | WMTColorWriteMaskRed | WMTColorWriteMaskGreen,
 };
 
+template <typename T, size_t Size, typename Enum>
+static bool
+InTable(const T (&)[Size], Enum Value) {
+  return uint32_t(Value) < Size;
+}
+
+static bool
+StencilFaceInTables(const D3D12_DEPTH_STENCILOP_DESC &Face) {
+  return InTable(kStencilOperationMap, Face.StencilPassOp) && InTable(kStencilOperationMap, Face.StencilFailOp) &&
+         InTable(kStencilOperationMap, Face.StencilDepthFailOp) && InTable(kCompareFunctionMap, Face.StencilFunc);
+}
+
+static bool
+BlendInTables(const D3D12_RENDER_TARGET_BLEND_DESC &Blend) {
+  return InTable(kBlendOpMap, Blend.BlendOp) && InTable(kBlendOpMap, Blend.BlendOpAlpha) &&
+         InTable(kBlendFactorMap, Blend.SrcBlend) && InTable(kBlendFactorMap, Blend.DestBlend) &&
+         InTable(kBlendAlphaFactorMap, Blend.SrcBlendAlpha) && InTable(kBlendAlphaFactorMap, Blend.DestBlendAlpha);
+}
+
+static bool
+PipelineStateInRange(const D3D12_GRAPHICS_PIPELINE_STATE_DESC &Desc) {
+  if (Desc.NumRenderTargets > D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT)
+    return false;
+  for (unsigned i = 0; i < Desc.NumRenderTargets; i++) {
+    const auto &Blend = Desc.BlendState.RenderTarget[Desc.BlendState.IndependentBlendEnable ? i : 0];
+    if (Blend.BlendEnable && !BlendInTables(Blend))
+      return false;
+  }
+  const auto &DepthStencil = Desc.DepthStencilState;
+  if (DepthStencil.DepthEnable && !InTable(kCompareFunctionMap, DepthStencil.DepthFunc))
+    return false;
+  if (DepthStencil.StencilEnable &&
+      (!StencilFaceInTables(DepthStencil.FrontFace) || !StencilFaceInTables(DepthStencil.BackFace)))
+    return false;
+  return IsForcedSampleCount(Desc.RasterizerState.ForcedSampleCount);
+}
+
 HRESULT
 ExtractMTLInputLayoutElements(
     MTLD3D12Device *device, const void *pShaderBytecodeWithInputSignature,
@@ -334,6 +371,10 @@ public:
         return hr;
       }
       rt.pixel_format = format_desc.PixelFormat;
+      if (!any_bit_set(device_->GetMTLPixelFormatCapability(rt.pixel_format) & FormatCapability::Color)) {
+        WARN("CreateGraphicsPipelineState: pixel format ", rt.pixel_format, " is not renderable");
+        return E_INVALIDARG;
+      }
 
       auto renderTarget = pDesc->BlendState.RenderTarget[pDesc->BlendState.IndependentBlendEnable ? i : 0];
 
@@ -343,7 +384,7 @@ public:
       if (pDesc->BlendState.IndependentBlendEnable && renderTarget.LogicOpEnable)
         return E_INVALIDARG;
 
-      rt.write_mask = kColorWriteMaskMap[renderTarget.RenderTargetWriteMask];
+      rt.write_mask = kColorWriteMaskMap[renderTarget.RenderTargetWriteMask & D3D12_COLOR_WRITE_ENABLE_ALL];
 
       if (rt.pixel_format == WMTPixelFormatRGB9E5Float)
         rt.write_mask = (rt.write_mask & ~WMTColorWriteMaskAlpha) ? WMTColorWriteMaskAll : 0;
@@ -495,6 +536,7 @@ public:
       cull_mode = WMTCullModeFront;
       break;
     case D3D12_CULL_MODE_NONE:
+    default:
       cull_mode = WMTCullModeNone;
       break;
     }
@@ -503,7 +545,7 @@ public:
     scole_scale = pDesc->RasterizerState.SlopeScaledDepthBias;
     depth_bias_clamp = pDesc->RasterizerState.DepthBiasClamp;
     winding = pDesc->RasterizerState.FrontCounterClockwise ? WMTWindingCounterClockwise : WMTWindingClockwise;
-    forced_sample_count = pDesc->RasterizerState.ForcedSampleCount;
+    forced_sample_count = SupportedSampleCount(device_->GetMTLDevice(), pDesc->RasterizerState.ForcedSampleCount);
   }
 
   virtual HRESULT
@@ -1214,6 +1256,10 @@ CreateGraphicsPipelineState(
     MTLD3D12Device *pDevice, const D3D12_GRAPHICS_PIPELINE_STATE_DESC *pDesc, REFIID riid, void **ppPipelineState
 ) {
   InitReturnPtr(ppPipelineState);
+  if (!PipelineStateInRange(*pDesc)) {
+    ERR("CreateGraphicsPipelineState: a count or enum is out of range");
+    return E_INVALIDARG;
+  }
   Com<MTLD3D12GraphicsPipelineStateImpl> pso;
   if (pDesc->GS.pShaderBytecode)
     pso = Com<MTLD3D12GraphicsPipelineStateImpl>(new MTLD3D12GeometryGraphicsPipelineStateImpl(pDevice));

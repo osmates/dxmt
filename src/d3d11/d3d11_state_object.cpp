@@ -198,6 +198,30 @@ constexpr WMTColorWriteMask kColorWriteMaskMap[] = {
         WMTColorWriteMaskRed | WMTColorWriteMaskGreen,
 };
 
+template <typename T, size_t Size, typename Enum>
+static bool
+InTable(const T (&)[Size], Enum Value) {
+  return uint32_t(Value) < Size;
+}
+
+static bool
+StencilFaceInTables(const D3D11_DEPTH_STENCILOP_DESC &Face) {
+  return InTable(kStencilOperationMap, Face.StencilPassOp) && InTable(kStencilOperationMap, Face.StencilFailOp) &&
+         InTable(kStencilOperationMap, Face.StencilDepthFailOp) && InTable(kCompareFunctionMap, Face.StencilFunc);
+}
+
+static bool
+BlendInTables(const D3D11_RENDER_TARGET_BLEND_DESC1 &Blend) {
+  return InTable(kBlendOpMap, Blend.BlendOp) && InTable(kBlendOpMap, Blend.BlendOpAlpha) &&
+         InTable(kBlendFactorMap, Blend.SrcBlend) && InTable(kBlendFactorMap, Blend.DestBlend) &&
+         InTable(kBlendAlphaFactorMap, Blend.SrcBlendAlpha) && InTable(kBlendAlphaFactorMap, Blend.DestBlendAlpha);
+}
+
+static bool
+IsAddressMode(D3D11_TEXTURE_ADDRESS_MODE Mode) {
+  return Mode >= D3D11_TEXTURE_ADDRESS_WRAP && Mode <= D3D11_TEXTURE_ADDRESS_MIRROR_ONCE;
+}
+
 class MTLD3D11SamplerState : public ManagedDeviceChild<D3D11SamplerState> {
 
 public:
@@ -321,7 +345,7 @@ public:
       auto i = desc_.IndependentBlendEnable ? rt : 0;
       auto &renderTarget = desc_.RenderTarget[i];
       auto &attachment_desc = info->colors[rt];
-      attachment_desc.write_mask = kColorWriteMaskMap[renderTarget.RenderTargetWriteMask];
+      attachment_desc.write_mask = kColorWriteMaskMap[renderTarget.RenderTargetWriteMask & D3D11_COLOR_WRITE_ENABLE_ALL];
       if (renderTarget.BlendEnable && attachment_desc.pixel_format != WMTPixelFormatInvalid) {
         if (!any_bit_set(m_parent->GetMTLPixelFormatCapability(attachment_desc.pixel_format) & FormatCapability::Blend)) {
           WARN("Blending is enabled on RTV of non-blendable format ", attachment_desc.pixel_format);
@@ -446,6 +470,7 @@ public:
       cmd.cull_mode = WMTCullModeFront;
       break;
     case D3D11_CULL_NONE:
+    default:
       cmd.cull_mode = WMTCullModeNone;
       break;
     }
@@ -474,7 +499,9 @@ public:
 
   bool IsScissorEnabled() { return desc_.ScissorEnable; }
 
-  uint32_t UAVOnlySampleCount() { return std::max(1u, desc_.ForcedSampleCount); }
+  uint32_t UAVOnlySampleCount() {
+    return SupportedSampleCount(m_parent->GetMTLDevice(), std::max(1u, desc_.ForcedSampleCount));
+  }
 
 private:
   const D3D11_RASTERIZER_DESC2 desc_;
@@ -563,8 +590,12 @@ HRESULT StateObjectCache<D3D11_DEPTH_STENCIL_DESC, IMTLD3D11DepthStencilState>::
   std::lock_guard<dxmt::mutex> lock(mutex_cache);
   InitReturnPtr(ppDepthStencilState);
 
-  // TODO: validation
   if (!pDesc)
+    return E_INVALIDARG;
+
+  if (pDesc->DepthEnable && !InTable(kCompareFunctionMap, pDesc->DepthFunc))
+    return E_INVALIDARG;
+  if (pDesc->StencilEnable && (!StencilFaceInTables(pDesc->FrontFace) || !StencilFaceInTables(pDesc->BackFace)))
     return E_INVALIDARG;
 
   if (!ppDepthStencilState)
@@ -660,8 +691,7 @@ HRESULT StateObjectCache<D3D11_RASTERIZER_DESC2, IMTLD3D11RasterizerState>::
   std::lock_guard<dxmt::mutex> lock(mutex_cache);
   InitReturnPtr(ppRasterizerState);
 
-  // TODO: validate
-  if (!pRasterizerDesc)
+  if (!pRasterizerDesc || !IsForcedSampleCount(pRasterizerDesc->ForcedSampleCount))
     return E_INVALIDARG;
 
   if (!ppRasterizerState)
@@ -693,7 +723,8 @@ StateObjectCache<D3D11_SAMPLER_DESC, D3D11SamplerState>::CreateStateObject(
 
   D3D11_SAMPLER_DESC desc = *pSamplerDesc;
 
-  // FIXME: validation
+  if (!IsAddressMode(desc.AddressU) || !IsAddressMode(desc.AddressV) || !IsAddressMode(desc.AddressW))
+    return E_INVALIDARG;
 
   if (!ppSamplerState)
     return S_FALSE;
@@ -737,15 +768,9 @@ StateObjectCache<D3D11_SAMPLER_DESC, D3D11SamplerState>::CreateStateObject(
 
   // address modes
   // U-S  V-T W-R
-  if (desc.AddressU > 0 && desc.AddressU < 6) {
-    info.s_address_mode = kAddressModeMap[desc.AddressU - 1];
-  }
-  if (desc.AddressV > 0 && desc.AddressV < 6) {
-    info.t_address_mode = kAddressModeMap[desc.AddressV - 1];
-  }
-  if (desc.AddressW > 0 && desc.AddressW < 6) {
-    info.r_address_mode = kAddressModeMap[desc.AddressW - 1];
-  }
+  info.s_address_mode = kAddressModeMap[desc.AddressU - 1];
+  info.t_address_mode = kAddressModeMap[desc.AddressV - 1];
+  info.r_address_mode = kAddressModeMap[desc.AddressW - 1];
 
   info.compare_function = WMTCompareFunctionNever;
   if (D3D11_DECODE_IS_COMPARISON_FILTER(desc.Filter)) {
@@ -810,6 +835,10 @@ StateObjectCache<D3D11_BLEND_DESC1, IMTLD3D11BlendState>::CreateStateObject(
     if (blend_target.BlendEnable && blend_target.LogicOpEnable) {
       return E_INVALIDARG;
     }
+    if (blend_target.BlendEnable && !BlendInTables(blend_target))
+      return E_INVALIDARG;
+    if (blend_target.LogicOpEnable && !InTable(kLogicOpMap, blend_target.LogicOp))
+      return E_INVALIDARG;
   }
 
   if (!ppBlendState)

@@ -4862,8 +4862,8 @@ public:
         IMTLD3D11RasterizerState *state =
             state_.Rasterizer.RasterizerState ? state_.Rasterizer.RasterizerState : default_rasterizer_state;
         auto &viewport = state_.Rasterizer.viewports[0];
-        render_target_width = viewport.Width;
-        render_target_height = viewport.Height;
+        render_target_width = std::fmin(std::fmax(viewport.Width, 0.0f), 16384.0f);
+        render_target_height = std::fmin(std::fmax(viewport.Height, 0.0f), 16384.0f);
         sample_count = state->UAVOnlySampleCount();
         if (!(render_target_width && render_target_height)) {
           ERR("uav only rendering is enabled but viewport is empty");
