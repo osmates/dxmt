@@ -206,13 +206,20 @@ hands it to one:
 - programs written by hand whose `dx.op` declarations or entry points are not
   DXIL's (`cs_crafted_*.ll`): `createHandle` with its opcode alone,
   `rawBufferStore` with a float index, `rawBufferStore.i32` with an i64
-  value, `cbufferLoadLegacy.i8`, an overload DXIL does not allow for it, and
+  value, `cbufferLoadLegacy.i8`, an overload DXIL does not allow for it,
   entry points without a thread group, without a body or with a null
-  signature element;
+  signature element, fp128, a vector of 4096, a type 100 deep, group memory of
+  2^64 bytes, an atomic with a sync scope of its own, and a domain and a
+  geometry shader's operations in a compute shader;
   the converter refuses each and logs why, and the unchanged one, from
   `cs_raw_sm62`, runs. `dxil_assemble.cpp`, built against DXMT's LLVM,
   prints a container's program (`--dis`) and makes a container of a
   program's text;
+- the value of each arithmetic operation the converter takes
+  (`cs_crafted_operations.ll`), where D3D defines one LLVM or Metal does not
+  too: a division by 0, bits of 0, fields past bit 31, NaN and infinity;
+- `clip` followed by the rest of its block, derivatives and 16-bit integer
+  inputs (`ps_clip_sm60.hlsl`): the pixel it keeps and the one it drops;
 - the programs of `views.hlsl`, from DXC's DXIL and fxc's DXBC, over views of
   another dimension than they declare: a `Texture2D` over one layer of an
   array, a `Texture2DArray` over a plain view, and the same for 1D, cube,
@@ -394,7 +401,8 @@ hands it to one:
   with the most the device has;
 - `CopyBufferRegion`, `CopyTextureRegion` and `ResolveQueryData` up to the last
   byte of a buffer, footprint or subresource are made, and past it, with
-  offsets and pitches up to 2^64 and 2^32, change nothing. Occlusion queries
+  offsets and pitches up to 2^64 and 2^32, or pitches too small for a row or a
+  slice, change nothing. Occlusion queries
   on a heap of timestamps stay inside it;
 - eight threads make views of one texture and one buffer and record clears
   through them, and every level of every slice ends with its own colour;
@@ -404,6 +412,10 @@ hands it to one:
 - copies out of a 4x texture: none into a buffer or a single-sampled texture,
   by `CopyTextureRegion` or `CopyResource`, all of it into another 4x texture,
   and a 4x texture of depth and stencil is counted as an unsupported copy;
+- `CopyResource` and `CopyTextureRegion` between formats that take each other's
+  bytes: every pair of Direct3D 10.1's conversion table, a format and its sRGB
+  or typed sibling, and colour and depth, both ways, over three levels of two
+  slices;
 - textures up to Direct3D 12's sizes, slices and levels are made, 0 levels as
   the full chain, and one more of each is refused. Every level of square, long,
   3D and 1D textures takes `WriteToSubresource`, one past the last doesn't, nor

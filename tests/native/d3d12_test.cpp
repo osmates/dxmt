@@ -1209,6 +1209,23 @@ static void test_dxil_crafted_declarations(ID3D12Device *device) {
        "an entry point without a body"},
       {"null signature element", dxil_cs_crafted_null_element,
        dxil_cs_crafted_null_element_len, "slice requires tuple metadata"},
+      {"fp128", dxil_cs_crafted_fp128, dxil_cs_crafted_fp128_len,
+       "a type or a constant that DXIL doesn't"},
+      {"long vector", dxil_cs_crafted_long_vector,
+       dxil_cs_crafted_long_vector_len,
+       "a type or a constant that DXIL doesn't"},
+      {"deep type", dxil_cs_crafted_deep_type, dxil_cs_crafted_deep_type_len,
+       "a type or a constant that DXIL doesn't"},
+      {"huge group memory", dxil_cs_crafted_huge_group_memory,
+       dxil_cs_crafted_huge_group_memory_len,
+       "a type or a constant that DXIL doesn't"},
+      {"sync scope", dxil_cs_crafted_sync_scope, dxil_cs_crafted_sync_scope_len,
+       "atomicrmw with a named sync scope"},
+      {"domain location", dxil_cs_crafted_domain_location,
+       dxil_cs_crafted_domain_location_len,
+       "domainLocation outside a domain shader"},
+      {"emit stream", dxil_cs_crafted_emit_stream,
+       dxil_cs_crafted_emit_stream_len, "a stream outside a geometry shader"},
   };
   for (auto &c : crafted) {
     std::vector<UINT> w(256, 7);
@@ -1228,6 +1245,122 @@ static void test_dxil_crafted_declarations(ID3D12Device *device) {
                             : "refused for another reason");
     CHECK(T, !made);
     CHECK(T, for_its_reason);
+  }
+}
+
+// The value of each arithmetic operation, against D3D's. Floats may be off by
+// as much as Metal's fast math is.
+static void test_dxil_operations(ID3D12Device *device) {
+  const char *T = "dxil_operations";
+  struct {
+    const char *name;
+    UINT operands[8], expected[2];
+    bool is_float;
+  } rows[] = {
+      {"FAbs", {0xc0200000}, {0x40200000}, true},
+      {"Saturate", {0x3fe00000}, {0x3f800000}, true},
+      {"Saturate", {0xbf000000}, {0}, true},
+      {"Cos", {0x3f800000}, {0x3f0a5140}, true},
+      {"Sin", {0x3f800000}, {0x3f576aa4}, true},
+      {"Tan", {0x3f800000}, {0x3fc75923}, true},
+      {"Acos", {0x3f000000}, {0x3f860a92}, true},
+      {"Asin", {0x3f000000}, {0x3f060a92}, true},
+      {"Atan", {0x3f000000}, {0x3eed6338}, true},
+      {"Hcos", {0x3fc00000}, {0x40168de1}, true},
+      {"Hsin", {0x3fc00000}, {0x4008461d}, true},
+      {"Htan", {0x3f000000}, {0x3eec9a9f}, true},
+      {"Exp", {0x40600000}, {0x413504f3}, true},
+      {"Frc", {0xbfa00000}, {0x3f400000}, true},
+      {"Log", {0x41200000}, {0x40549a78}, true},
+      {"Sqrt", {0x40000000}, {0x3fb504f3}, true},
+      {"Rsqrt", {0x40e00000}, {0x3ec1848f}, true},
+      {"Round_ne", {0x40200000}, {0x40000000}, true},
+      {"Round_ne", {0xc0300000}, {0xc0400000}, true},
+      {"Round_ni", {0x40300000}, {0x40000000}, true},
+      {"Round_ni", {0xc0100000}, {0xc0400000}, true},
+      {"Round_pi", {0x40100000}, {0x40400000}, true},
+      {"Round_pi", {0xc0300000}, {0xc0000000}, true},
+      {"Round_z", {0x40300000}, {0x40000000}, true},
+      {"Round_z", {0xc0300000}, {0xc0000000}, true},
+      {"Bfrev", {0x12345678}, {0x1e6a2c48}, false},
+      {"Countbits", {0xf0f01}, {9}, false},
+      {"FirstbitLo", {0x50000}, {0x10}, false},
+      {"FirstbitLo", {0}, {0xffffffff}, false},
+      {"FirstbitHi", {0x50000}, {0xd}, false},
+      {"FirstbitHi", {0}, {0xffffffff}, false},
+      {"FirstbitSHi", {0xfffaffff}, {0xd}, false},
+      {"FirstbitSHi", {0x50000}, {0xd}, false},
+      {"FirstbitSHi", {0xffffffff}, {0xffffffff}, false},
+      {"FMax", {0x40000000, 0xc0400000}, {0x40000000}, true},
+      {"FMin", {0x40000000, 0xc0400000}, {0xc0400000}, true},
+      {"IMax", {2, 0xfffffffd}, {2}, false},
+      {"IMin", {2, 0xfffffffd}, {0xfffffffd}, false},
+      {"UMax", {2, 0xfffffffd}, {0xfffffffd}, false},
+      {"UMin", {2, 0xfffffffd}, {2}, false},
+      {"IMul", {0xfffffffd, 0x40000000}, {0xffffffff, 0x40000000}, false},
+      {"UMul", {0xfffffffd, 0x40000000}, {0x3fffffff, 0x40000000}, false},
+      {"UDiv", {0x64, 7}, {0xe, 2}, false},
+      {"UDiv", {0x64, 0}, {0xffffffff, 0xffffffff}, false},
+      {"UAddc", {0xffffffff, 2}, {1, 1}, false},
+      {"UAddc", {1, 2}, {3, 0}, false},
+      {"USubb", {1, 2}, {0xffffffff, 1}, false},
+      {"USubb", {2, 1}, {1, 0}, false},
+      {"FMad", {0x40000000, 0x40400000, 0x40800000}, {0x41200000}, true},
+      {"IMad", {0xfffffffe, 3, 4}, {0xfffffffe}, false},
+      {"UMad", {5, 6, 7}, {0x25}, false},
+      {"Msad", {0x30201, 0x5030406, 0xa}, {0x11}, false},
+      {"Ibfe", {4, 8, 0xf00}, {0xffffffff}, false},
+      {"Ibfe", {8, 0x1c, 0xa0000000}, {0xfffffffa}, false},
+      {"Ibfe", {0, 8, 0xf00}, {0}, false},
+      {"Ubfe", {4, 8, 0xf00}, {0xf}, false},
+      {"Ubfe", {8, 0x1c, 0xa0000000}, {0xa}, false},
+      {"Ubfe", {0, 8, 0xf00}, {0}, false},
+      {"Bfi", {8, 4, 0xab, 0xffffffff}, {0xfffffabf}, false},
+      {"Dot2", {0x3f800000, 0x40000000, 0x40a00000, 0x40c00000}, {0x41880000}, true},
+      {"Dot3", {0x3f800000, 0x40000000, 0x40400000, 0x40a00000, 0x40c00000, 0x40e00000}, {0x42180000}, true},
+      {"Dot4", {0x3f800000, 0x40000000, 0x40400000, 0x40800000, 0x40a00000, 0x40c00000, 0x40e00000, 0x41000000}, {0x428c0000}, true},
+      {"IsNaN", {0x7fc00000}, {1}, false},
+      {"IsNaN", {0x7f800000}, {0}, false},
+      {"IsInf", {0xff800000}, {1}, false},
+      {"IsInf", {0x7fc00000}, {0}, false},
+      {"IsFinite", {0x3f800000}, {1}, false},
+      {"IsFinite", {0x7f800000}, {0}, false},
+      {"IsFinite", {0x7fc00000}, {0}, false},
+      {"IsNormal", {0x3f800000}, {1}, false},
+      {"IsNormal", {0x400000}, {0}, false},
+      {"IsNormal", {0x7f800000}, {0}, false},
+      {"IsNaN half", {0x7e00}, {1}, false},
+      {"IsNaN half", {0x7c00}, {0}, false},
+      {"IsInf half", {0xfc00}, {1}, false},
+      {"IsInf half", {0x7e00}, {0}, false},
+      {"IsFinite half", {0x3c00}, {1}, false},
+      {"IsFinite half", {0x7c00}, {0}, false},
+      {"IsNormal half", {0x3c00}, {1}, false},
+      {"IsNormal half", {0x200}, {0}, false},
+      {"IsNormal half", {0x7c00}, {0}, false},
+      {"BitcastI32toF32", {0x3fc00000}, {0x3fc00000}, true},
+      {"BitcastF32toI32", {0x3fc00000}, {0x3fc00000}, true},
+      {"LegacyF32ToF16", {0x3fc00000}, {0x3e00}, false},
+      {"LegacyF16ToF32", {0x3e00}, {0x3fc00000}, true},
+  };
+  std::vector<UINT> words(std::size(rows) * 8);
+  for (size_t i = 0; i < std::size(rows); i++)
+    memcpy(&words[i * 8], rows[i].operands, sizeof(rows[i].operands));
+  CHECK(T, run_raw_buffer_cs(device, T, dxil_cs_crafted_operations,
+                             dxil_cs_crafted_operations_len, words, 1));
+  for (size_t i = 0; i < std::size(rows); i++) {
+    const UINT *got = &words[i * 8], *expected = rows[i].expected;
+    bool right = got[0] == expected[0] && got[1] == expected[1];
+    if (rows[i].is_float) {
+      float a, b;
+      memcpy(&a, &got[0], 4);
+      memcpy(&b, &expected[0], 4);
+      right = fabsf(a - b) <= 1e-4f * std::max(1.0f, fabsf(b));
+    }
+    if (!right)
+      printf("[INFO] %s: row %zu, %s: 0x%x 0x%x, not 0x%x 0x%x\n", T, i,
+             rows[i].name, got[0], got[1], expected[0], expected[1]);
+    CHECK(T, right);
   }
 }
 
@@ -3012,6 +3145,23 @@ static void test_shader_model_61_inputs(ID3D12Device *device) {
                          dxil_vs_unread_input, dxil_vs_unread_input_len));
 }
 
+// A clip in the middle of a block, with derivatives and 16-bit integer inputs
+// after it: the pixel it keeps and the one it drops.
+static void test_dxil_clip(ID3D12Device *device) {
+  const char *T = "dxil_clip";
+  UINT kept = 0, cut = 0;
+  CHECK(T, draw_with_ps(device, T, dxil_ps_clip_kept_sm60,
+                        dxil_ps_clip_kept_sm60_len, &kept, dxil_vs_clip_sm60,
+                        dxil_vs_clip_sm60_len));
+  CHECK(T, draw_with_ps(device, T, dxil_ps_clip_cut_sm60,
+                        dxil_ps_clip_cut_sm60_len, &cut, dxil_vs_clip_sm60,
+                        dxil_vs_clip_sm60_len));
+  if (kept != 0xff669933 || cut != 0xff000000)
+    printf("[INFO] %s: kept 0x%08x, cut 0x%08x\n", T, kept, cut);
+  CHECK(T, kept == 0xff669933);
+  CHECK(T, cut == 0xff000000);
+}
+
 // A CPU descriptor handle is a value the application computes and hands back,
 // which the device must check before it names a heap. These run in a process
 // of their own each, so one that crashes the library fails alone.
@@ -4304,6 +4454,114 @@ static ID3D12Resource *make_texture_array(ID3D12Device *device, UINT width, UINT
   return texture;
 }
 
+// The table of "Format Conversion Using Direct3D 10.1", Microsoft's block compression guide, which Direct3D 12 keeps:
+// these formats take each other's bytes as they are.
+static void test_converted_copies(ID3D12Device *device) {
+  const char *T = "converted_copies";
+  struct Pair {
+    DXGI_FORMAT texels, other;
+    UINT bytes, block;
+  };
+  std::vector<Pair> pairs = {{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, 4, 1},
+                             {DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_UINT, 4, 1},
+                             {DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_D32_FLOAT, 4, 1},
+                             {DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_D32_FLOAT, 4, 1},
+                             {DXGI_FORMAT_R16_UNORM, DXGI_FORMAT_D16_UNORM, 2, 1}};
+  for (auto texels : {DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32_SINT})
+    pairs.push_back({texels, DXGI_FORMAT_R9G9B9E5_SHAREDEXP, 4, 1});
+  for (auto texels : {DXGI_FORMAT_R16G16B16A16_UINT, DXGI_FORMAT_R16G16B16A16_SINT, DXGI_FORMAT_R32G32_UINT,
+                      DXGI_FORMAT_R32G32_SINT})
+    for (auto blocks : {DXGI_FORMAT_BC1_UNORM, DXGI_FORMAT_BC1_UNORM_SRGB, DXGI_FORMAT_BC4_UNORM, DXGI_FORMAT_BC4_SNORM})
+      pairs.push_back({texels, blocks, 8, 4});
+  for (auto texels : {DXGI_FORMAT_R32G32B32A32_UINT, DXGI_FORMAT_R32G32B32A32_SINT})
+    for (auto blocks : {DXGI_FORMAT_BC2_UNORM, DXGI_FORMAT_BC2_UNORM_SRGB, DXGI_FORMAT_BC3_UNORM,
+                        DXGI_FORMAT_BC3_UNORM_SRGB, DXGI_FORMAT_BC5_UNORM, DXGI_FORMAT_BC5_SNORM})
+      pairs.push_back({texels, blocks, 16, 4});
+
+  // Levels of 4x4, 2x2 and 1x1 texels or blocks in two slices, each in 4 rows of 256 bytes.
+  constexpr UINT kMips = 3, kSubresources = kMips * 2, kBytes = kSubresources * 1024;
+  auto *pattern = make_buffer(device, D3D12_HEAP_TYPE_UPLOAD, kBytes), *back = make_buffer(device, D3D12_HEAP_TYPE_READBACK, kBytes);
+  auto *zeros = make_buffer(device, D3D12_HEAP_TYPE_UPLOAD, kBytes);
+  uint8_t *bytes = nullptr, *none = nullptr, *got = nullptr;
+  CHECK(T, pattern && back && zeros && SUCCEEDED(pattern->Map(0, nullptr, (void **)&bytes)) &&
+               SUCCEEDED(zeros->Map(0, nullptr, (void **)&none)) && SUCCEEDED(back->Map(0, nullptr, (void **)&got)));
+  if (!bytes || !none || !got)
+    return;
+  memset(none, 0, kBytes);
+  for (UINT i = 0; i < kBytes; i++)
+    bytes[i] = uint8_t(i * 37 + i / 1024 + 11);
+
+  for (auto &pair : pairs) {
+    for (bool from_texels : {true, false}) {
+      for (bool whole : {true, false}) {
+        auto make = [&](bool texels) {
+          D3D12_RESOURCE_DESC td = {};
+          td.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+          td.Width = td.Height = texels ? 4 : 4 * pair.block;
+          td.DepthOrArraySize = 2;
+          td.MipLevels = kMips;
+          td.Format = texels ? pair.texels : pair.other;
+          td.SampleDesc.Count = 1;
+          if (td.Format == DXGI_FORMAT_D32_FLOAT || td.Format == DXGI_FORMAT_D16_UNORM)
+            td.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+          D3D12_HEAP_PROPERTIES heap = {D3D12_HEAP_TYPE_DEFAULT};
+          ID3D12Resource *texture = nullptr;
+          device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                          __uuidof(ID3D12Resource), (void **)&texture);
+          return texture;
+        };
+        auto *src = make(from_texels), *dst = make(!from_texels);
+        OneList one(device);
+        bool right = src && dst && one.ok();
+        if (right) {
+          auto level = [](ID3D12Resource *texture, UINT sub) {
+            D3D12_TEXTURE_COPY_LOCATION at = {texture, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+            at.SubresourceIndex = sub;
+            return at;
+          };
+          auto rows = [&](ID3D12Resource *buffer, bool texels, UINT sub) {
+            const UINT size = (texels ? 4 : 4 * pair.block) >> (sub % kMips);
+            D3D12_TEXTURE_COPY_LOCATION at = {buffer, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
+            at.PlacedFootprint = {sub * 1024, {texels ? pair.texels : pair.other, size, size, 1, 256}};
+            return at;
+          };
+          for (UINT sub = 0; sub < kSubresources; sub++) {
+            auto to = level(src, sub), from = rows(pattern, from_texels, sub);
+            one.list->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+            to = level(dst, sub), from = rows(zeros, !from_texels, sub);
+            one.list->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+          }
+          if (whole)
+            one.list->CopyResource(dst, src);
+          for (UINT sub = 0; sub < kSubresources; sub++) {
+            auto to = level(dst, sub), from = level(src, sub);
+            if (!whole)
+              one.list->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+          }
+          for (UINT sub = 0; sub < kSubresources; sub++) {
+            auto to = rows(back, !from_texels, sub), from = level(dst, sub);
+            one.list->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+          }
+          memset(got, 0xee, kBytes);
+          right = one.run();
+        }
+        for (UINT sub = 0; right && sub < kSubresources; sub++)
+          for (UINT y = 0; y < 4u >> (sub % kMips); y++)
+            right &= !memcmp(got + sub * 1024 + y * 256, bytes + sub * 1024 + y * 256, (4 >> (sub % kMips)) * pair.bytes);
+        if (!right)
+          printf("[INFO] %s: format %u to %u, %s\n", T, from_texels ? pair.texels : pair.other,
+                 from_texels ? pair.other : pair.texels, whole ? "CopyResource" : "CopyTextureRegion");
+        CHECK(T, right);
+        for (auto *texture : {src, dst})
+          if (texture)
+            texture->Release();
+      }
+    }
+  }
+  for (auto *buffer : {pattern, zeros, back})
+    buffer->Release();
+}
+
 // Eight threads that make views of one texture and one buffer, write them to descriptors and record clears through
 // them, each level of each slice cleared by one thread.
 static void test_views_from_threads(ID3D12Device *device) {
@@ -5387,6 +5645,10 @@ static void test_copy_bounds(ID3D12Device *device) {
     D3D12_TEXTURE_COPY_LOCATION location = {resource, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
     return location;
   };
+  auto of_type = [](D3D12_TEXTURE_COPY_LOCATION location, UINT type) {
+    location.Type = (D3D12_TEXTURE_COPY_TYPE)type;
+    return location;
+  };
   // The words of `target` that `record` leaves changed, from zeros.
   auto changed = [&](auto record) {
     OneList one(device);
@@ -5445,6 +5707,12 @@ static void test_copy_bounds(ID3D12Device *device) {
       {"upload at depth 1", at(pattern, 0, 4, 4, 256), at(target, 0, 4, 4, 256), 0, 0, 1, 0, box, 0},
       {"readback 4 bytes past", at(pattern, 0, 4, 4, 256), at(target, kSize - 780, 4, 4, 256), 0, 0, 0, 0, box, 0},
       {"readback at x 2^32 - 4", at(pattern, 0, 4, 4, 256), at(target, 0, 4, 4, 256), 0, 0, 0, ~0u - 3, box, 0},
+      {"upload pitch 0", at(pattern, 0, 4, 4, 0), at(target, 0, 4, 4, 256), 0, 0, 0, 0, box, 0},
+      {"upload pitch under a row", at(pattern, 0, 4, 4, 12), at(target, 0, 4, 4, 256), 0, 0, 0, 0, box, 0},
+      {"readback pitch 0", at(pattern, 0, 4, 4, 256), at(target, 0, 4, 4, 0), 0, 0, 0, 0, box, 0},
+      {"readback pitch under a row", at(pattern, 0, 4, 4, 256), at(target, 0, 4, 4, 12), 0, 0, 0, 0, box, 0},
+      {"upload of no known type", of_type(at(pattern, 0, 4, 4, 256), 2), at(target, 0, 4, 4, 256), 0, 0, 0, 0, box, 0},
+      {"readback of no known type", at(pattern, 0, 4, 4, 256), of_type(at(target, 0, 4, 4, 256), 2), 0, 0, 0, 0, box, 0},
   };
   for (const auto &t : textures) {
     const UINT count = changed([&](auto *list) {
@@ -5473,6 +5741,53 @@ static void test_copy_bounds(ID3D12Device *device) {
              list->CopyTextureRegion(&subresource, 0, 0, 0, &in, nullptr);
              list->CopyTextureRegion(&out, 0, 0, 0, &subresource, &box);
            }) == 2);
+
+  // Half of one block and half of the next.
+  CHECK(T, changed([&](auto *list) {
+             const auto in = at(pattern, 0, 8, 4, 256, DXGI_FORMAT_BC1_UNORM);
+             const auto out = at(target, 0, 8, 4, 256, DXGI_FORMAT_BC1_UNORM);
+             const auto subresource = whole(blocks);
+             const D3D12_BOX across = {2, 0, 0, 6, 4, 1};
+             list->CopyTextureRegion(&subresource, 0, 0, 0, &in, nullptr);
+             list->CopyTextureRegion(&out, 0, 0, 0, &subresource, &across);
+           }) == 0);
+  // Two slices of a volume to a footprint with room for them, then to ones whose height leaves none.
+  D3D12_RESOURCE_DESC vd = texture->GetDesc();
+  vd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+  vd.Width = vd.Height = 4;
+  vd.DepthOrArraySize = 2;
+  vd.MipLevels = 1;
+  D3D12_HEAP_PROPERTIES local = {D3D12_HEAP_TYPE_DEFAULT};
+  ID3D12Resource *volume = nullptr;
+  device->CreateCommittedResource(&local, D3D12_HEAP_FLAG_NONE, &vd, D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                  __uuidof(ID3D12Resource), (void **)&volume);
+  CHECK(T, volume != nullptr);
+  for (UINT height : {4u, 3u, 0u})
+    CHECK(T, volume && changed([&](auto *list) {
+                         auto in = at(pattern, 0, 4, 4, 256), out = at(target, 0, 4, height, 256);
+                         in.PlacedFootprint.Footprint.Depth = out.PlacedFootprint.Footprint.Depth = 2;
+                         const auto subresource = whole(volume);
+                         list->CopyTextureRegion(&subresource, 0, 0, 0, &in, nullptr);
+                         list->CopyTextureRegion(&out, 0, 0, 0, &subresource, nullptr);
+                       }) == (height == 4 ? 32 : 0));
+  // A whole copy to a texture of another size.
+  vd = texture->GetDesc();
+  vd.Width = vd.Height = extent * 2;
+  ID3D12Resource *larger = nullptr;
+  device->CreateCommittedResource(&local, D3D12_HEAP_FLAG_NONE, &vd, D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                  __uuidof(ID3D12Resource), (void **)&larger);
+  CHECK(T, larger != nullptr);
+  CHECK(T, larger && changed([&](auto *list) {
+                       const auto zeros = at(target, 0, 4, 4, 256), in = at(pattern, 0, 4, 4, 256), out = zeros;
+                       const auto small = whole(texture), large = whole(larger);
+                       list->CopyTextureRegion(&small, 0, 0, 0, &zeros, nullptr);
+                       list->CopyTextureRegion(&large, 0, 0, 0, &in, nullptr);
+                       list->CopyResource(texture, larger);
+                       list->CopyTextureRegion(&out, 0, 0, 0, &small, &box);
+                     }) == 0);
+  for (auto *object : {volume, larger})
+    if (object)
+      object->Release();
 
   // A resolve to the end of the buffer, then past it, and an occlusion query on a heap of timestamps.
   D3D12_QUERY_HEAP_DESC qd = {D3D12_QUERY_HEAP_TYPE_TIMESTAMP, 64};
@@ -6607,8 +6922,11 @@ static const IsolatedTest kIsolatedTests[] = {
     {"fence_signal_down_up", test_fence_signal_down_up},
     {"texture_view_ranges", test_texture_view_ranges},
     {"views_from_threads", test_views_from_threads},
+    {"converted_copies", test_converted_copies},
     {"dxil_crafted_declarations", test_dxil_crafted_declarations},
     {"signature_usage_masks", test_signature_usage_masks},
+    {"dxil_operations", test_dxil_operations},
+    {"dxil_clip", test_dxil_clip},
     {"resolve_refused", test_resolve_refused},
     {"unsupported_calls", test_unsupported_calls},
     {"bundle", test_bundle},
