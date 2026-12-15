@@ -4,15 +4,20 @@
 
 #include "llvm/Bitcode/BitcodeReader.h"
 #include "llvm/IR/DebugInfo.h"
+#include "llvm/IR/DerivedTypes.h"
+#include "llvm/IR/Instructions.h"
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/Metadata.h"
 #include "llvm/IR/Module.h"
+#include "llvm/IR/Operator.h"
 #include "llvm/IR/Verifier.h"
 #include "llvm/Support/Error.h"
 #include "llvm/Support/MemoryBufferRef.h"
 #include "llvm/Support/raw_ostream.h"
 
+#include <algorithm>
 #include <iterator>
+#include <optional>
 
 using namespace llvm;
 
@@ -393,6 +398,143 @@ parse(const Module &mod) {
   return info;
 }
 
+// Holds a module to the types DXIL has, in what its globals and functions use. The converter makes each again in its own
+// context, and walks types and constants as deep as they nest.
+class TypeCheck {
+  static constexpr unsigned kMaxDepth = 64;
+  static constexpr uint64_t kMaxSize = UINT32_MAX;
+
+  struct Measure {
+    unsigned height = 0;
+    uint64_t size = 0; // at least what the type takes
+    bool open = false; // being measured
+  };
+  DenseMap<Type *, Measure> types_;
+  DenseMap<const Constant *, unsigned> constants_;
+
+public:
+  // Null when DXIL has no such type.
+  const Measure *
+  Check(Type *type, unsigned depth = 0, Type *outer = nullptr) {
+    if (auto found = types_.find(type); found != types_.end()) {
+      // A named struct may reach itself through a pointer only.
+      const bool holds_itself = found->second.open && !type->isPointerTy() && !outer->isPointerTy();
+      return holds_itself || depth + found->second.height > kMaxDepth ? nullptr : &found->second;
+    }
+    if (depth > kMaxDepth)
+      return nullptr;
+    types_[type].open = true;
+    Measure measure;
+    for (auto *element : type->subtypes()) {
+      auto *inner = Check(element, depth + 1, type);
+      if (!inner)
+        return nullptr;
+      measure.height = std::max(measure.height, inner->height + 1);
+      measure.size += inner->size;
+    }
+    switch (type->getTypeID()) {
+    case Type::VoidTyID:
+    case Type::LabelTyID:
+    case Type::MetadataTyID:
+    case Type::FunctionTyID:
+      measure.size = 0;
+      break;
+    case Type::HalfTyID:
+    case Type::FloatTyID:
+    case Type::DoubleTyID:
+      measure.size = 8;
+      break;
+    case Type::IntegerTyID:
+      if (unsigned width = type->getIntegerBitWidth();
+          width != 1 && width != 8 && width != 16 && width != 32 && width != 64)
+        return nullptr;
+      measure.size = 8;
+      break;
+    case Type::PointerTyID:
+      if (cast<PointerType>(type)->isOpaque())
+        return nullptr;
+      measure.size = 8;
+      break;
+    case Type::StructTyID:
+      break;
+    case Type::FixedVectorTyID:
+      if (cast<FixedVectorType>(type)->getNumElements() > 4)
+        return nullptr;
+      measure.size = 32;
+      break;
+    case Type::ArrayTyID:
+      if (measure.size && type->getArrayNumElements() > kMaxSize / measure.size)
+        return nullptr;
+      measure.size *= type->getArrayNumElements();
+      break;
+    default:
+      return nullptr;
+    }
+    if (measure.size > kMaxSize)
+      return nullptr;
+    auto &kept = types_[type];
+    kept = measure;
+    return &kept;
+  }
+
+  // How deep a constant nests, none when it has a type DXIL doesn't.
+  std::optional<unsigned>
+  Check(const Constant *constant, unsigned depth = 0) {
+    if (auto found = constants_.find(constant); found != constants_.end())
+      return depth + found->second > kMaxDepth ? std::nullopt : std::optional(found->second);
+    if (depth > kMaxDepth || !Check(constant->getType()))
+      return std::nullopt;
+    if (auto *gep = dyn_cast<GEPOperator>(constant); gep && !Check(gep->getSourceElementType()))
+      return std::nullopt;
+    constants_[constant] = 0;
+    unsigned height = 0;
+    // A global's initializer and a function's body are checked as their own.
+    if (!isa<GlobalValue>(constant)) {
+      for (auto &operand : constant->operands()) {
+        auto *inner = dyn_cast<Constant>(operand);
+        if (!inner)
+          continue;
+        auto below = Check(inner, depth + 1);
+        if (!below)
+          return std::nullopt;
+        height = std::max(height, *below + 1);
+      }
+    }
+    constants_[constant] = height;
+    return height;
+  }
+
+  bool
+  Check(Instruction &instruction) {
+    if (!Check(instruction.getType()))
+      return false;
+    if (auto *alloca = dyn_cast<AllocaInst>(&instruction); alloca && !Check(alloca->getAllocatedType()))
+      return false;
+    if (auto *gep = dyn_cast<GetElementPtrInst>(&instruction); gep && !Check(gep->getSourceElementType()))
+      return false;
+    return llvm::all_of(instruction.operands(), [&](Use &operand) {
+      auto *constant = dyn_cast<Constant>(operand);
+      return constant ? Check(constant).has_value() : Check(operand->getType()) != nullptr;
+    });
+  }
+
+  bool
+  Check(Module &mod) {
+    for (auto &global : mod.globals())
+      if (!Check(global.getValueType()) || !Check(&global) || (global.hasInitializer() && !Check(global.getInitializer())))
+        return false;
+    for (auto &function : mod) {
+      if (!Check(function.getFunctionType()))
+        return false;
+      for (auto &block : function)
+        for (auto &instruction : block)
+          if (!Check(instruction))
+            return false;
+    }
+    return true;
+  }
+};
+
 static Expected<ParsedModule>
 parse_bitcode(MemoryBufferRef bitcode) {
   auto context = std::make_unique<LLVMContext>();
@@ -410,6 +552,8 @@ parse_bitcode(MemoryBufferRef bitcode) {
     return metadata_error("DXIL module is not valid: " + os.str().substr(0, 512));
   if (broken_debug_info)
     StripDebugInfo(*mod);
+  if (!TypeCheck().Check(*mod))
+    return metadata_error("DXIL module has a type or a constant that DXIL doesn't");
 
   ParsedModule result;
   auto info = parse(*mod);
