@@ -386,11 +386,7 @@ public:
         WARN("DeferredContext: An occclusion query End() is called without corresponding Begin()");
         return;
       }
-      promote_flush = true;
-      EmitST([query_id = building_query->second.second](ArgumentEncodingContext &enc) mutable {
-        enc.endVisibilityResultQuery(enc.currentDeferredVisibilityQuery(query_id));
-      });
-      ctx_state.current_cmdlist->issued_visibility_query.push_back(std::move(building_query->second));
+      EndOcclusionQuery(std::move(building_query->second));
       ctx_state.building_visibility_queries.erase(building_query);
       break;
     }
@@ -435,13 +431,12 @@ public:
 
     ResetEncodingContextState();
 
+    for (auto &[_, building_query] : std::exchange(ctx_state.building_visibility_queries, {}))
+      EndOcclusionQuery(std::move(building_query));
+
     ctx_state.current_cmdlist->promote_flush = promote_flush;
     promote_flush = false;
 
-    for (const auto &[_, building_query] : ctx_state.building_visibility_queries) {
-      End(building_query.first.ptr());
-    }
-    ctx_state.building_visibility_queries.clear();
     D3D11_ASSERT(
         ctx_state.current_cmdlist->visibility_query_count == ctx_state.current_cmdlist->issued_visibility_query.size()
     );
@@ -508,6 +503,15 @@ public:
   }
 
 private:
+  void
+  EndOcclusionQuery(std::pair<Com<MTLD3D11OcclusionQuery, false>, uint32_t> &&query) {
+    promote_flush = true;
+    EmitST([query_id = query.second](ArgumentEncodingContext &enc) mutable {
+      enc.endVisibilityResultQuery(enc.currentDeferredVisibilityQuery(query_id));
+    });
+    ctx_state.current_cmdlist->issued_visibility_query.push_back(std::move(query));
+  }
+
   DeferredContextInternalState ctx_state;
   d3d11_device_mutex mutex;
   std::atomic<uint32_t> refcount = 0;
