@@ -13,8 +13,9 @@ public:
   bool get_protected();
 
 private:
-  bool protected_ = false;
+  std::atomic_bool protected_ = false;
   std::atomic_uint32_t owner_ = 0;
+  // Only the owner touches it.
   uint32_t counter_ = 0;
 };
 
