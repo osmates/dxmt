@@ -190,11 +190,9 @@ public:
     cpu_storage.type = ShaderVisibleDescriptorType::ConstantBuffer;
     cpu_storage.ConstantBuffer.address = VA;
     cpu_storage.ConstantBuffer.size = SizeInBytes;
-    if (mapped_argument_buffer_) {
-      auto &gpu_storage = mapped_argument_buffer_[Index];
-      gpu_storage.ConstantBuffer.address = VA;
-      gpu_storage.ConstantBuffer.size = SizeInBytes;
-    }
+    cpu_storage.ConstantBuffer.rows = SizeInBytes / 16;
+    if (mapped_argument_buffer_)
+      mapped_argument_buffer_[Index].ConstantBuffer = cpu_storage.ConstantBuffer;
     return S_OK;
   }
 

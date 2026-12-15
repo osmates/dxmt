@@ -15,6 +15,7 @@
 #include <unistd.h>
 #include <vector>
 
+#include "shaders_dxbc.h"
 #include "shaders_dxil.h"
 
 // GENERIC_ALL, which the native windows.h leaves out.
@@ -968,6 +969,10 @@ static void test_buffer_views_within_their_buffer(ID3D12Device *device) {
 // 64 threads there; one that is not a buffer, not on the alignment or not 4
 // bytes inside, even by an offset that wraps, is left out, and its buffer is
 // not written.
+// A counter is taken only from a buffer, on D3D12_UAV_COUNTER_PLACEMENT_ALIGNMENT
+// with 4 bytes inside it. Any other is left out, as a view without one: its
+// buffer is not written and every IncrementCounter gives 0, which a program
+// from DXC and one from fxc's DXBC both store as 1.
 static void test_uav_counters(ID3D12Device *device) {
   const char *T = "uav_counters";
   const UINT kStart = 0x10000;
@@ -975,46 +980,60 @@ static void test_uav_counters(ID3D12Device *device) {
     const char *name;
     UINT64 bytes;
     UINT64 offset;
+    bool texture;
     bool counts;
   } cases[] = {
-      {"inside", 8192, 4096, true},
-      {"wrapping", 8192, ~0ull - 3, false},
-      {"aligned past the end", 8192, ~0ull - 4095, false},
-      {"two bytes inside", 4096 + 2, 4096, false},
-      {"width less two", 8192, 8192 - 2, false},
-      {"misaligned", 8192, 4, false},
-      {"a texture", 0, 0, false},
+      {"inside", 8192, 4096, false, true},
+      {"none", 0, 0, false, false},
+      {"wrapping", 8192, ~0ull - 3, false, false},
+      {"aligned past the end", 8192, ~0ull - 4095, false, false},
+      {"two bytes inside", 4096 + 2, 4096, false, false},
+      {"width less two", 8192, 8192 - 2, false, false},
+      {"misaligned", 8192, 4, false, false},
+      {"a texture", 0, 0, true, false},
   };
-  for (auto &c : cases) {
-    std::vector<UINT> in(64), out(64, 0xA5A5A5A5);
-    std::vector<UINT> words((c.bytes + 3) / 4, kStart);
-    TableViews views = {0, 64, 0, 64, 4};
-    views.counter_bytes = c.bytes;
-    views.counter_texture = !c.bytes;
-    views.counter_offset = c.offset;
-    views.counter_words = &words;
-    CHECK(T, run_table_cs(device, T, dxil_cs_bounds_counter_sm62,
-                          dxil_cs_bounds_counter_sm62_len, in, out, views,
-                          64));
-    UINT changed = 0;
-    for (UINT i = 0; i < words.size(); i++)
-      changed += words[i] != (c.counts && i == c.offset / 4 ? kStart + 64
-                                                            : kStart);
-    std::vector<UINT> sorted = out;
-    std::sort(sorted.begin(), sorted.end());
-    bool counted = true;
-    for (UINT i = 0; i < 64; i++)
-      counted = counted && sorted[i] == kStart + 1 + i;
-    printf("[INFO] %s: %s, %u words of the buffer not as expected%s\n", T,
-           c.name, changed, counted ? ", the threads took its counts" : "");
-    CHECK(T, changed == 0);
-    CHECK(T, counted == c.counts);
-  }
+  struct {
+    const char *name;
+    const unsigned char *code;
+    unsigned length;
+  } programs[] = {
+      {"DXIL", dxil_cs_bounds_counter_sm62, dxil_cs_bounds_counter_sm62_len},
+      {"DXBC", dxbc_cs_dxbc_counter_sm51, dxbc_cs_dxbc_counter_sm51_len},
+  };
+  for (auto &p : programs)
+    for (auto &c : cases) {
+      std::vector<UINT> in(64), out(64, 0xA5A5A5A5);
+      std::vector<UINT> words((c.bytes + 3) / 4, kStart);
+      TableViews views = {0, 64, 0, 64, 4};
+      views.counter_bytes = c.bytes;
+      views.counter_texture = c.texture;
+      views.counter_offset = c.offset;
+      views.counter_words = &words;
+      CHECK(T, run_table_cs(device, T, p.code, p.length, in, out, views, 64));
+      UINT changed = 0;
+      for (UINT i = 0; i < words.size(); i++)
+        changed += words[i] != (c.counts && i == c.offset / 4 ? kStart + 64
+                                                              : kStart);
+      std::vector<UINT> sorted = out;
+      std::sort(sorted.begin(), sorted.end());
+      bool counted = true, zero = true;
+      for (UINT i = 0; i < 64; i++) {
+        counted = counted && sorted[i] == kStart + 1 + i;
+        zero = zero && out[i] == 1;
+      }
+      printf("[INFO] %s: %s, %s, %u words of the buffer not as expected, "
+             "threads %s\n",
+             T, p.name, c.name, changed,
+             counted ? "took its counts" : zero ? "got 0" : "got other counts");
+      CHECK(T, changed == 0);
+      CHECK(T, c.counts ? counted : zero);
+    }
 }
 
 // A table CBV reads up to its SizeInBytes, 16 of the buffer's 64 rows: a row
-// past it reads 0, through cbufferLoadLegacy as DXC emits it and through
-// cbufferLoad, which DXIL allows too.
+// past it reads 0, through cbufferLoadLegacy as DXC emits it, through
+// cbufferLoad, which DXIL allows too, and through fxc's DXBC, which reads rows
+// 2 and 40 at constant indices after the 64 at the thread's.
 static void test_cbv_within_its_size(ID3D12Device *device) {
   const char *T = "cbv_within_its_size";
   std::vector<UINT> in(256);
@@ -1024,24 +1043,34 @@ static void test_cbv_within_its_size(ID3D12Device *device) {
     const char *name;
     const unsigned char *code;
     unsigned length;
+    UINT words;
   } programs[] = {
       {"cbufferLoadLegacy", dxil_cs_bounds_cbv_sm62,
-       dxil_cs_bounds_cbv_sm62_len},
+       dxil_cs_bounds_cbv_sm62_len, 256},
       {"cbufferLoad", dxil_cs_crafted_cbuffer_load,
-       dxil_cs_crafted_cbuffer_load_len},
+       dxil_cs_crafted_cbuffer_load_len, 256},
+      {"DXBC", dxbc_cs_dxbc_cbv_sm51, dxbc_cs_dxbc_cbv_sm51_len, 264},
   };
   for (auto &p : programs) {
-    std::vector<UINT> out(256, 0xA5A5A5A5);
-    TableViews views = {0, 0, 0, 256};
+    std::vector<UINT> out(p.words, 0xA5A5A5A5), expected(p.words);
+    for (UINT i = 0; i < 256; i++)
+      expected[i] = i < 64 ? in[i] + 1000 : 1000;
+    for (UINT i = 256; i < p.words; i++) {
+      UINT row = i < 260 ? 2 : 40, word = row * 4 + i % 4;
+      expected[i] = row < 16 ? in[word] + 2000 : 2000;
+    }
+    TableViews views = {0, 0, 0, p.words};
     views.cbv_bytes = 256;
-    views.rs = dxil_cs_bounds_cbv_sm62;
-    views.rs_length = dxil_cs_bounds_cbv_sm62_len;
+    if (p.code == dxil_cs_crafted_cbuffer_load) {
+      views.rs = dxil_cs_bounds_cbv_sm62;
+      views.rs_length = dxil_cs_bounds_cbv_sm62_len;
+    }
     CHECK(T, run_table_cs(device, T, p.code, p.length, in, out, views, 64));
     UINT wrong = 0;
-    for (UINT i = 0; i < 256; i++)
-      wrong += out[i] != (i < 64 ? in[i] + 1000 : 1000);
-    printf("[INFO] %s: %s, %u of 256 words wrong, word 64 %u\n", T, p.name,
-           wrong, out[64]);
+    for (UINT i = 0; i < p.words; i++)
+      wrong += out[i] != expected[i];
+    printf("[INFO] %s: %s, %u of %u words wrong, word 64 %u\n", T, p.name,
+           wrong, p.words, out[64]);
     CHECK(T, wrong == 0);
   }
 }

@@ -1258,15 +1258,14 @@ Converter::EmitCbufferLoadLegacy(CallInst &Call) {
   auto *TyResult = MapType(Call.getType());
   auto *TyElement = TyResult->getStructElementType(0);
   auto *PackedType = FixedVectorType::get(TyElement, TyResult->getStructNumElements());
+  if (PackedType->getPrimitiveSizeInBits().getFixedSize() > 128)
+    return unsupported("dxil: cbufferLoadLegacy wider than a row");
+  auto *Within = dxbc::ConstantBufferRowWithin(ir, *Descriptor, *Index);
   auto *PackedPtr = ir.CreateBitCast(
-      ir.CreateGEP(air.getIntTy(4), Descriptor->Pointer, {*Index}),
+      ir.CreateGEP(air.getIntTy(4), Descriptor->Pointer, {dxbc::ConstantBufferIndex(ir, Within, *Index)}),
       PackedType->getPointerTo(Descriptor->Pointer->getType()->getPointerAddressSpace())
   );
-  PackedPtr = dxbc::WithinConstantBuffer(
-      ir, *Descriptor, PackedPtr, ir.CreateMul(ir.CreateZExt(*Index, ir.getInt64Ty()), ir.getInt64(16)),
-      PackedType->getPrimitiveSizeInBits().getFixedSize() / 8
-  );
-  auto *PackedLoad = ir.CreateLoad(PackedType, PackedPtr);
+  auto *PackedLoad = dxbc::ConstantBufferValue(ir, Within, ir.CreateLoad(PackedType, PackedPtr));
   llvm::Value *Result = PoisonValue::get(TyResult);
   for (unsigned i = 0; i < PackedType->getNumElements(); i++)
     Result = ir.CreateInsertValue(Result, ir.CreateExtractElement(PackedLoad, (uint64_t)i), i);
@@ -1585,12 +1584,11 @@ Converter::EmitBufferUpdateCounter(CallInst &Call) {
     return unsupported("dxil: no counter descriptor for resource");
   if (auto Increment = llvm::dyn_cast<llvm::ConstantInt>(Call.getArgOperand(2))) {
     auto Amount = Increment->getSExtValue();
-    auto *OldValue = air.CreateAtomicRMW(AtomicRMWInst::Add, Descriptor->Pointer, ir.getInt32(Amount));
-    if (!OldValue)
-      return unsupported("dxil: buffer counter update failed");
-    if (Amount < 0)
-      return ir.CreateAdd(OldValue, ir.getInt32(Amount));
-    return OldValue;
+    if (Amount != 1 && Amount != -1)
+      return unsupported("dxil: buffer counter update by " + std::to_string(Amount));
+    if (auto *Count = dxbc::UpdateCounter(air, ctx.function, Descriptor->Pointer, (int32_t)Amount))
+      return Count;
+    return unsupported("dxil: buffer counter update failed");
   }
   return unsupported("dxil: non-constant buffer counter increment");
 }
@@ -3224,16 +3222,19 @@ Converter::EmitCbufferLoad(const CallInst &Call) {
 
   auto *TyResult = MapType(Call.getType());
   auto AddrSpace = Descriptor->Pointer->getType()->getPointerAddressSpace();
+  auto *Within = dxbc::ConstantBufferBytesWithin(
+      ir, *Descriptor, *ByteOffset, TyResult->getPrimitiveSizeInBits().getFixedSize() / 8
+  );
   auto *PtrCast = ir.CreatePointerCast(
       ir.CreateGEP(
-          ir.getInt8Ty(), ir.CreatePointerCast(Descriptor->Pointer, ir.getInt8PtrTy(AddrSpace)), {*ByteOffset}
+          ir.getInt8Ty(), ir.CreatePointerCast(Descriptor->Pointer, ir.getInt8PtrTy(AddrSpace)),
+          {dxbc::ConstantBufferIndex(ir, Within, *ByteOffset)}
       ),
       TyResult->getPointerTo(AddrSpace)
   );
-  PtrCast = dxbc::WithinConstantBuffer(
-      ir, *Descriptor, PtrCast, *ByteOffset, TyResult->getPrimitiveSizeInBits().getFixedSize() / 8
+  return dxbc::ConstantBufferValue(
+      ir, Within, ir.CreateAlignedLoad(TyResult, PtrCast, *Alignment ? Align(*Alignment) : Align())
   );
-  return ir.CreateAlignedLoad(TyResult, PtrCast, *Alignment ? Align(*Alignment) : Align());
 }
 
 } // namespace dxmt::dxil

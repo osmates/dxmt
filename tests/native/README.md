@@ -94,13 +94,16 @@ to one:
   and a raw, typed or structured view longer than its buffer stops at the
   buffer's end, leaving the buffer placed after it in the same heap as it
   was;
-- a structured UAV's counter: one on the 4096-byte placement alignment with 4
+- a structured UAV's counter, from DXC's DXIL and from fxc's DXBC
+  (`cs_dxbc_sm51.hlsl`): one on the 4096-byte placement alignment with 4
   bytes inside its buffer counts there, and one that is a texture, off the
   alignment, or without 4 bytes inside its buffer, by an offset that wraps
-  too, is left out, and its buffer is not written;
+  too, is left out, as is no counter: its buffer is not written and each
+  thread's count is 0;
 - a table CBV of 16 rows over a buffer of 64: a row past its `SizeInBytes`
-  reads 0, through `cbufferLoadLegacy` as DXC emits it and through
-  `cbufferLoad` (`cs_crafted_cbuffer_load.ll`), which DXC does not emit;
+  reads 0, through `cbufferLoadLegacy` as DXC emits it, through
+  `cbufferLoad` (`cs_crafted_cbuffer_load.ll`), which DXC does not emit, and
+  through fxc's DXBC at the thread's row and at constant rows 2 and 40;
 - programs written by hand whose `dx.op` declarations are not DXIL's
   (`cs_crafted_*.ll`): `createHandle` with its opcode alone,
   `rawBufferStore` with a float index, `rawBufferStore.i32` with an i64
@@ -126,9 +129,9 @@ to one:
   (`unread_input_sm5.hlsl`, converted with the `dxbc2dxil` probe of OSMates'
   research): it draws the vertex shader's colour.
 
-Its DXIL shader is compiled offline with dxc (SM 6.0) and embedded
-(`shaders_dxil.h`, regenerate with `xxd -n dxil_<name> -i <name>.cso`, the
-command line is in `shaders_dxil.hlsl`).
+Its DXIL shaders are compiled offline with dxc and embedded (`shaders_dxil.h`,
+regenerate with `xxd -n dxil_<name> -i <name>.cso`, the command line is at the
+top of each `.hlsl`); its two DXBC programs are in `shaders_dxbc.h`.
 
 Same output format, no `[CRC]` lines.
 

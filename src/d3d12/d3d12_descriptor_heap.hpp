@@ -101,9 +101,11 @@ struct UAVTexelBufferCPUStorage {
 
 using SRVTexelBufferCPUStorage = UAVTexelBufferCPUStorage;
 
+// rows, SizeInBytes' whole 16-byte rows, is what the converter bounds a table CBV's reads by.
 struct CBVCommonStorage {
   uint64_t address = 0;
-  uint64_t size = 0;
+  uint32_t size = 0;
+  uint32_t rows = 0;
 };
 
 struct UAVBufferCPUStorage {
