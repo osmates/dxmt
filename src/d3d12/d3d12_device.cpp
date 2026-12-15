@@ -222,6 +222,8 @@ public:
 
   HRESULT STDMETHODCALLTYPE
   CheckFeatureSupport(D3D12_FEATURE Feature, void *pFeatureData, UINT DataSize) {
+    if (!pFeatureData)
+      return E_INVALIDARG;
     auto metal = GetMTLDevice();
     switch (Feature) {
     case D3D12_FEATURE_ARCHITECTURE: {
@@ -256,6 +258,11 @@ public:
         out->Flags = D3D12_MULTISAMPLE_QUALITY_LEVELS_FLAG_NONE;
         out->NumQualityLevels = 0;
         return E_FAIL;
+      }
+
+      if (out->Flags & D3D12_MULTISAMPLE_QUALITY_LEVELS_FLAG_TILED_RESOURCE) {
+        out->NumQualityLevels = 0;
+        return S_OK;
       }
 
       if (out->Format == DXGI_FORMAT_UNKNOWN) {
@@ -447,9 +454,26 @@ public:
         return S_OK;
       }
 
-      // TODO(d3d12): report correct support
-      out->Support1 = (D3D12_FORMAT_SUPPORT1)0xffffffff;
-      out->Support2 = (D3D12_FORMAT_SUPPORT2)0xffffffff;
+      out->Support1 = {};
+      out->Support2 = {};
+      MTL_DXGI_FORMAT_DESC format_desc;
+      if (FAILED(MTLQueryDXGIFormat(metal, out->Format, format_desc)))
+        return E_FAIL;
+
+      // TODO(d3d12): report correct support; only what is refused or left out is taken away
+      UINT without1 = D3D12_FORMAT_SUPPORT1_DECODER_OUTPUT | D3D12_FORMAT_SUPPORT1_VIDEO_PROCESSOR_OUTPUT |
+                      D3D12_FORMAT_SUPPORT1_VIDEO_PROCESSOR_INPUT | D3D12_FORMAT_SUPPORT1_VIDEO_ENCODER;
+      UINT without2 = D3D12_FORMAT_SUPPORT2_TILED | D3D12_FORMAT_SUPPORT2_OUTPUT_MERGER_LOGIC_OP |
+                      D3D12_FORMAT_SUPPORT2_MULTIPLANE_OVERLAY | D3D12_FORMAT_SUPPORT2_SAMPLER_FEEDBACK;
+      auto capability = GetMTLPixelFormatCapability(ORIGINAL_FORMAT(format_desc.PixelFormat));
+      if (!any_bit_set(capability & FormatCapability::Color))
+        without1 |= D3D12_FORMAT_SUPPORT1_RENDER_TARGET | D3D12_FORMAT_SUPPORT1_BLENDABLE;
+      if (!any_bit_set(capability & FormatCapability::Color) || !any_bit_set(capability & FormatCapability::Resolve))
+        without1 |= D3D12_FORMAT_SUPPORT1_MULTISAMPLE_RESOLVE;
+      if (!MTLCanViewAsTexelBuffer(format_desc.PixelFormat))
+        without1 |= D3D12_FORMAT_SUPPORT1_BUFFER;
+      out->Support1 = (D3D12_FORMAT_SUPPORT1)~without1;
+      out->Support2 = (D3D12_FORMAT_SUPPORT2)~without2;
       return S_OK;
     }
     default:
@@ -885,8 +909,10 @@ public:
         } else {
           PlaneFormats[0] = pDesc->Format;
           PlaneBytesPerTexel[0] = FormatDesc.BytesPerTexel;
-          if (PlaneBytesPerTexel[0] == 0)
-            IMPLEMENT_ME
+          if (PlaneBytesPerTexel[0] == 0) {
+            RefuseUnsupported(UnsupportedCall::Copy, "GetCopyableFootprints of a format with no row layout");
+            break;
+          }
         }
       }
 
@@ -977,7 +1003,15 @@ public:
       D3D12_TILE_SHAPE *StandardTileShape, UINT *SubresourceTilingCount, UINT FirstSubresourceTiling,
       D3D12_SUBRESOURCE_TILING *SubresourceTilings
   ) {
-    IMPLEMENT_ME
+    RefuseUnsupported(UnsupportedCall::Tiles, "GetResourceTiling");
+    if (TotalTileCount)
+      *TotalTileCount = 0;
+    if (PackedMipInfo)
+      *PackedMipInfo = {};
+    if (StandardTileShape)
+      *StandardTileShape = {};
+    if (SubresourceTilingCount)
+      *SubresourceTilingCount = 0;
   };
 
   LUID *STDMETHODCALLTYPE

@@ -786,6 +786,13 @@ public:
     return Heap->AddUnorderedAccessView(Index, texture.ptr(), View);
   };
 
+  HRESULT
+  RefusePlane(MTLD3D12RenderTargetDescriptorHeap &Heap, UINT Index) {
+    RefuseUnsupported(UnsupportedCall::RenderTargetView, "CreateRenderTargetView of a plane past the first");
+    Heap.AddRenderTarget(Index, nullptr);
+    return E_NOTIMPL;
+  }
+
   virtual HRESULT STDMETHODCALLTYPE
   CreateRenderTargetView(const D3D12_RENDER_TARGET_VIEW_DESC *pDesc, D3D12_CPU_DESCRIPTOR_HANDLE Descriptor) {
     HRESULT hr;
@@ -847,7 +854,7 @@ public:
     }
     case D3D12_RTV_DIMENSION_TEXTURE2D: {
       if (ViewDesc.Texture2D.PlaneSlice)
-        IMPLEMENT_ME
+        return RefusePlane(*Heap, Index);
       view_descriptor.type = WMTTextureType2D; // FIXME: lowering to 2d array
       view_descriptor.firstMiplevel = ViewDesc.Texture2D.MipSlice;
       view_descriptor.miplevelCount = 1;
@@ -860,7 +867,7 @@ public:
     }
     case D3D12_RTV_DIMENSION_TEXTURE2DARRAY: {
       if (ViewDesc.Texture2DArray.PlaneSlice)
-        IMPLEMENT_ME
+        return RefusePlane(*Heap, Index);
       view_descriptor.type = WMTTextureType2DArray;
       view_descriptor.firstMiplevel = ViewDesc.Texture2DArray.MipSlice;
       view_descriptor.miplevelCount = 1;
@@ -1054,13 +1061,6 @@ public:
     RenderTargetDesc.Height = std::max<uint32_t>(1u, texture->height() >> view_descriptor.firstMiplevel);
 
     return Heap->AddRenderTarget(Index, &RenderTargetDesc);
-  };
-
-  virtual void STDMETHODCALLTYPE GetResourceTiling(
-      UINT *TotalTileCount, D3D12_PACKED_MIP_INFO *PackedMipInfo, D3D12_TILE_SHAPE *StandardTitleShape,
-      UINT *SubresourceTilingCount, UINT FirstSubresourceTiling, D3D12_SUBRESOURCE_TILING *SubresourceTilings
-  ) {
-    IMPLEMENT_ME
   };
 };
 

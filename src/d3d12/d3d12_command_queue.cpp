@@ -210,7 +210,7 @@ public:
       const D3D12_TILE_RANGE_FLAGS *range_flags, const UINT *heap_range_offsets, const UINT *range_tile_counts,
       D3D12_TILE_MAPPING_FLAGS flags
   ) {
-    IMPLEMENT_ME
+    RefuseUnsupported(UnsupportedCall::Tiles, "UpdateTileMappings");
   };
 
   void STDMETHODCALLTYPE CopyTileMappings(
@@ -218,7 +218,7 @@ public:
       ID3D12Resource *src_resource, const D3D12_TILED_RESOURCE_COORDINATE *src_region_start_coordinate,
       const D3D12_TILE_REGION_SIZE *region_size, D3D12_TILE_MAPPING_FLAGS flags
   ) {
-    IMPLEMENT_ME
+    RefuseUnsupported(UnsupportedCall::Tiles, "CopyTileMappings");
   };
 
   void STDMETHODCALLTYPE

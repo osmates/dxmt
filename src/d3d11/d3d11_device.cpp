@@ -19,6 +19,7 @@
 #include "dxmt_command_queue.hpp"
 #include "dxmt_device.hpp"
 #include "dxmt_format.hpp"
+#include "dxmt_unsupported.hpp"
 #include "ftl.hpp"
 #include "d3d11_resource.hpp"
 #include "dxgi_object.hpp"
@@ -95,7 +96,7 @@ public:
       case D3D11_USAGE_STAGING:
         return CreateStagingBuffer(this, pDesc, pInitialData, ppBuffer);
       default:
-        DXMT_UNREACHABLE
+        return E_INVALIDARG;
       }
     } catch (const MTLD3DError &err) {
       ERR(err.message());
@@ -696,10 +697,6 @@ public:
       }
 #endif
 
-      if (any_bit_set(Capability & FormatCapability::Sparse)) {
-        info->OutFormatSupport2 |= D3D11_FORMAT_SUPPORT2_TILED;
-      }
-
       return S_OK;
     }
     default:
@@ -842,7 +839,15 @@ public:
       D3D11_PACKED_MIP_DESC *mip_desc, D3D11_TILE_SHAPE *tile_shape,
       UINT *subresource_tiling_count, UINT first_subresource_tiling,
       D3D11_SUBRESOURCE_TILING *subresource_tiling) override{
-    UNIMPLEMENTED("tiled resource: get resource tiling");
+    RefuseUnsupported(UnsupportedCall::Tiles, "GetResourceTiling");
+    if (tile_count)
+      *tile_count = 0;
+    if (mip_desc)
+      *mip_desc = {};
+    if (tile_shape)
+      *tile_shape = {};
+    if (subresource_tiling_count)
+      *subresource_tiling_count = 0;
   }
 
   HRESULT STDMETHODCALLTYPE
@@ -1041,7 +1046,7 @@ public:
       ID3D11Resource *pDstResource, UINT DstSubresource, const D3D11_BOX *pDstBox, const void *pSrcData,
       UINT SrcRowPitch, UINT SrcDepthPitch
   ) override {
-    UNIMPLEMENTED("map-on-default: write resource");
+    RefuseUnsupported(UnsupportedCall::MapDefault, "WriteToSubresource");
   }
 
   void STDMETHODCALLTYPE
@@ -1049,7 +1054,7 @@ public:
       void *pDstData, UINT DstRowPitch, UINT DstDepthPitch, ID3D11Resource *SrcResource, UINT SrcSubresource,
       const D3D11_BOX *pSrcBox
   ) override {
-    UNIMPLEMENTED("map-on-default: read resource");
+    RefuseUnsupported(UnsupportedCall::MapDefault, "ReadFromSubresource");
   }
 
   WMT::Device STDMETHODCALLTYPE GetMTLDevice() override {
@@ -1277,7 +1282,9 @@ public:
   CreateSurface(const DXGI_SURFACE_DESC *desc, UINT surface_count,
                 DXGI_USAGE usage, const DXGI_SHARED_RESOURCE *shared_resource,
                 IDXGISurface **surface) override{
-    UNIMPLEMENTED("CreateSurface");
+    InitReturnPtr(surface);
+    RefuseUnsupported(UnsupportedCall::Surface, "IDXGIDevice::CreateSurface");
+    return E_NOTIMPL;
   }
 
   HRESULT STDMETHODCALLTYPE

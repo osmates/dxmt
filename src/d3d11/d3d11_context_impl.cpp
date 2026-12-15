@@ -39,6 +39,7 @@
 #include "dxmt_staging.hpp"
 #include "d3d11_resource.hpp"
 #include "dxmt_texture.hpp"
+#include "dxmt_unsupported.hpp"
 #include "util_flags.hpp"
 #include "util_math.hpp"
 #include "util_win32_compat.h"
@@ -1022,28 +1023,32 @@ public:
       ERR("ResolveSubresource: invalid format ", Format);
       return;
     }
+    auto src = static_cast<D3D11ResourceCommon *>(pSrcResource)->texture();
+    auto dst = static_cast<D3D11ResourceCommon *>(pDstResource)->texture();
+    const auto format = ORIGINAL_FORMAT(format_desc.PixelFormat);
+    const auto capability = device->GetMTLPixelFormatCapability(format);
+    const uint32_t dst_level = DstSubresource % Dst.Texture2DDesc.MipLevels;
+
+    TextureViewDescriptor src_desc;
+    src_desc.format = format;
+    src_desc.type = src ? src->textureType() : WMTTextureType2DMultisample;
+    src_desc.firstArraySlice = SrcSubresource; // src must be a MS(Array) texture which has exactly 1 mipmap level
+
+    TextureViewDescriptor dst_desc;
+    dst_desc.format = format;
+    dst_desc.type = WMTTextureType2D;
+    dst_desc.firstArraySlice = DstSubresource / Dst.Texture2DDesc.MipLevels;
+    dst_desc.firstMiplevel = dst_level;
+
+    // Metal aborts on any other resolve pass.
+    if (!src || !dst || !any_bit_set(capability & FormatCapability::Color) ||
+        !any_bit_set(capability & FormatCapability::Resolve) || !src->canView(src_desc) || !dst->canView(dst_desc) ||
+        src->width() != std::max(dst->width() >> dst_level, 1u) ||
+        src->height() != std::max(dst->height() >> dst_level, 1u))
+      return RefuseUnsupported(UnsupportedCall::Resolve, "ResolveSubresource");
+
     InvalidateCurrentPass();
-    EmitOP([src = static_cast<D3D11ResourceCommon *>(pSrcResource)->texture(),
-            dst = static_cast<D3D11ResourceCommon *>(pDstResource)->texture(),
-            dst_level = DstSubresource % Dst.Texture2DDesc.MipLevels,
-            dst_slice = DstSubresource / Dst.Texture2DDesc.MipLevels, SrcSubresource,
-            format = format_desc.PixelFormat](ArgumentEncodingContext &enc) mutable {
-      TextureViewDescriptor src_desc;
-      src_desc.format = format;
-      src_desc.type = src->textureType();
-      src_desc.arraySize = 1;
-      src_desc.firstArraySlice = SrcSubresource; // src must be a MS(Array) texture which has exactly 1 mipmap level
-      src_desc.miplevelCount = 1;
-      src_desc.firstMiplevel = 0;
-
-      TextureViewDescriptor dst_desc;
-      dst_desc.format = format;
-      dst_desc.type = WMTTextureType2D;
-      dst_desc.arraySize = 1;
-      dst_desc.firstArraySlice = dst_slice;
-      dst_desc.miplevelCount = 1;
-      dst_desc.firstMiplevel = dst_level;
-
+    EmitOP([=, src = std::move(src), dst = std::move(dst)](ArgumentEncodingContext &enc) mutable {
       auto src_view = src->createView(src_desc);
       auto dst_view = dst->createView(dst_desc);
 
@@ -1061,13 +1066,13 @@ public:
 
     BlitObject Dst(device, pDstResource);
     BlitObject Src(device, pSrcResource);
+    if (Dst.Dimension != Src.Dimension)
+      return;
 
     switch (Dst.Dimension) {
     case D3D11_RESOURCE_DIMENSION_UNKNOWN:
       break;
     case D3D11_RESOURCE_DIMENSION_BUFFER: {
-      if (Src.Dimension != D3D11_RESOURCE_DIMENSION_BUFFER)
-        return;
       CopyBuffer((ID3D11Buffer *)pDstResource, 0, 0, 0, 0, (ID3D11Buffer *)pSrcResource, 0, nullptr);
       break;
     }
@@ -3220,7 +3225,8 @@ public:
       const D3D11_TILE_REGION_SIZE *region_sizes, ID3D11Buffer *pool, UINT range_count, const UINT *range_flags,
       const UINT *pool_start_offsets, const UINT *range_tile_counts, UINT flags
   ) override {
-    UNIMPLEMENTED("tiled resource: update mapping");
+    RefuseUnsupported(UnsupportedCall::Tiles, "UpdateTileMappings");
+    return E_NOTIMPL;
   };
 
   HRESULT STDMETHODCALLTYPE CopyTileMappings(
@@ -3228,30 +3234,32 @@ public:
       ID3D11Resource *src_resource, const D3D11_TILED_RESOURCE_COORDINATE *src_start_coordinate,
       const D3D11_TILE_REGION_SIZE *region_size, UINT flags
   ) override {
-    UNIMPLEMENTED("tiled resource: copy mapping");
+    RefuseUnsupported(UnsupportedCall::Tiles, "CopyTileMappings");
+    return E_NOTIMPL;
   };
 
   void STDMETHODCALLTYPE CopyTiles(
       ID3D11Resource *resource, const D3D11_TILED_RESOURCE_COORDINATE *start_coordinate,
       const D3D11_TILE_REGION_SIZE *size, ID3D11Buffer *buffer, UINT64 start_offset, UINT flags
   ) override {
-    UNIMPLEMENTED("tiled resource: copy tiles");
+    RefuseUnsupported(UnsupportedCall::Tiles, "CopyTiles");
   };
 
   void STDMETHODCALLTYPE UpdateTiles(
       ID3D11Resource *dst_resource, const D3D11_TILED_RESOURCE_COORDINATE *dst_start_coordinate,
       const D3D11_TILE_REGION_SIZE *dst_region_size, const void *src_data, UINT flags
   ) override {
-    UNIMPLEMENTED("tiled resource: update tiles");
+    RefuseUnsupported(UnsupportedCall::Tiles, "UpdateTiles");
   };
 
   HRESULT STDMETHODCALLTYPE ResizeTilePool(ID3D11Buffer *pool, UINT64 size) override {
-    UNIMPLEMENTED("tiled resource: resize");
+    RefuseUnsupported(UnsupportedCall::Tiles, "ResizeTilePool");
+    return E_NOTIMPL;
   };
 
   void STDMETHODCALLTYPE
   TiledResourceBarrier(ID3D11DeviceChild *before_barrier, ID3D11DeviceChild *after_barrier) override {
-    UNIMPLEMENTED("tiled resource: barrier");
+    RefuseUnsupported(UnsupportedCall::Tiles, "TiledResourceBarrier");
   };
 
   WINBOOL STDMETHODCALLTYPE
@@ -4237,7 +4245,7 @@ public:
      * decompressed stand-in, so it cannot serve as the block source. */
     if (auto staging_dst = GetStagingResource(cmd.pDst, cmd.DstSubresource)) {
       if (GetStagingResource(cmd.pSrc, cmd.SrcSubresource)) {
-        UNIMPLEMENTED("copy texture: from compressed staging to staging");
+        RefuseUnsupported(UnsupportedCall::Copy, "a copy from a compressed staging texture to a staging texture");
       } else if (auto src = GetTexture(cmd.pSrc)) {
         if (cmd.SrcFormat.Flag & MTL_DXGI_FORMAT_EMULATED_BC) {
           /* the texture holds decompressed texels; recovering blocks would
@@ -4355,7 +4363,7 @@ public:
      * uint source feeding a stand-in texture is out of reach. */
     if (auto staging_dst = GetStagingResource(cmd.pDst, cmd.DstSubresource)) {
       if (GetStagingResource(cmd.pSrc, cmd.SrcSubresource)) {
-        UNIMPLEMENTED("copy texture: staging to compressed staging");
+        RefuseUnsupported(UnsupportedCall::Copy, "a copy from a staging texture to a compressed staging texture");
       } else if (auto src = GetTexture(cmd.pSrc)) {
         /* readback of uint texels into rows of blocks; sound under emulation
          * too, since the uint source is a real texture and staging keeps the

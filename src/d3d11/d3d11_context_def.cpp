@@ -265,7 +265,8 @@ public:
       return S_OK;
     }
     if (pMappedResource == nullptr) {
-      UNIMPLEMENTED("map-on-default: map");
+      RefuseUnsupported(UnsupportedCall::MapDefault, "Map of a DEFAULT resource");
+      return E_NOTIMPL;
     }
     return E_FAIL;
   }
@@ -415,7 +416,7 @@ public:
   void
   STDMETHODCALLTYPE
   ExecuteCommandList(ID3D11CommandList *pCommandList, BOOL RestoreContextState) override{
-    UNIMPLEMENTED("ExecuteCommandList on deferred context");
+    RefuseUnsupported(UnsupportedCall::NestedCommandList, "ExecuteCommandList on a deferred context");
   }
 
   HRESULT 

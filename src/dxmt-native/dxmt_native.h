@@ -12,6 +12,8 @@
  *    src/dxmt/dxmt_shared_texture.cpp).
  *  - dxmt_native_abi_version: the DXN_ABI_VERSION this image was built
  *    with (dxn_embedder.h).
+ *  - dxmt_unsupported_calls: how many calls the image left undone because
+ *    neither it nor Metal can do them.
  *  - dxmt_open_existing_heap_from_fd: directx-native's D3D12 heap import,
  *    exported only when D3D12 is built in (enable_d3d12).
  *  - dxmt_d3d12_descriptor_refusals: how many CPU descriptor handles a
@@ -44,6 +46,29 @@ int   dxmt_event_dup_fd(void* handle);
 dxn_wait_status dxmt_event_wait(void* handle, uint64_t timeout_ns);
 
 uint32_t dxmt_native_abi_version(void);
+
+/* == Calls left undone ===================================================== */
+
+/* Direct3D calls the image refuses, counted over the whole process; the log
+ * keeps only the first of each kind. */
+enum dxmt_unsupported_call {
+  DXMT_UNSUPPORTED_BUNDLE = 1,          /* ExecuteBundle */
+  DXMT_UNSUPPORTED_PREDICATION,         /* D3D12 SetPredication with a buffer */
+  DXMT_UNSUPPORTED_TILES,               /* tiled resources */
+  DXMT_UNSUPPORTED_ATOMIC_COPY,         /* AtomicCopyBufferUINT and UINT64 */
+  DXMT_UNSUPPORTED_VIEW_INSTANCING,     /* SetViewInstanceMask */
+  DXMT_UNSUPPORTED_SAMPLE_POSITIONS,    /* SetSamplePositions */
+  DXMT_UNSUPPORTED_RESOLVE,             /* a resolve Metal cannot do */
+  DXMT_UNSUPPORTED_RENDER_TARGET_VIEW,  /* of a buffer, or of a plane past the first */
+  DXMT_UNSUPPORTED_COPY,                /* a copy with no path, or of a format with no row layout */
+  DXMT_UNSUPPORTED_MAP_DEFAULT,         /* CPU access to a D3D11 DEFAULT resource */
+  DXMT_UNSUPPORTED_NESTED_COMMAND_LIST, /* ExecuteCommandList on a deferred context */
+  DXMT_UNSUPPORTED_SWAP_CHAIN,          /* D3D12 swap chain colour, rotation and source size */
+  DXMT_UNSUPPORTED_SURFACE,             /* IDXGIDevice::CreateSurface */
+  DXMT_UNSUPPORTED_ANY,
+};
+
+uint64_t dxmt_unsupported_calls(uint32_t kind);
 
 /* == Embedder-shared DYNAMIC buffer storage ================================ */
 

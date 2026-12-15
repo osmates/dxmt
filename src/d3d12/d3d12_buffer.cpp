@@ -266,20 +266,16 @@ public:
 
   virtual HRESULT STDMETHODCALLTYPE
   CreateRenderTargetView(const D3D12_RENDER_TARGET_VIEW_DESC *pDesc, D3D12_CPU_DESCRIPTOR_HANDLE Descriptor) {
-    IMPLEMENT_ME
-    return S_OK;
+    RefuseUnsupported(UnsupportedCall::RenderTargetView, "CreateRenderTargetView of a buffer");
+    auto [lock, Heap, Index] = LockRenderTargetDescriptor(device_, Descriptor, "D3D12Buffer::CreateRenderTargetView");
+    if (Heap)
+      Heap->AddRenderTarget(Index, nullptr);
+    return E_NOTIMPL;
   };
 
   virtual HRESULT STDMETHODCALLTYPE
   CreateDepthStencilView(const D3D12_DEPTH_STENCIL_VIEW_DESC *pDesc, D3D12_CPU_DESCRIPTOR_HANDLE Descriptor) {
     return E_INVALIDARG;
-  };
-
-  virtual void STDMETHODCALLTYPE GetResourceTiling(
-      UINT *TotalTileCount, D3D12_PACKED_MIP_INFO *PackedMipInfo, D3D12_TILE_SHAPE *StandardTitleShape,
-      UINT *SubresourceTilingCount, UINT FirstSubresourceTiling, D3D12_SUBRESOURCE_TILING *SubresourceTilings
-  ) {
-    IMPLEMENT_ME
   };
 };
 

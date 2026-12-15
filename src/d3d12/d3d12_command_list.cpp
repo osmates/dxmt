@@ -1168,8 +1168,7 @@ public:
                              ? (src_planar ? WMTBlitOptionStencilFromDepthStencil : WMTBlitOptionDepthFromDepthStencil)
                              : WMTBlitOptionNone;
       } else {
-        // so it is buffer to buffer copy?
-        IMPLEMENT_ME
+        RefuseUnsupported(UnsupportedCall::Copy, "CopyTextureRegion between two buffers");
       }
     }
   };
@@ -1225,34 +1224,53 @@ public:
       const D3D12_TILE_REGION_SIZE *tile_region_size, ID3D12Resource *buffer, UINT64 buffer_offset,
       D3D12_TILE_COPY_FLAGS flags
   ) {
-    IMPLEMENT_ME
+    RefuseUnsupported(UnsupportedCall::Tiles, "CopyTiles");
   };
 
-  void STDMETHODCALLTYPE ResolveSubresource(
-      ID3D12Resource *pDstResource, UINT DstSubresource, ID3D12Resource *pSrcResource, UINT SrcSubresource,
-      DXGI_FORMAT Format
+  // Averages the samples of `pSrcRect`, or of the whole slice, into `pDstResource` at (DstX, DstY).
+  // False, with nothing recorded, when Metal cannot: it aborts on such a pass or view.
+  bool
+  EncodeResolve(
+      ID3D12Resource *pDstResource, UINT DstSubresource, UINT DstX, UINT DstY, ID3D12Resource *pSrcResource,
+      UINT SrcSubresource, const D3D12_RECT *pSrcRect, DXGI_FORMAT Format
   ) {
     auto *pDst = static_cast<MTLD3D12Resource *>(pDstResource);
     auto *pSrc = static_cast<MTLD3D12Resource *>(pSrcResource);
 
     if (!pDst || !pSrc || !pDst->texture || !pSrc->texture)
-      return;
+      return false;
     if (DstSubresource >= GetSubresourceCount(pDst->GetDesc()) ||
         SrcSubresource >= GetSubresourceCount(pSrc->GetDesc()))
-      return;
+      return false;
 
-    auto DstMips = pDst->texture->miplevelCount();
+    MTL_DXGI_FORMAT_DESC format_desc;
+    if (FAILED(MTLQueryDXGIFormat(device_->GetMTLDevice(), Format, format_desc)))
+      return false;
+    auto format = ORIGINAL_FORMAT(format_desc.PixelFormat);
+    auto capability = device_->GetMTLPixelFormatCapability(format);
+    if (!any_bit_set(capability & FormatCapability::Color) || !any_bit_set(capability & FormatCapability::Resolve))
+      return false;
+
+    auto &src = pSrc->texture;
+    auto &dst = pDst->texture;
+    if (src->sampleCount() < 2 || dst->sampleCount() != 1)
+      return false;
+
+    auto DstMips = dst->miplevelCount();
     auto DstLevel = DstSubresource % DstMips;
     auto DstSlice = DstSubresource / DstMips;
 
-    MTL_DXGI_FORMAT_DESC format_desc;
-    if (FAILED(MTLQueryDXGIFormat(device_->GetMTLDevice(), Format, format_desc))) {
-      ERR("ResolveSubresource: invalid format ", Format);
-      return;
-    }
-    auto &src = pSrc->texture;
-    auto &dst = pDst->texture;
-    auto format = format_desc.PixelFormat;
+    const D3D12_RECT whole = {0, 0, (LONG)src->width(), (LONG)src->height()};
+    const D3D12_RECT rect = pSrcRect ? *pSrcRect : whole;
+    if (rect.left < 0 || rect.top < 0 || rect.left >= rect.right || rect.top >= rect.bottom ||
+        rect.right > whole.right || rect.bottom > whole.bottom)
+      return false;
+    const uint32_t width = rect.right - rect.left, height = rect.bottom - rect.top;
+    const uint32_t dst_width = std::max(dst->width() >> DstLevel, 1u);
+    const uint32_t dst_height = std::max(dst->height() >> DstLevel, 1u);
+    if (width > dst_width || height > dst_height || DstX > dst_width - width || DstY > dst_height - height)
+      return false;
+
     TextureViewDescriptor src_desc;
     src_desc.format = format;
     src_desc.type = src->textureType();
@@ -1269,25 +1287,61 @@ public:
     dst_desc.miplevelCount = 1;
     dst_desc.firstMiplevel = DstLevel;
 
-    // Metal aborts on a resolve from a single-sampled texture, into a
-    // multisampled one or one of another size, and on a view it cannot make.
-    const bool same_size = std::max(dst->width() >> DstLevel, 1u) == src->width() &&
-                           std::max(dst->height() >> DstLevel, 1u) == src->height();
-    if (src->sampleCount() < 2 || dst->sampleCount() != 1 || !same_size || !src->canView(src_desc) ||
-        !dst->canView(dst_desc)) {
-      ERR("ResolveSubresource: cannot resolve subresource ", SrcSubresource, " into ", DstSubresource);
-      return;
+    if (!src->canView(src_desc) || !dst->canView(dst_desc))
+      return false;
+
+    // A resolve pass covers whole textures of one size, so any other rect goes through a texture of the source's size.
+    Rc<Texture> whole_resolve;
+    if (width != src->width() || height != src->height() || width != dst_width || height != dst_height) {
+      WMTTextureInfo info = {};
+      info.pixel_format = dst->pixelFormat();
+      info.width = src->width();
+      info.height = src->height();
+      info.depth = 1;
+      info.array_length = 1;
+      info.type = WMTTextureType2D;
+      info.mipmap_level_count = 1;
+      info.sample_count = 1;
+      info.usage = WMTTextureUsageRenderTarget | WMTTextureUsagePixelFormatView;
+      whole_resolve = new Texture(info, device_->GetMTLDevice());
+      whole_resolve->rename(whole_resolve->allocate(TextureAllocationFlag::GpuPrivate));
+      if (!whole_resolve->current()->texture())
+        return false;
+      dst_desc.firstArraySlice = 0;
+      dst_desc.firstMiplevel = 0;
     }
+    auto &target = whole_resolve ? whole_resolve : dst;
 
     auto resolve = StartCommandListPass<ResolveEncoderData>();
-    {
-      auto src_view = src->createView(src_desc);
-      auto dst_view = dst->createView(dst_desc);
-
-      resolve->src = src->view(src_view);
-      resolve->dst = dst->view(dst_view);
-    }
+    resolve->src = src->view(src->createView(src_desc));
+    resolve->dst = target->view(target->createView(dst_desc));
     EndCommandListPass();
+
+    if (whole_resolve) {
+      PreBlit();
+      allocator_->Retain(whole_resolve);
+      allocator_->Retain(dst);
+      auto &cmd_cp = allocator_->EncodeBlitCommand<wmtcmd_blit_copy_from_texture_to_texture>();
+      cmd_cp.type = WMTBlitCommandCopyFromTextureToTexture;
+      cmd_cp.src = whole_resolve->current()->texture();
+      cmd_cp.src_level = 0;
+      cmd_cp.src_slice = 0;
+      cmd_cp.src_origin = {(uint32_t)rect.left, (uint32_t)rect.top, 0};
+      cmd_cp.src_size = {width, height, 1};
+      cmd_cp.dst = dst->current()->texture();
+      cmd_cp.dst_level = DstLevel;
+      cmd_cp.dst_slice = DstSlice;
+      cmd_cp.dst_origin = {DstX, DstY, 0};
+    }
+    return true;
+  }
+
+  void STDMETHODCALLTYPE ResolveSubresource(
+      ID3D12Resource *pDstResource, UINT DstSubresource, ID3D12Resource *pSrcResource, UINT SrcSubresource,
+      DXGI_FORMAT Format
+  ) {
+    if (!EncodeResolve(pDstResource, DstSubresource, 0, 0, pSrcResource, SrcSubresource, nullptr, Format))
+      RefuseUnsupported(UnsupportedCall::Resolve, "ResolveSubresource");
   };
 
   void STDMETHODCALLTYPE
@@ -1903,12 +1957,13 @@ public:
 
   void STDMETHODCALLTYPE SetPredication(ID3D12Resource *pBuffer, UINT64 AlignedBufferOffset, D3D12_PREDICATION_OP Op) {
     // No buffer turns predication off, the state every list starts in.
-    if (!pBuffer)
-      return;
-    IMPLEMENT_ME
+    if (pBuffer)
+      RefuseUnsupported(UnsupportedCall::Predication, "SetPredication with a buffer");
   };
 
-  void STDMETHODCALLTYPE SetMarker(UINT Metadata, const void *data, UINT size) { IMPLEMENT_ME };
+  void STDMETHODCALLTYPE SetMarker(UINT Metadata, const void *data, UINT size) {
+    // TODO: no-op for now
+  };
 
   void STDMETHODCALLTYPE BeginEvent(UINT Metadata, const void *data, UINT size) {
     // TODO: no-op for now
@@ -2117,7 +2172,7 @@ public:
       ID3D12Resource *pDstBuffer, UINT64 DstOffset, ID3D12Resource *pSrcBuffer, UINT64 SrcOffset, UINT Dependencies,
       ID3D12Resource *const *ppDependentResources, const D3D12_SUBRESOURCE_RANGE_UINT64 *pDependentSubresourceRanges
   ) {
-    IMPLEMENT_ME
+    RefuseUnsupported(UnsupportedCall::AtomicCopy, "AtomicCopyBufferUINT");
   }
 
   void STDMETHODCALLTYPE
@@ -2125,7 +2180,7 @@ public:
       ID3D12Resource *pDstBuffer, UINT64 DstOffset, ID3D12Resource *pSrcBuffer, UINT64 SrcOffset, UINT Dependencies,
       ID3D12Resource *const *ppDependentResources, const D3D12_SUBRESOURCE_RANGE_UINT64 *pDependentSubresourceRanges
   ) {
-    IMPLEMENT_ME
+    RefuseUnsupported(UnsupportedCall::AtomicCopy, "AtomicCopyBufferUINT64");
   }
 
   void STDMETHODCALLTYPE
@@ -2135,7 +2190,9 @@ public:
 
   void STDMETHODCALLTYPE
   SetSamplePositions(UINT NumSamplesPerPixel, UINT NumPixels, D3D12_SAMPLE_POSITION *pSamplePositions) {
-    IMPLEMENT_ME
+    // No samples restores the standard positions, the ones every pass uses.
+    if (NumSamplesPerPixel)
+      RefuseUnsupported(UnsupportedCall::SamplePositions, "SetSamplePositions");
   }
 
   void STDMETHODCALLTYPE
@@ -2143,12 +2200,15 @@ public:
       ID3D12Resource *pDstResource, UINT DstSubresource, UINT DstX, UINT DstY, ID3D12Resource *pSrcResource,
       UINT SrcSubresource, D3D12_RECT *pSrcRect, DXGI_FORMAT Format, D3D12_RESOLVE_MODE ResolveMode
   ) {
-    IMPLEMENT_ME
+    // Metal's resolve only averages colour.
+    if (ResolveMode != D3D12_RESOLVE_MODE_AVERAGE ||
+        !EncodeResolve(pDstResource, DstSubresource, DstX, DstY, pSrcResource, SrcSubresource, pSrcRect, Format))
+      RefuseUnsupported(UnsupportedCall::Resolve, "ResolveSubresourceRegion");
   }
 
   void STDMETHODCALLTYPE
   SetViewInstanceMask(UINT Mask) {
-    IMPLEMENT_ME
+    RefuseUnsupported(UnsupportedCall::ViewInstancing, "SetViewInstanceMask");
   }
 
   void STDMETHODCALLTYPE

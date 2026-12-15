@@ -12,6 +12,7 @@
 
 #include "log/log.hpp"
 #include "dxmt_native.h"
+#include "dxmt_unsupported.hpp"
 #include "../d3d11/d3d11_resource.hpp"
 
 #include <directx-native/dxn_log.h>
@@ -61,6 +62,13 @@ dxmt_event_wait(void *handle, uint64_t timeout_ns) {
 }
 
 extern "C" DXN_DEFINE_NATIVE_ABI_VERSION(dxmt_)
+
+static_assert((uint32_t)dxmt::UnsupportedCall::Any == DXMT_UNSUPPORTED_ANY);
+
+extern "C" uint64_t
+dxmt_unsupported_calls(uint32_t kind) {
+  return dxmt::UnsupportedCalls((dxmt::UnsupportedCall)kind);
+}
 
 extern "C" int32_t
 dxmt_d3d11_buffer_bind_external_fd(void *d3d11_buffer, int fd, uint64_t backing_length, uint32_t cookie) {

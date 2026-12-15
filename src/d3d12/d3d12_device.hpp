@@ -32,6 +32,7 @@
 #include <directx-native/dxn_shared.h>
 #endif
 #include "dxmt_texture.hpp"
+#include "dxmt_unsupported.hpp"
 #include "log/log.hpp"
 
 #define IMPLEMENT_ME                                                                                                   \
@@ -83,11 +84,6 @@ public:
 
   virtual HRESULT STDMETHODCALLTYPE
   CreateDepthStencilView(const D3D12_DEPTH_STENCIL_VIEW_DESC *pDesc, D3D12_CPU_DESCRIPTOR_HANDLE Descriptor) = 0;
-
-  virtual void STDMETHODCALLTYPE GetResourceTiling(
-      UINT *TotalTileCount, D3D12_PACKED_MIP_INFO *PackedMipInfo, D3D12_TILE_SHAPE *StandardTileShape,
-      UINT *SubresourceTilingCount, UINT FirstSubresourceTiling, D3D12_SUBRESOURCE_TILING *SubresourceTilings
-  ) = 0;
 
 #ifdef DXMT_NATIVE
   // What CreateSharedHandle gives for a resource committed on a shared heap, null for any other.

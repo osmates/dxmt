@@ -23,6 +23,7 @@
 #include "wsi_window.hpp"
 #include "dxmt_info.hpp"
 #include "dxmt_presenter.hpp"
+#include "dxmt_unsupported.hpp"
 #include <atomic>
 #include <cfloat>
 #include <cstdarg>
@@ -132,10 +133,12 @@ class MTLD3D11SwapChain final : public MTLDXGISubObject<IDXGISwapChain4, MTLD3D1
 public:
   MTLD3D11SwapChain(
       IDXGIFactory1 *pFactory, MTLD3D11Device *pDevice, IMTLDXGIDevice *pDXGIDevice,
-       HWND hWnd, const DXGI_SWAP_CHAIN_DESC1 *pDesc,
+      HWND hWnd, WMT::Object NativeView, WMT::MetalLayer Layer, const DXGI_SWAP_CHAIN_DESC1 *pDesc,
       const DXGI_SWAP_CHAIN_FULLSCREEN_DESC *pFullscreenDesc
   ) :
       MTLDXGISubObject(pDevice),
+      native_view_(NativeView),
+      layer_weak_(Layer),
       factory_(pFactory),
       dxgi_device_(pDXGIDevice),
       presentation_count_(0),
@@ -144,13 +147,6 @@ public:
       hWnd(hWnd),
       monitor_(wsi::getWindowMonitor(hWnd)),
       hud(WMT::DeveloperHUDProperties::instance()) {
-
-    native_view_ = WMT::CreateMetalViewFromHWND((intptr_t)hWnd, pDevice->GetMTLDevice(), layer_weak_);
-
-    if (!native_view_) {
-      ERR("Failed to create metal view, it seems like your Wine has no exported symbols needed by DXMT.");
-      abort();
-    }
 
     if constexpr (EnableMetalFX) {
       scale_factor = std::max(Config::getInstance().getOption<float>("d3d11.metalSpatialUpscaleFactor", 2), 1.0f);
@@ -1144,10 +1140,16 @@ CreateSwapChain(
   if (ConvertSwapChainFormat(pDesc->Format) == WMTPixelFormatInvalid) {
     return E_INVALIDARG;
   }
+  WMT::MetalLayer layer;
+  auto view = WMT::CreateMetalViewFromHWND((intptr_t)hWnd, pDevice->GetMTLDevice(), layer);
+  if (!view) {
+    RefuseUnsupported(UnsupportedCall::SwapChain, "CreateSwapChain for a window without a Metal view");
+    return E_NOTIMPL;
+  }
   if (env::getEnvVar("DXMT_METALFX_SPATIAL_SWAPCHAIN") == "1") {
     if (pDevice->GetMTLDevice().supportsFXSpatialScaler()) {
       *ppSwapChain = new MTLD3D11SwapChain<true>(
-          pFactory, pDevice, layer_factory.ptr(), hWnd, pDesc, pFullscreenDesc
+          pFactory, pDevice, layer_factory.ptr(), hWnd, view, layer, pDesc, pFullscreenDesc
       );
       return S_OK;
     } else {
@@ -1155,7 +1157,7 @@ CreateSwapChain(
     }
   }
   *ppSwapChain = new MTLD3D11SwapChain<false>(
-      pFactory, pDevice, layer_factory.ptr(), hWnd, pDesc, pFullscreenDesc
+      pFactory, pDevice, layer_factory.ptr(), hWnd, view, layer, pDesc, pFullscreenDesc
   );
   return S_OK;
 };

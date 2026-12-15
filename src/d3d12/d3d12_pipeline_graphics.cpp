@@ -692,7 +692,7 @@ public:
 
   virtual HRESULT STDMETHODCALLTYPE
   GetCachedBlob(ID3DBlob **blob) {
-    IMPLEMENT_ME
+    InitReturnPtr(blob);
     return E_NOTIMPL;
   }
 

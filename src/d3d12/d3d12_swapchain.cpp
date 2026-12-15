@@ -164,9 +164,12 @@ class MTLD3D12SwapChain final : public MTLDXGISubObject<IDXGISwapChain4, MTLD3D1
 public:
   MTLD3D12SwapChain(
       IDXGIFactory1 *pFactory, MTLD3D12Device *pDevice, MTLD3D12CommandQueue *pQueue, HWND hWnd,
-      const DXGI_SWAP_CHAIN_DESC1 *pDesc, const DXGI_SWAP_CHAIN_FULLSCREEN_DESC *pFullscreenDesc
+      WMT::Object NativeView, WMT::MetalLayer Layer, const DXGI_SWAP_CHAIN_DESC1 *pDesc,
+      const DXGI_SWAP_CHAIN_FULLSCREEN_DESC *pFullscreenDesc
   ) :
       MTLDXGISubObject(pDevice),
+      native_view_(NativeView),
+      layer_weak_(Layer),
       factory_(pFactory),
       queue_(pQueue),
       hWnd(hWnd),
@@ -174,13 +177,6 @@ public:
       desc_(*pDesc),
       hud(WMT::DeveloperHUDProperties::instance()),
       lib(pDevice->GetMTLDevice()) {
-
-    native_view_ = WMT::CreateMetalViewFromHWND((intptr_t)hWnd, pDevice->GetMTLDevice(), layer_weak_);
-
-    if (!native_view_) {
-      ERR("Failed to create metal view, it seems like your Wine has no exported symbols needed by DXMT.");
-      abort();
-    }
 
     presenter = Rc(new Presenter(pDevice->GetMTLDevice(), layer_weak_, lib, scale_factor, desc_.SampleDesc.Count));
 
@@ -743,42 +739,55 @@ public:
   HRESULT
   STDMETHODCALLTYPE
   GetRestrictToOutput(IDXGIOutput **ppRestrictToOutput) final {
-    IMPLEMENT_ME;
+    InitReturnPtr(ppRestrictToOutput);
+    RefuseUnsupported(UnsupportedCall::SwapChain, "IDXGISwapChain1::GetRestrictToOutput");
+    return E_NOTIMPL;
   };
 
   HRESULT
   STDMETHODCALLTYPE
   SetBackgroundColor(const DXGI_RGBA *pColor) final {
-    IMPLEMENT_ME;
+    RefuseUnsupported(UnsupportedCall::SwapChain, "IDXGISwapChain1::SetBackgroundColor");
+    return E_NOTIMPL;
   };
 
   HRESULT
   STDMETHODCALLTYPE
   GetBackgroundColor(DXGI_RGBA *pColor) final {
-    IMPLEMENT_ME;
+    if (!pColor)
+      return E_INVALIDARG;
+    *pColor = {0, 0, 0, 0};
+    return S_OK;
   };
 
   HRESULT
   STDMETHODCALLTYPE
   SetRotation(DXGI_MODE_ROTATION Rotation) final {
-    IMPLEMENT_ME;
+    RefuseUnsupported(UnsupportedCall::SwapChain, "IDXGISwapChain1::SetRotation");
+    return E_NOTIMPL;
   };
 
   HRESULT
   STDMETHODCALLTYPE
   GetRotation(DXGI_MODE_ROTATION *pRotation) final {
-    IMPLEMENT_ME;
-  };
-
-  HRESULT STDMETHODCALLTYPE
-  SetSourceSize(UINT width, UINT height) override {
-    IMPLEMENT_ME
+    if (!pRotation)
+      return E_INVALIDARG;
+    *pRotation = DXGI_MODE_ROTATION_IDENTITY;
     return S_OK;
   };
 
   HRESULT STDMETHODCALLTYPE
+  SetSourceSize(UINT width, UINT height) override {
+    RefuseUnsupported(UnsupportedCall::SwapChain, "IDXGISwapChain2::SetSourceSize");
+    return E_NOTIMPL;
+  };
+
+  HRESULT STDMETHODCALLTYPE
   GetSourceSize(UINT *width, UINT *height) override {
-    IMPLEMENT_ME
+    if (width)
+      *width = desc_.Width;
+    if (height)
+      *height = desc_.Height;
     return S_OK;
   };
 
@@ -887,7 +896,17 @@ CreateSwapChain(
     const DXGI_SWAP_CHAIN_DESC1 *pDesc, const DXGI_SWAP_CHAIN_FULLSCREEN_DESC *pFullscreenDesc,
     IDXGISwapChain1 **ppSwapChain
 ) {
-  auto swapchain = Com(new MTLD3D12SwapChain(pFactory, pDevice, pQueue, hWnd, pDesc, pFullscreenDesc));
+  if (!pDesc || !ppSwapChain)
+    return DXGI_ERROR_INVALID_CALL;
+  InitReturnPtr(ppSwapChain);
+
+  WMT::MetalLayer layer;
+  auto view = WMT::CreateMetalViewFromHWND((intptr_t)hWnd, pDevice->GetMTLDevice(), layer);
+  if (!view) {
+    RefuseUnsupported(UnsupportedCall::SwapChain, "CreateSwapChain for a window without a Metal view");
+    return E_NOTIMPL;
+  }
+  auto swapchain = Com(new MTLD3D12SwapChain(pFactory, pDevice, pQueue, hWnd, view, layer, pDesc, pFullscreenDesc));
   HRESULT hr = swapchain->ResizeBuffersBase(0, pDesc->Width, pDesc->Height, DXGI_FORMAT_UNKNOWN, 0);
   if (FAILED(hr))
     return hr;

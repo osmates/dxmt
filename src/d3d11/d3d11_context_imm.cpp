@@ -294,7 +294,8 @@ public:
       };
     };
     if (pMappedResource == nullptr) {
-      UNIMPLEMENTED("map-on-default: map");
+      RefuseUnsupported(UnsupportedCall::MapDefault, "Map of a DEFAULT resource");
+      return E_NOTIMPL;
     }
     return E_INVALIDARG;
   }
