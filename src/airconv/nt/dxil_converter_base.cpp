@@ -141,6 +141,13 @@ asU32(Value *value) {
   return std::nullopt;
 }
 
+// Whether `Indices` reach one component of a register file, which has a vertex dimension in some stages only.
+static bool
+IsRegisterIndex(Value *Registers, ArrayRef<Value *> Indices) {
+  auto *Type = GetElementPtrInst::getIndexedType(Registers->getType()->getNonOpaquePointerElementType(), Indices);
+  return Type && Type->isIntegerTy(32);
+}
+
 int32_t
 tryGetI32(Value *value) {
   if (auto *ci = dyn_cast<ConstantInt>(value))
@@ -1835,6 +1842,8 @@ Converter::EmitLoadInput(const CallInst &Call) {
     RegIdxs.push_back(*GSVertex);
   RegIdxs.push_back(ir.CreateAdd(*Row, ir.getInt32(signature.start_row)));
   RegIdxs.push_back(ir.getInt32(Lane));
+  if (!IsRegisterIndex(ctx.resource.input.ptr_int4, RegIdxs))
+    return unsupported("dxil: loadInput's vertex index doesn't fit its stage");
 
   if (Type->isIntegerTy()) {
     auto *Ptr = ir.CreateGEP(
@@ -2883,6 +2892,8 @@ Converter::EmitLoadOutputControlPoint(const CallInst &Call) {
   RegIdxs.push_back(*CPId);
   RegIdxs.push_back(ir.CreateAdd(*Row, ir.getInt32(signature.start_row)));
   RegIdxs.push_back(ir.getInt32(Lane));
+  if (!IsRegisterIndex(registers.ptr_int4, RegIdxs))
+    return unsupported("dxil: loadOutputControlPoint in a stage without control points");
 
   if (Type->isIntegerTy()) {
     auto *Ptr =

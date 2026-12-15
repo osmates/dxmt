@@ -240,9 +240,9 @@ llvm::Expected<std::tuple<Ts...>>
 MetadataReader::asTuple() {
   if (!md_)
     return md_.takeError();
-  if (!llvm::isa<llvm::MDTuple>(*md_))
+  const auto *tuple = llvm::dyn_cast_or_null<llvm::MDTuple>(*md_);
+  if (!tuple)
     return metadata_error("expected tuple metadata");
-  const auto *tuple = llvm::cast<llvm::MDTuple>(*md_);
   if (tuple->getNumOperands() != sizeof...(Ts))
     return metadata_error("tuple operand count mismatch");
   return buildTuple<Ts...>(tuple, std::index_sequence_for<Ts...>{});

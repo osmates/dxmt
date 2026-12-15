@@ -861,25 +861,24 @@ llvm::Error convertDXBC(
 };
 } // namespace dxmt::dxbc
 
-bool CheckGSBBIsPassThrough(dxmt::dxbc::BasicBlock *bb) {
+bool CheckGSBBIsPassThrough(dxmt::dxbc::BasicBlock *bb, size_t block_count) {
   using namespace dxmt::dxbc;
-  if (bb->instructions.any(patterns{
-        [](InstNop &) { return false; }, [](InstMov &mov) { return false; },
-        [](InstEmit &) { return false; }, [](InstCut &) { return false; },
-        [](auto &) { return true; }
-      }))
-    return false;
-
-  return std::visit(
-    patterns{
-      [](dxmt::dxbc::BasicBlockReturn) { return true; },
-      [](dxmt::dxbc::BasicBlockUnconditionalBranch uncond) {
-        return CheckGSBBIsPassThrough(uncond.target);
-      },
-      [](auto) { return false; }
-    },
-    bb->target
-  );
+  // Past as many blocks as there are, it is an empty loop.
+  for (size_t i = 0; i < block_count; i++) {
+    if (bb->instructions.any(patterns{
+          [](InstNop &) { return false; }, [](InstMov &mov) { return false; },
+          [](InstEmit &) { return false; }, [](InstCut &) { return false; },
+          [](auto &) { return true; }
+        }))
+      return false;
+    if (std::holds_alternative<BasicBlockReturn>(bb->target))
+      return true;
+    auto *next = std::get_if<BasicBlockUnconditionalBranch>(&bb->target);
+    if (!next)
+      return false;
+    bb = next->target;
+  }
+  return false;
 }
 
 bool CheckGSSignatureIsPassThrough(
@@ -1032,6 +1031,10 @@ AIRCONV_API int SM50Initialize(
   sm50_shader->bbs = read_control_flow(CodeParser, sm50_shader.get(), inputParser, outputParser);
   if (sm50_shader->bbs.empty()) {
     errorOut << "Invalid DXBC bytecode: malformed program\0";
+    SM50_RETURN_ERROR(errorObj, ppError, 1);
+  }
+  if (sm50_shader->shader_type == microsoft::D3D11_SB_COMPUTE_SHADER && !sm50_shader->threadgroup_size[0]) {
+    errorOut << "Invalid DXBC bytecode: a compute shader without a thread group\0";
     SM50_RETURN_ERROR(errorObj, ppError, 1);
   }
 
@@ -1280,7 +1283,7 @@ AIRCONV_API int SM50Initialize(
     if (sm50_shader->shader_type == microsoft::D3D10_SB_GEOMETRY_SHADER) {
       if (binding_cbuffer_mask || binding_sampler_mask || binding_uav_mask || binding_srv_hi_mask ||
           binding_srv_lo_mask ||
-          !(CheckGSBBIsPassThrough(sm50_shader->entry()) &&
+          !(CheckGSBBIsPassThrough(sm50_shader->entry(), sm50_shader->bbs.size()) &&
             CheckGSSignatureIsPassThrough(inputParser, outputParser, pRefl->GeometryShader.Data))) {
         pRefl->GeometryShader.GSPassThrough = ~0u;
       }

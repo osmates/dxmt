@@ -986,6 +986,7 @@ initialize_shader(dxmt::dxbc::SM50ShaderInternal *shader, const Info &info) {
   else if (shader->shader_type != microsoft::D3D11_SB_HULL_SHADER)
     return llvm::make_error<UnsupportedFeature>("dxil: entry point is null for stage " + std::string(stage));
 
+  bool has_hull_state = false;
   auto &func_signature = shader->func_signature;
   for (auto &property : entry.properties) {
     switch (property.tag) {
@@ -1012,6 +1013,10 @@ initialize_shader(dxmt::dxbc::SM50ShaderInternal *shader, const Info &info) {
       break;
     }
     case EntryPropertyTag::HSState: {
+      if (shader->shader_type != microsoft::D3D11_SB_HULL_SHADER || has_hull_state ||
+          !property.hs_state.patch_constant_function)
+        return llvm::make_error<UnsupportedFeature>("dxil: a hull state without its shader or patch constants");
+      has_hull_state = true;
       shader->tessellation_domain = (microsoft::D3D11_SB_TESSELLATOR_DOMAIN)property.hs_state.domain;
       shader->max_tesselation_factor = std::clamp(property.hs_state.max_tessellation_factor, 1.0f, 64.0f);
       shader->input_control_point_count = property.hs_state.input_control_point_count;
@@ -1033,6 +1038,14 @@ initialize_shader(dxmt::dxbc::SM50ShaderInternal *shader, const Info &info) {
     default:
       break;
     }
+  }
+  if (shader->shader_type == microsoft::D3D11_SB_HULL_SHADER && !has_hull_state)
+    return llvm::make_error<UnsupportedFeature>("dxil: a hull shader without its state");
+  if (shader->shader_type == microsoft::D3D11_SB_COMPUTE_SHADER && !shader->threadgroup_size[0])
+    return llvm::make_error<UnsupportedFeature>("dxil: a compute shader without a thread group");
+  for (auto *function : functions) {
+    if (function->isDeclaration())
+      return llvm::make_error<UnsupportedFeature>("dxil: an entry point without a body");
   }
 
   auto &shader_info = shader->shader_info;

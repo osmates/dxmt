@@ -72,10 +72,10 @@ MetadataReader
 MetadataReader::slice(unsigned start, unsigned length) {
   if (!md_)
     return MetadataReader(md_.takeError());
-  if (!isa<MDTuple>(*md_))
+  const auto *tuple = dyn_cast_or_null<MDTuple>(*md_);
+  if (!tuple)
     return failed("slice requires tuple metadata");
-  const MDTuple *tuple = cast<MDTuple>(*md_);
-  if (start + length > tuple->getNumOperands())
+  if (start > tuple->getNumOperands() || length > tuple->getNumOperands() - start)
     return failed("slice range out of bounds");
   std::vector<Metadata *> operands;
   operands.reserve(length);
