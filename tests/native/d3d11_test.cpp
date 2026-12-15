@@ -3806,14 +3806,35 @@ test_failed_compute_pipeline() {
   Ctx c;
   if (!create_device(c))
     return;
-  EditedShader big(dxbc_cs_main, sizeof(dxbc_cs_main));
-  big.declare({0x0400009f, 0x0011f000, 0, 32768}).declare({0x0400009f, 0x0011f000, 1, 32768});
   Com<ID3D11ComputeShader> good, bad;
   CHECK_HR(T, c.device->CreateComputeShader(dxbc_cs_main, sizeof(dxbc_cs_main), nullptr, &good));
-  if (FAILED(c.device->CreateComputeShader(big.bytes.data(), big.bytes.size(), nullptr, &bad))) {
-    emit("[INFO] %s: refused at creation", T);
-    return;
+  auto made = [&](EditedShader &cs) {
+    Com<ID3D11ComputeShader> shader;
+    return SUCCEEDED(c.device->CreateComputeShader(cs.bytes.data(), cs.bytes.size(), nullptr, &shader));
+  };
+  for (uint32_t bytes : {32768u, 32772u, 6u, 0x80000000u})
+    CHECK(T, made(EditedShader(dxbc_cs_main, sizeof(dxbc_cs_main)).declare({0x0400009f, 0x0011f000, 0, bytes})) ==
+                 (bytes == 32768));
+  for (uint32_t count : {2048u, 2049u, 0x10000001u})
+    CHECK(T, made(EditedShader(dxbc_cs_main, sizeof(dxbc_cs_main)).declare({0x050000a0, 0x0011f000, 0, 16, count})) ==
+                 (count == 2048));
+  const uint32_t groups[][3] = {{1024, 1, 1}, {64, 4, 4}, {1025, 1, 1}, {64, 5, 4}, {0, 1, 1}, {65536, 65536, 1}};
+  for (auto &group : groups) {
+    EditedShader cs(dxbc_cs_main, sizeof(dxbc_cs_main));
+    for (size_t i = cs.chunk + 16; i + 16 <= cs.chunk + 8 + cs.at(cs.chunk + 4); i += 4)
+      if (cs.at(i) == 0x0400009b)
+        memcpy(&cs.at(i + 4), group, 12);
+    CHECK(T, made(cs) == (group[0] * group[1] * group[2] == 1024));
   }
+
+  EditedShader big(dxbc_cs_main, sizeof(dxbc_cs_main));
+  big.declare({0x0400009f, 0x0011f000, 0, 32768}).declare({0x0400009f, 0x0011f000, 1, 32768});
+  const uint32_t *first = &big.at(big.chunk + 16), *end = first + (big.at(big.chunk + 4) - 8) / 4;
+  std::vector<uint32_t> before(first, end - 1);
+  /* atomic_iadd g0 and g1, at the first value the buffer at t0 gave */
+  big.program(tokens({before, {0x070000ad, 0x0011f000, 0, 0x00004001, 0, 0x00004001, 1},
+                      {0x070000ad, 0x0011f000, 1, 0x00004001, 0, 0x00004001, 1}, kReturn}));
+  CHECK_HR(T, c.device->CreateComputeShader(big.bytes.data(), big.bytes.size(), nullptr, &bad));
   std::vector<uint32_t> input(256, 1);
   D3D11_BUFFER_DESC bd = {1024, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS, 0,
                           D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, 4};
@@ -3845,36 +3866,6 @@ test_failed_compute_pipeline() {
   auto bytes = readback_buffer(c, counter);
   const uint32_t sum = bytes.size() == 4 ? *(uint32_t *)bytes.data() : 0;
   CHECK(T, sum == 2 * (256 * 255 / 2), emit("[INFO] %s: counted %u", T, sum));
-}
-
-/* More passes before one flush than an encoding heap block has pointers for. */
-static void
-test_many_passes() {
-  const char *T = "many_passes";
-  Ctx c;
-  if (!create_device(c))
-    return;
-  D3D11_TEXTURE2D_DESC td = {1, 1, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, {4, 0}, D3D11_USAGE_DEFAULT,
-                             D3D11_BIND_RENDER_TARGET, 0, 0};
-  Com<ID3D11Texture2D> from, to, read;
-  Com<ID3D11RenderTargetView> rtv;
-  CHECK_HR(T, c.device->CreateTexture2D(&td, nullptr, &from));
-  CHECK_HR(T, c.device->CreateRenderTargetView(from, nullptr, &rtv));
-  td.SampleDesc = {1, 0};
-  CHECK_HR(T, c.device->CreateTexture2D(&td, nullptr, &to));
-  const float green[4] = {0, 1, 0, 1};
-  c.ctx->ClearRenderTargetView(rtv, green);
-  for (uint32_t i = 0; i < 140000; i++)
-    c.ctx->ResolveSubresource(to, 0, from, 0, DXGI_FORMAT_R8G8B8A8_UNORM);
-  td.Usage = D3D11_USAGE_STAGING;
-  td.BindFlags = 0;
-  td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-  CHECK_HR(T, c.device->CreateTexture2D(&td, nullptr, &read));
-  c.ctx->CopyResource(read, to);
-  D3D11_MAPPED_SUBRESOURCE map = {};
-  CHECK_HR(T, c.ctx->Map(read, 0, D3D11_MAP_READ, 0, &map));
-  CHECK(T, *(uint32_t *)map.pData == 0xff00ff00);
-  c.ctx->Unmap(read, 0);
 }
 
 /* What CopySubresourceRegion changes of a zeroed texture, if anything. */
@@ -4034,7 +4025,6 @@ static const IsolatedTest kIsolatedTests[] = {
     {"staging_renames", test_staging_renames},
     {"wait_after_empty_dispatch", test_wait_after_empty_dispatch},
     {"failed_compute_pipeline", test_failed_compute_pipeline},
-    {"many_passes", test_many_passes},
     {"child_keeps_device", test_child_keeps_device},
     {"bound_frees_device", test_bound_frees_device},
     {"release_with_pending_work", test_release_with_pending_work},

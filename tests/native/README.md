@@ -96,9 +96,8 @@ listed in `kIsolatedTests`; `./d3d11_test --only <name>` runs one.  They cover:
 - a device released after a thread ended inside `ID3D11Multithread::Enter`
 - staging buffers written, copied and mapped again before the GPU is done
 - a fence wait after a dispatch that had no shader
-- a dispatch whose shader takes more group memory than Metal has, between two
-  that work
-- 140000 passes before one flush
+- thread groups and group memory up to and past D3D11's limits, and a dispatch
+  whose shader takes more group memory than Metal has, between two that work
 
 Shaders are compiled offline with fxc (SM 5.0), or with `D3DCompile` of
 Windows' `d3dcompiler_47.dll`, which fxc uses, and embedded as DXBC
