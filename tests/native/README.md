@@ -156,11 +156,12 @@ to one:
   mode, as D3D9On12's texture coordinates without a texture get
   (`unread_input_sm5.hlsl`, converted with the `dxbc2dxil` probe of OSMates'
   research): it draws the vertex shader's colour;
-- programs written by hand (`vs_`, `gs_` and `ps_crafted_usage_mask.ll`) whose
+- programs written by hand (`vs_`, `hs_`, `ds_`, `gs_` and
+  `ps_crafted_usage_mask.ll`) whose
   signature elements declare four columns and a usage mask of x alone, as
   Mesa's DXIL compiler gives its inputs', while they read and write all four:
-  a quad from a vertex buffer, with and without the geometry shader, draws the
-  colour its vertices give.
+  a quad from a vertex buffer, with and without the geometry shader, and a patch
+  through the hull and domain shaders draw the colour their vertices give.
 
 Its DXIL shaders are compiled offline with dxc and embedded (`shaders_dxil.h`,
 regenerate with `xxd -n dxil_<name> -i <name>.cso`, the command line is at the
