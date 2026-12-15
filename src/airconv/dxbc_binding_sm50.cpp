@@ -124,7 +124,7 @@ public:
     auto Iter = UAVs.find(Range);
     if (Iter == UAVs.end())
       return {};
-    if (Iter->second.resource_type != shader::common::ResourceType::NonApplicable)
+    if (Iter->second.resource_type != shader::common::ResourceType::NonApplicable || !Iter->second.with_counter)
       return {};
     auto Handle = GetArgument(Builder, BindingTableIndex, Iter->second.arg_counter_index);
     return CounterDescriptor{Handle};

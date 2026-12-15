@@ -640,7 +640,12 @@ read_control_flow(
       default:;
       }
 
-      shader_info.srvMap[RangeID] = srv;
+      // Instructions read before the declaration have set these.
+      auto &declared = shader_info.srvMap[RangeID];
+      srv.read = declared.read;
+      srv.sampled = declared.sampled;
+      srv.compared = declared.compared;
+      declared = srv;
 
       break;
     }
@@ -699,7 +704,11 @@ read_control_flow(
       uav.global_coherent = ((Flags & D3D11_SB_GLOBALLY_COHERENT_ACCESS) != 0);
       uav.rasterizer_order = ((Flags & D3D11_SB_RASTERIZER_ORDERED_ACCESS) != 0);
 
-      shader_info.uavMap[RangeID] = uav;
+      auto &declared = shader_info.uavMap[RangeID];
+      uav.read = declared.read;
+      uav.written = declared.written;
+      uav.with_counter = declared.with_counter;
+      declared = uav;
       break;
     }
     case D3D10_SB_OPCODE_DCL_TEMPS: {

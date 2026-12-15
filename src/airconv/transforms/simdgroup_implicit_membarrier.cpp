@@ -32,7 +32,10 @@ SimdgroupImplicitMemBarrierPass::run(Function &F, FunctionAnalysisManager &AM) {
   }
 
   for (auto &Load : ToCheck) {
+    // Loads in unreachable blocks have no access, and the entry's definition no instruction.
     auto MA = MemSSA.getMemoryAccess(Load);
+    if (!MA)
+      continue;
     auto DefAccess = MA->getDefiningAccess();
     /**
     * We are only checking the simplest case: MemoryDef is a store to threadgroup memory
@@ -41,7 +44,7 @@ SimdgroupImplicitMemBarrierPass::run(Function &F, FunctionAnalysisManager &AM) {
     */
     if (auto Def = llvm::dyn_cast<MemoryDef>(DefAccess)) {
       auto DefInst = Def->getMemoryInst();
-      if (Fenced.contains(DefInst))
+      if (!DefInst || Fenced.contains(DefInst))
         continue;
       if (auto Store = llvm::dyn_cast<StoreInst>(DefInst)) {
         if (Store->getPointerAddressSpace() == 3) {
