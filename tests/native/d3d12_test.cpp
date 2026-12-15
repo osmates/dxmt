@@ -499,9 +499,206 @@ static void test_dxil_sm62_raw_buffer(ID3D12Device *device) {
   CHECK(T, wrong == 0);
 }
 
-// Shader model 6.2's 32-bit denormal modes: the smallest normal float halved
-// flushes to 0 under "any" and "ftz", as programs run here flush denormals,
-// and a program that asks to keep them is refused.
+// Runs a compute program whose root signature is its own, a table of an SRV
+// over `in` and a UAV over `out`, each view `in_view` and `out_view` elements
+// long, raw or of `stride` bytes, and reads `out` back over its whole buffer.
+static bool run_table_cs(ID3D12Device *device, const char *T,
+                         const unsigned char *code, unsigned length,
+                         const std::vector<UINT> &in, UINT in_view,
+                         std::vector<UINT> &out, UINT out_view, UINT stride,
+                         UINT threads) {
+  ID3D12RootSignature *rs = nullptr;
+  device->CreateRootSignature(0, code, length, __uuidof(ID3D12RootSignature),
+                              (void **)&rs);
+  D3D12_COMPUTE_PIPELINE_STATE_DESC pd = {};
+  pd.pRootSignature = rs;
+  pd.CS = {code, length};
+  ID3D12PipelineState *pso = nullptr;
+  if (!rs || FAILED(device->CreateComputePipelineState(
+                 &pd, __uuidof(ID3D12PipelineState), (void **)&pso))) {
+    if (rs)
+      rs->Release();
+    return false;
+  }
+  auto buffer = [&](D3D12_HEAP_TYPE type, UINT64 bytes, bool uav,
+                    D3D12_RESOURCE_STATES state) {
+    D3D12_RESOURCE_DESC bd = {};
+    bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    bd.Width = bytes;
+    bd.Height = 1;
+    bd.DepthOrArraySize = 1;
+    bd.MipLevels = 1;
+    bd.SampleDesc.Count = 1;
+    bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    bd.Flags = uav ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
+                   : D3D12_RESOURCE_FLAG_NONE;
+    D3D12_HEAP_PROPERTIES heap = {type};
+    ID3D12Resource *r = nullptr;
+    device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &bd, state,
+                                    nullptr, __uuidof(ID3D12Resource),
+                                    (void **)&r);
+    return r;
+  };
+  const UINT64 in_bytes = in.size() * 4, out_bytes = out.size() * 4;
+  ID3D12Resource *src = buffer(D3D12_HEAP_TYPE_UPLOAD, in_bytes, false,
+                               D3D12_RESOURCE_STATE_GENERIC_READ);
+  ID3D12Resource *init = buffer(D3D12_HEAP_TYPE_UPLOAD, out_bytes, false,
+                                D3D12_RESOURCE_STATE_GENERIC_READ);
+  ID3D12Resource *dst = buffer(D3D12_HEAP_TYPE_DEFAULT, out_bytes, true,
+                               D3D12_RESOURCE_STATE_COPY_DEST);
+  ID3D12Resource *back = buffer(D3D12_HEAP_TYPE_READBACK, out_bytes, false,
+                                D3D12_RESOURCE_STATE_COPY_DEST);
+  ID3D12DescriptorHeap *heap = nullptr;
+  D3D12_DESCRIPTOR_HEAP_DESC hd = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 2,
+                                   D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
+  device->CreateDescriptorHeap(&hd, __uuidof(ID3D12DescriptorHeap),
+                               (void **)&heap);
+  ID3D12CommandQueue *queue = nullptr;
+  ID3D12CommandAllocator *allocator = nullptr;
+  ID3D12GraphicsCommandList *list = nullptr;
+  ID3D12Fence *fence = nullptr;
+  D3D12_COMMAND_QUEUE_DESC qd = {D3D12_COMMAND_LIST_TYPE_DIRECT};
+  device->CreateCommandQueue(&qd, __uuidof(ID3D12CommandQueue), (void **)&queue);
+  device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
+                                 __uuidof(ID3D12CommandAllocator),
+                                 (void **)&allocator);
+  if (allocator)
+    device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator,
+                              nullptr, __uuidof(ID3D12GraphicsCommandList),
+                              (void **)&list);
+  device->CreateFence(0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence),
+                      (void **)&fence);
+  CHECK(T, src && init && dst && back && heap && queue && list && fence);
+  if (src && init && dst && back && heap && queue && list && fence) {
+    void *mapped = nullptr;
+    src->Map(0, nullptr, &mapped);
+    memcpy(mapped, in.data(), in_bytes);
+    src->Unmap(0, nullptr);
+    init->Map(0, nullptr, &mapped);
+    memcpy(mapped, out.data(), out_bytes);
+    init->Unmap(0, nullptr);
+    D3D12_CPU_DESCRIPTOR_HANDLE cpu = heap->GetCPUDescriptorHandleForHeapStart();
+    UINT step = device->GetDescriptorHandleIncrementSize(
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    D3D12_SHADER_RESOURCE_VIEW_DESC sd = {};
+    sd.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+    sd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    sd.Format = stride ? DXGI_FORMAT_UNKNOWN : DXGI_FORMAT_R32_TYPELESS;
+    sd.Buffer.NumElements = in_view;
+    sd.Buffer.StructureByteStride = stride;
+    sd.Buffer.Flags = stride ? D3D12_BUFFER_SRV_FLAG_NONE
+                             : D3D12_BUFFER_SRV_FLAG_RAW;
+    device->CreateShaderResourceView(src, &sd, cpu);
+    D3D12_UNORDERED_ACCESS_VIEW_DESC ud = {};
+    ud.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+    ud.Format = stride ? DXGI_FORMAT_UNKNOWN : DXGI_FORMAT_R32_TYPELESS;
+    ud.Buffer.NumElements = out_view;
+    ud.Buffer.StructureByteStride = stride;
+    ud.Buffer.Flags = stride ? D3D12_BUFFER_UAV_FLAG_NONE
+                             : D3D12_BUFFER_UAV_FLAG_RAW;
+    cpu.ptr += step;
+    device->CreateUnorderedAccessView(dst, nullptr, &ud, cpu);
+    list->CopyBufferRegion(dst, 0, init, 0, out_bytes);
+    D3D12_RESOURCE_BARRIER barrier = {};
+    barrier.Transition.pResource = dst;
+    barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+    barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    list->ResourceBarrier(1, &barrier);
+    list->SetDescriptorHeaps(1, &heap);
+    list->SetComputeRootSignature(rs);
+    list->SetPipelineState(pso);
+    list->SetComputeRootDescriptorTable(
+        0, heap->GetGPUDescriptorHandleForHeapStart());
+    list->Dispatch((threads + 63) / 64, 1, 1);
+    barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    list->ResourceBarrier(1, &barrier);
+    list->CopyBufferRegion(back, 0, dst, 0, out_bytes);
+    CHECK(T, SUCCEEDED(list->Close()));
+    ID3D12CommandList *lists[] = {list};
+    queue->ExecuteCommandLists(1, lists);
+    queue->Signal(fence, 1);
+    for (int i = 0; i < 500 && fence->GetCompletedValue() < 1; i++)
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    CHECK(T, fence->GetCompletedValue() >= 1);
+    D3D12_RANGE all = {0, (SIZE_T)out_bytes};
+    back->Map(0, &all, &mapped);
+    memcpy(out.data(), mapped, out_bytes);
+    back->Unmap(0, nullptr);
+  }
+  for (IUnknown *object :
+       {(IUnknown *)fence, (IUnknown *)list, (IUnknown *)allocator,
+        (IUnknown *)queue, (IUnknown *)heap, (IUnknown *)back,
+        (IUnknown *)dst, (IUnknown *)init, (IUnknown *)src, (IUnknown *)pso,
+        (IUnknown *)rs})
+    if (object)
+      object->Release();
+  return true;
+}
+
+// Shader model 6.2's raw, structured and atomic buffer access through table
+// views shorter than their buffers, for 128 threads: inside the views each
+// word changes as the program says, a load past the SRV's end gives 0, and
+// nothing past the UAV's end changes.
+static void test_dxil_sm62_buffer_bounds(ID3D12Device *device) {
+  const char *T = "dxil_sm62_buffer_bounds";
+  const UINT kFill = 0xA5A5A5A5;
+  std::vector<UINT> in(128), out(128, kFill);
+  for (UINT i = 0; i < 128; i++)
+    in[i] = i + 1;
+  CHECK(T, run_table_cs(device, T, dxil_cs_bounds_raw_sm62,
+                        dxil_cs_bounds_raw_sm62_len, in, 32, out, 64, 0, 128));
+  UINT wrong = 0;
+  for (UINT i = 0; i < 128; i++) {
+    UINT want = i < 32 ? i + 1 + 1000 : i < 64 ? 1000 : kFill;
+    wrong += out[i] != want;
+  }
+  printf("[INFO] %s: raw, %u of 128 words wrong, word 64 0x%08x\n", T, wrong,
+         out[64]);
+  CHECK(T, wrong == 0);
+
+  // 128 float3 of 12 bytes; the SRV holds 32, the UAV 64.
+  std::vector<UINT> fin(128 * 3), fout(128 * 3, kFill);
+  for (UINT i = 0; i < 128 * 3; i++) {
+    float v = (float)i;
+    memcpy(&fin[i], &v, 4);
+  }
+  CHECK(T, run_table_cs(device, T, dxil_cs_bounds_structured_sm62,
+                        dxil_cs_bounds_structured_sm62_len, fin, 32, fout, 64,
+                        12, 128));
+  wrong = 0;
+  for (UINT i = 0; i < 128; i++)
+    for (UINT c = 0; c < 3; c++) {
+      float got;
+      memcpy(&got, &fout[i * 3 + c], 4);
+      float add = 1000.0f * (c + 1);
+      if (i < 32)
+        wrong += got != (float)(i * 3 + c) + add;
+      else if (i < 64)
+        wrong += got != add;
+      else
+        wrong += fout[i * 3 + c] != kFill;
+    }
+  printf("[INFO] %s: structured, %u of 384 words wrong\n", T, wrong);
+  CHECK(T, wrong == 0);
+
+  std::vector<UINT> aout(128);
+  for (UINT i = 0; i < 128; i++)
+    aout[i] = i;
+  CHECK(T, run_table_cs(device, T, dxil_cs_bounds_atomic_sm62,
+                        dxil_cs_bounds_atomic_sm62_len, in, 32, aout, 64, 0,
+                        128));
+  wrong = 0;
+  for (UINT i = 0; i < 128; i++)
+    wrong += aout[i] != (i < 64 ? i + 2000 : i);
+  printf("[INFO] %s: atomic, %u of 128 words wrong, word 64 0x%08x\n", T,
+         wrong, aout[64]);
+  CHECK(T, wrong == 0);
+}
+
+// Shader model 6.2's 32-bit denormal modes, the smallest normal float halved:
+// "ftz" gives 0 on this GPU, "any" either result, and a program that asks to
+// keep denormals still makes a pipeline, as 6.2 has no capability bit for it.
 static void test_denorm_modes(ID3D12Device *device) {
   const char *T = "denorm_modes";
   struct {
@@ -521,58 +718,19 @@ static void test_denorm_modes(ID3D12Device *device) {
         run_raw_buffer_cs(device, T, program.code, program.length, words);
     printf("[INFO] %s: %s made %d, 0x00800000 * 0.5 = 0x%08x\n", T,
            program.mode, made, made ? words[1] : 0);
-    if (!strcmp(program.mode, "preserve")) {
-      CHECK(T, !made);
-    } else {
-      CHECK(T, made && words[1] == 0);
-    }
+    CHECK(T, made);
+    if (!strcmp(program.mode, "ftz"))
+      CHECK(T, words[1] == 0);
   }
 }
 
-// A pixel shader input that the vertex shader writes and the pixel shader
-// leaves unread, as D3D9On12's texture coordinates without a texture are,
-// makes a pipeline.
-static void test_unread_ps_input(ID3D12Device *device) {
-  const char *T = "unread_ps_input";
-  D3D12_ROOT_SIGNATURE_DESC rsd = {};
-  ID3DBlob *blob = nullptr;
-  ID3D12RootSignature *rs = nullptr;
-  CHECK(T, SUCCEEDED(D3D12SerializeRootSignature(
-               &rsd, D3D_ROOT_SIGNATURE_VERSION_1, &blob, nullptr)));
-  if (!blob)
-    return;
-  CHECK(T, SUCCEEDED(device->CreateRootSignature(
-               0, blob->GetBufferPointer(), blob->GetBufferSize(),
-               __uuidof(ID3D12RootSignature), (void **)&rs)));
-  blob->Release();
-  D3D12_GRAPHICS_PIPELINE_STATE_DESC desc = {};
-  desc.pRootSignature = rs;
-  desc.VS = {dxil_vs_unread_input, dxil_vs_unread_input_len};
-  desc.PS = {dxil_ps_unread_input, dxil_ps_unread_input_len};
-  desc.BlendState.RenderTarget[0].RenderTargetWriteMask =
-      D3D12_COLOR_WRITE_ENABLE_ALL;
-  desc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
-  desc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
-  desc.RasterizerState.DepthClipEnable = TRUE;
-  desc.SampleMask = UINT_MAX;
-  desc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
-  desc.NumRenderTargets = 1;
-  desc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
-  desc.SampleDesc.Count = 1;
-  ID3D12PipelineState *pso = nullptr;
-  CHECK(T, SUCCEEDED(device->CreateGraphicsPipelineState(
-               &desc, __uuidof(ID3D12PipelineState), (void **)&pso)));
-  if (pso)
-    pso->Release();
-  if (rs)
-    rs->Release();
-}
-
-// Draws a quad of dxil_vs_vertex_id with `ps` into a 4 by 4 R8G8B8A8 target
-// and gives its pixel at (1, 1). False when it makes no pipeline.
+// Draws a quad of `vs` (dxil_vs_vertex_id when null) with `ps` into a 4 by 4
+// R8G8B8A8 target and gives its pixel at (1, 1). False when it makes no
+// pipeline.
 static bool draw_with_ps(ID3D12Device *device, const char *T,
                          const unsigned char *ps, unsigned length,
-                         UINT *pixel) {
+                         UINT *pixel, const unsigned char *vs = nullptr,
+                         unsigned vs_length = 0) {
   D3D12_ROOT_SIGNATURE_DESC rsd = {};
   ID3DBlob *blob = nullptr;
   ID3D12RootSignature *rs = nullptr;
@@ -585,7 +743,8 @@ static bool draw_with_ps(ID3D12Device *device, const char *T,
   blob->Release();
   D3D12_GRAPHICS_PIPELINE_STATE_DESC desc = {};
   desc.pRootSignature = rs;
-  desc.VS = {dxil_vs_vertex_id, dxil_vs_vertex_id_len};
+  desc.VS = vs ? D3D12_SHADER_BYTECODE{vs, vs_length}
+              : D3D12_SHADER_BYTECODE{dxil_vs_vertex_id, dxil_vs_vertex_id_len};
   desc.PS = {ps, length};
   desc.BlendState.RenderTarget[0].RenderTargetWriteMask =
       D3D12_COLOR_WRITE_ENABLE_ALL;
@@ -698,9 +857,19 @@ static bool draw_with_ps(ID3D12Device *device, const char *T,
   return true;
 }
 
-// Shader model 6.1's pixel shader inputs: SV_ViewID is 0, as no pipeline has
-// view instancing here, and SV_Barycentrics and GetAttributeAtVertex, which
-// the device does not offer, make no pipeline.
+// A pixel shader input that the vertex shader writes and the pixel shader
+// leaves unread, as D3D9On12's texture coordinates without a texture are,
+// draws the colour the vertex shader gives.
+static void test_unread_ps_input(ID3D12Device *device) {
+  const char *T = "unread_ps_input";
+  UINT pixel = 0;
+  CHECK(T, draw_with_ps(device, T, dxil_ps_unread_input,
+                        dxil_ps_unread_input_len, &pixel,
+                        dxil_vs_unread_input, dxil_vs_unread_input_len));
+  printf("[INFO] %s: pixel 0x%08x\n", T, pixel);
+  CHECK(T, pixel == 0xff669933);
+}
+
 static void test_shader_model_61_inputs(ID3D12Device *device) {
   const char *T = "shader_model_61_inputs";
   UINT pixel = 0;
@@ -710,8 +879,14 @@ static void test_shader_model_61_inputs(ID3D12Device *device) {
   CHECK(T, pixel == 0xff669933);
   CHECK(T, !draw_with_ps(device, T, dxil_ps_barycentrics_sm61,
                          dxil_ps_barycentrics_sm61_len, &pixel));
+  // Against a vertex shader that writes COLOR0, which the unread-input pair
+  // draws with as the control.
+  CHECK(T, draw_with_ps(device, T, dxil_ps_unread_input,
+                        dxil_ps_unread_input_len, &pixel,
+                        dxil_vs_unread_input, dxil_vs_unread_input_len));
   CHECK(T, !draw_with_ps(device, T, dxil_ps_attribute_sm61,
-                         dxil_ps_attribute_sm61_len, &pixel));
+                         dxil_ps_attribute_sm61_len, &pixel,
+                         dxil_vs_unread_input, dxil_vs_unread_input_len));
 }
 
 int main() {
@@ -731,6 +906,7 @@ int main() {
   test_shared_texture(device);
   test_dxil_program_alone(device);
   test_dxil_sm62_raw_buffer(device);
+  test_dxil_sm62_buffer_bounds(device);
   test_unread_ps_input(device);
   test_denorm_modes(device);
   test_shader_model_61_inputs(device);

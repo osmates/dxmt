@@ -78,17 +78,24 @@ to one:
   claimed, and a 6.2 compute program from `cs_raw_sm62.hlsl`, whose byte
   address buffer access is DXIL's `RawBufferLoad` and `RawBufferStore`,
   making a pipeline that turns each of 256 words into 3 * word + 1;
+- 6.2's raw, structured (float3, 12 bytes) and atomic buffer access from
+  `cs_bounds_sm62.hlsl`, through table views shorter than their buffers:
+  inside the views each word changes as the program says, a load past the
+  SRV's end gives 0, and a store or an atomic past the UAV's end changes
+  nothing;
 - 6.1's pixel shader inputs from `ps_sm61.hlsl`: SV_ViewID drawing as 0, as
   no pipeline has view instancing, and SV_Barycentrics and
-  GetAttributeAtVertex, which the device does not offer, making no pipeline;
-- 6.2's 32-bit denormal modes from `cs_denorm_sm62.hlsl`: "any" and "ftz"
-  flush the smallest normal halved to 0, as programs run here flush
-  denormals, and "preserve" makes no pipeline;
+  GetAttributeAtVertex, which the device does not offer, making no pipeline
+  against a vertex shader that writes their COLOR0, which the next case draws
+  with as the control;
+- 6.2's 32-bit denormal modes from `cs_denorm_sm62.hlsl`: each makes a
+  pipeline, as 6.2 has no capability bit for them, and "ftz" flushes the
+  smallest normal halved to 0 on Apple GPUs;
 - a pixel shader input the vertex shader writes and the pixel shader leaves
   unread, whose DXIL from Windows' `dxilconv.dll` gives it no interpolation
   mode, as D3D9On12's texture coordinates without a texture get
   (`unread_input_sm5.hlsl`, converted with the `dxbc2dxil` probe of OSMates'
-  research): it makes a pipeline.
+  research): it draws the vertex shader's colour.
 
 Its DXIL shader is compiled offline with dxc (SM 6.0) and embedded
 (`shaders_dxil.h`, regenerate with `xxd -n dxil_<name> -i <name>.cso`, the

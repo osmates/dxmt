@@ -73,6 +73,12 @@ private:
   llvm::Type *GetTextureSampleType(llvm::air::Texture::SampleType SampleType);
   llvm::Value *GetSamplePos(llvm::Value *SampleCount, llvm::Value *Index);
   llvm::Value *CreateGEPInt32WithBoundCheck(dxbc::BufferDescriptor &Buffer, llvm::Value *Index);
+  llvm::Value *BufferWordInBounds(dxbc::BufferDescriptor &Buffer, llvm::Value *WordIndex);
+  llvm::Value *CreateGEPInt32WithBoundCheck64(dxbc::BufferDescriptor &Buffer, llvm::Value *WordIndex);
+  llvm::Expected<llvm::Value *> BufferWordIndex64(dxbc::BufferDescriptor &Buffer, const llvm::CallInst &Call,
+                                                  unsigned IndexOperand, unsigned ElementOffsetOperand);
+  llvm::Value *BoundedBufferAtomic(dxbc::BufferDescriptor &Buffer, llvm::Value *WordIndex,
+                                   llvm::function_ref<llvm::Value *(llvm::Value *)> Atomic);
 
   llvm::Error TranslateTerminator(llvm::Instruction *Inst, llvm::BasicBlock *ReturnBB);
   llvm::Expected<llvm::Value *> TranslateInstruction(llvm::Instruction *Inst);

@@ -844,9 +844,16 @@ Converter::TranslateCall(llvm::CallInst &Call) {
 
 llvm::Expected<llvm::Value *>
 Converter::EmitDxilOp(CallInst &Call) {
+  if (Call.arg_size() < 1)
+    return unsupported("dxil: dxil op without an opcode");
   auto Op = asU32(Call.getArgOperand(0));
   if (!Op)
     return unsupported("dxil: non-constant dxil op");
+  if (Call.arg_size() < DxilOpOperandCount(*Op))
+    return unsupported(
+        "dxil: dxil op " + std::to_string(*Op) + " with " + std::to_string(Call.arg_size()) + " operands, not " +
+        std::to_string(DxilOpOperandCount(*Op))
+    );
 
   switch (auto OpId = *Op) {
   case kOpCreateHandle:
@@ -1193,6 +1200,71 @@ Converter::CreateGEPInt32WithBoundCheck(dxbc::BufferDescriptor &Buffer, llvm::Va
   );
 }
 
+// A raw or structured buffer's byte offset, from DXIL's 32-bit index and element offset, in 64 bits so that no offset
+// wraps below the buffer, as a 32-bit word index: the low two bits go, as the 32-bit buffer path drops them.
+llvm::Expected<llvm::Value *>
+Converter::BufferWordIndex64(
+    dxbc::BufferDescriptor &Buffer, const CallInst &Call, unsigned IndexOperand, unsigned ElementOffsetOperand
+) {
+  auto Index = Get(Call.getArgOperand(IndexOperand));
+  if (!Index)
+    return Index.takeError();
+  Value *ByteOffset = ir.CreateZExt(*Index, ir.getInt64Ty());
+  if (Buffer.StructureStride != 0) {
+    auto ElementOffset = Get(Call.getArgOperand(ElementOffsetOperand));
+    if (!ElementOffset)
+      return ElementOffset.takeError();
+    ByteOffset = ir.CreateAdd(
+        ir.CreateMul(ByteOffset, ir.getInt64(Buffer.StructureStride)), ir.CreateZExt(*ElementOffset, ir.getInt64Ty())
+    );
+  }
+  return ir.CreateLShr(ByteOffset, ir.getInt64(2));
+}
+
+// Whether a 32-bit word lies inside the view: a view with no length, a root descriptor's, has no bound.
+llvm::Value *
+Converter::BufferWordInBounds(dxbc::BufferDescriptor &Buffer, llvm::Value *WordIndex) {
+  if (!Buffer.Metadata)
+    return nullptr;
+  auto ByteLength = ir.CreateZExt(ir.CreateTrunc(Buffer.Metadata, ir.getInt32Ty()), ir.getInt64Ty());
+  return ir.CreateICmpULT(WordIndex, ir.CreateLShr(ByteLength, ir.getInt64(2)));
+}
+
+// A 32-bit word of the buffer, or null past the view's end, where loads give 0 and stores go nowhere, as with
+// CreateGEPInt32WithBoundCheck.
+llvm::Value *
+Converter::CreateGEPInt32WithBoundCheck64(dxbc::BufferDescriptor &Buffer, llvm::Value *WordIndex) {
+  auto Addr = ir.CreateGEP(ir.getInt32Ty(), Buffer.Pointer, {WordIndex});
+  auto InBounds = BufferWordInBounds(Buffer, WordIndex);
+  if (!InBounds)
+    return Addr;
+  return ir.CreateSelect(InBounds, Addr, llvm::Constant::getNullValue(Addr->getType()));
+}
+
+// An atomic on a buffer word runs only inside the view; past its end it changes nothing and gives 0.
+llvm::Value *
+Converter::BoundedBufferAtomic(
+    dxbc::BufferDescriptor &Buffer, llvm::Value *WordIndex, llvm::function_ref<llvm::Value *(llvm::Value *)> Atomic
+) {
+  auto *Ptr = ir.CreateGEP(ir.getInt32Ty(), Buffer.Pointer, {WordIndex});
+  auto InBounds = BufferWordInBounds(Buffer, WordIndex);
+  if (!InBounds)
+    return Atomic(Ptr);
+  auto *Before = ir.GetInsertBlock();
+  auto *AtomicBB = llvm::BasicBlock::Create(air.getContext(), "atomic", ctx.function);
+  auto *AfterBB = llvm::BasicBlock::Create(air.getContext(), "atomic_end", ctx.function);
+  ir.CreateCondBr(InBounds, AtomicBB, AfterBB);
+  ir.SetInsertPoint(AtomicBB);
+  auto *Result = Atomic(Ptr);
+  auto *AtomicEnd = ir.GetInsertBlock();
+  ir.CreateBr(AfterBB);
+  ir.SetInsertPoint(AfterBB);
+  auto *Phi = ir.CreatePHI(Result->getType(), 2);
+  Phi->addIncoming(Result, AtomicEnd);
+  Phi->addIncoming(llvm::Constant::getNullValue(Result->getType()), Before);
+  return Phi;
+}
+
 llvm::Expected<llvm::Value *>
 Converter::EmitBufferStore(CallInst &Call) {
   auto Handle = ResolveHandleOperand(Call.getArgOperand(1));
@@ -1514,44 +1586,33 @@ Converter::EmitGetDimensions(CallInst &Call) {
   return Ret;
 }
 
+// DXIL 1.2's raw buffer operations, which every byte address and structured buffer access of shader model 6.2 and later
+// is: 32-bit elements alone, word by word inside the view as the 32-bit buffer path goes; the alignment operand tells
+// nothing a word index needs.
 llvm::Expected<llvm::Value *>
 Converter::EmitRawBufferStore(CallInst &Call) {
   auto Handle = ResolveHandleOperand(Call.getArgOperand(1));
   if (!Handle)
     return Handle.takeError();
-
-  auto Index = Get(Call.getArgOperand(2));
-  if (!Index)
-    return Index.takeError();
   auto Mask = asU32(Call.getArgOperand(8));
   if (!Mask)
     return unsupported("dxil: non-constant rawBufferStore mask");
-
   auto Component0 = Get(Call.getArgOperand(4));
   if (!Component0)
     return Component0.takeError();
+  auto *TyElement = (*Component0)->getType();
+  if (TyElement->getPrimitiveSizeInBits() != 32)
+    return unsupported(
+        "dxil: rawBufferStore of " + std::to_string(TyElement->getPrimitiveSizeInBits()) + "-bit elements"
+    );
 
   auto Buffer = GetBufferDescriptor(*Handle);
   if (!Buffer)
     return unsupported("dxil: no buffer descriptor for resource");
-
-  Value *ByteOffset = *Index;
-  if (Buffer->StructureStride != 0) {
-    auto ElementOffset = Get(Call.getArgOperand(3));
-    if (!ElementOffset)
-      return ElementOffset.takeError();
-    ByteOffset = ir.CreateMul(ByteOffset, ir.getInt32(Buffer->StructureStride));
-    ByteOffset = ir.CreateAdd(ByteOffset, *ElementOffset);
-  }
+  auto Base = BufferWordIndex64(*Buffer, Call, 2, 3);
+  if (!Base)
+    return Base.takeError();
   bool Coherent = Buffer->GlobalCoherent && SupportsMemoryCoherency();
-  auto BufferAddrSpace = Buffer->Pointer->getType()->getPointerAddressSpace();
-  auto *TyElement = (*Component0)->getType();
-  auto Base = ir.CreatePointerCast(
-      ir.CreateGEP(
-          ir.getInt8Ty(), ir.CreatePointerCast(Buffer->Pointer, ir.getInt8PtrTy(BufferAddrSpace)), {ByteOffset}
-      ),
-      TyElement->getPointerTo(BufferAddrSpace)
-  );
 
   for (unsigned i = 0; i < 4; i++) {
     if (!(*Mask & (1u << i)))
@@ -1559,11 +1620,12 @@ Converter::EmitRawBufferStore(CallInst &Call) {
     auto Component = Get(Call.getArgOperand(4 + i));
     if (!Component)
       return Component.takeError();
-    auto *Ptr = ir.CreateConstGEP1_32(TyElement, Base, i);
+    Value *Word = BitcastIfNeeded(*Component, ir.getInt32Ty());
+    auto *Ptr = CreateGEPInt32WithBoundCheck64(*Buffer, ir.CreateAdd(*Base, ir.getInt64(i)));
     if (Coherent)
-      air.CreateDeviceCoherentStore(*Component, Ptr);
+      air.CreateDeviceCoherentStore(Word, Ptr);
     else
-      ir.CreateStore(*Component, Ptr);
+      ir.CreateStore(Word, Ptr);
   }
   return (llvm::Value *)nullptr;
 }
@@ -1573,47 +1635,36 @@ Converter::EmitRawBufferLoad(CallInst &Call) {
   auto Handle = ResolveHandleOperand(Call.getArgOperand(1));
   if (!Handle)
     return Handle.takeError();
-
-  auto Index = Get(Call.getArgOperand(2));
-  if (!Index)
-    return Index.takeError();
+  auto Mask = asU32(Call.getArgOperand(4));
+  if (!Mask)
+    return unsupported("dxil: non-constant rawBufferLoad mask");
+  auto *TyStruct = cast<StructType>(MapType(Call.getType()));
+  Type *TyElement = TyStruct->getElementType(0);
+  if (TyElement->getPrimitiveSizeInBits() != 32)
+    return unsupported(
+        "dxil: rawBufferLoad of " + std::to_string(TyElement->getPrimitiveSizeInBits()) + "-bit elements"
+    );
 
   auto Buffer = GetBufferDescriptor(*Handle);
   if (!Buffer)
     return unsupported("dxil: no buffer descriptor for resource");
-  auto Mask = asU32(Call.getArgOperand(4));
-  if (!Mask)
-    return unsupported("dxil: non-constant rawBufferLoad mask");
-
-  Value *ByteOffset = *Index;
-  if (Buffer->StructureStride != 0) {
-    auto ElementOffset = Get(Call.getArgOperand(3));
-    if (!ElementOffset)
-      return ElementOffset.takeError();
-    ByteOffset = ir.CreateMul(ByteOffset, ir.getInt32(Buffer->StructureStride));
-    ByteOffset = ir.CreateAdd(ByteOffset, *ElementOffset);
-  }
+  auto Base = BufferWordIndex64(*Buffer, Call, 2, 3);
+  if (!Base)
+    return Base.takeError();
   bool Coherent = Buffer->GlobalCoherent && SupportsMemoryCoherency();
-  auto *TyStruct = cast<StructType>(MapType(Call.getType()));
-  Type *TyElement = TyStruct->getElementType(0);
-  auto BufferAddrSpace = Buffer->Pointer->getType()->getPointerAddressSpace();
-  auto Base = ir.CreatePointerCast(
-      ir.CreateGEP(
-          ir.getInt8Ty(), ir.CreatePointerCast(Buffer->Pointer, ir.getInt8PtrTy(BufferAddrSpace)), {ByteOffset}
-      ),
-      TyElement->getPointerTo(BufferAddrSpace)
-  );
 
-  Value *Vector = Constant::getNullValue(FixedVectorType::get(TyElement, 4));
+  Value *Words = Constant::getNullValue(FixedVectorType::get(ir.getInt32Ty(), 4));
   for (unsigned i = 0; i < 4; i++) {
     if (!(*Mask & (1u << i)))
       continue;
-    auto *Ptr = ir.CreateConstGEP1_32(TyElement, Base, i);
-    Value *Component =
-        Coherent ? (Value *)air.CreateDeviceCoherentLoad(TyElement, Ptr) : (Value *)ir.CreateLoad(TyElement, Ptr);
-    Vector = ir.CreateInsertElement(Vector, Component, (uint64_t)i);
+    auto *Ptr = CreateGEPInt32WithBoundCheck64(*Buffer, ir.CreateAdd(*Base, ir.getInt64(i)));
+    Value *Word = Coherent ? (Value *)air.CreateDeviceCoherentLoad(ir.getInt32Ty(), Ptr)
+                           : (Value *)ir.CreateLoad(ir.getInt32Ty(), Ptr);
+    Words = ir.CreateInsertElement(Words, Word, (uint64_t)i);
   }
-  return BuildResRet(Call, Vector, nullptr);
+  if (TyElement->isFloatingPointTy())
+    Words = ir.CreateBitCast(Words, FixedVectorType::get(TyElement, 4));
+  return BuildResRet(Call, Words, nullptr);
 }
 
 llvm::Expected<llvm::Value *>
@@ -2410,21 +2461,19 @@ Converter::EmitAtomicRMW(const CallInst &Call) {
 
   auto Buffer = GetBufferDescriptor(*Handle);
   if (Buffer) {
-    auto Offset0 = Get(Call.getArgOperand(3));
-    if (!Offset0)
-      return Offset0.takeError();
-    Value *ByteOffset = *Offset0;
-    if (Buffer->StructureStride != 0) {
-      auto ElementOffset = Get(Call.getArgOperand(4));
-      if (!ElementOffset)
-        return ElementOffset.takeError();
-      ByteOffset = ir.CreateMul(ByteOffset, ir.getInt32(Buffer->StructureStride));
-      ByteOffset = ir.CreateAdd(ByteOffset, *ElementOffset);
-    }
-    auto Index = ir.CreateLShr(ByteOffset, ir.getInt32(2));
-    auto *Ptr = ir.CreateGEP(ir.getInt32Ty(), Buffer->Pointer, {Index});
-    auto Value = air.CreateAtomicRMW(BinOp, Ptr, *NewValue);
-    if (!Value)
+    auto Index = BufferWordIndex64(*Buffer, Call, 3, 4);
+    if (!Index)
+      return Index.takeError();
+    bool Failed = false;
+    auto *Value = BoundedBufferAtomic(*Buffer, *Index, [&](llvm::Value *Ptr) -> llvm::Value * {
+      auto *Result = air.CreateAtomicRMW(BinOp, Ptr, *NewValue);
+      if (!Result) {
+        Failed = true;
+        return llvm::Constant::getNullValue((*NewValue)->getType());
+      }
+      return Result;
+    });
+    if (Failed)
       return unsupported("dxil: atomic operation failed");
     return Value;
   }
@@ -2475,23 +2524,15 @@ Converter::EmitAtomicCmpXchg(const CallInst &Call) {
 
   auto Buffer = GetBufferDescriptor(*Handle);
   if (Buffer) {
-    auto Offset0 = Get(Call.getArgOperand(2));
-    if (!Offset0)
-      return Offset0.takeError();
-    Value *ByteOffset = *Offset0;
-    if (Buffer->StructureStride != 0) {
-      auto ElementOffset = Get(Call.getArgOperand(3));
-      if (!ElementOffset)
-        return ElementOffset.takeError();
-      ByteOffset = ir.CreateMul(ByteOffset, ir.getInt32(Buffer->StructureStride));
-      ByteOffset = ir.CreateAdd(ByteOffset, *ElementOffset);
-    }
-    auto Index = ir.CreateLShr(ByteOffset, ir.getInt32(2));
-    auto *Ptr = ir.CreateGEP(ir.getInt32Ty(), Buffer->Pointer, {Index});
-    auto Result = ir.CreateAtomicCmpXchg(
-        Ptr, *Compare, *NewValue, MaybeAlign(), AtomicOrdering::Monotonic, AtomicOrdering::Monotonic
-    );
-    return ir.CreateExtractValue(Result, 0);
+    auto Index = BufferWordIndex64(*Buffer, Call, 2, 3);
+    if (!Index)
+      return Index.takeError();
+    return BoundedBufferAtomic(*Buffer, *Index, [&](llvm::Value *Ptr) -> llvm::Value * {
+      auto Result = ir.CreateAtomicCmpXchg(
+          Ptr, *Compare, *NewValue, MaybeAlign(), AtomicOrdering::Monotonic, AtomicOrdering::Monotonic
+      );
+      return ir.CreateExtractValue(Result, 0);
+    });
   }
 
   auto Texture = GetTextureDescriptor(*Handle);

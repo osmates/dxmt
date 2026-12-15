@@ -1,3 +1,7 @@
+#include <mutex>
+#if defined(__APPLE__)
+#include <os/log.h>
+#endif
 #include "dxil_converter.hpp"
 #include "dxbc_converter.hpp"
 #include "dxil_metadata.hpp"
@@ -545,6 +549,8 @@ initialize_pixel_signature(dxmt::dxbc::SM50ShaderInternal *shader) {
       });
       break;
     }
+    case SemanticKind::Barycentrics:
+      return unsupported("dxil: SV_Barycentrics, which the device does not offer");
     default:
       return unsupported(
           "dxil: unsupported pixel shader input semantic " + std::to_string((uint32_t)element.semantic_kind)
@@ -931,11 +937,17 @@ initialize_shader(dxmt::dxbc::SM50ShaderInternal *shader, const Info &info) {
     return llvm::make_error<UnsupportedFeature>("dxil: only a single entry point is supported");
   const EntryPoint &entry = info.entry_points.front();
 
-  // Shader model 6.2 lets a program ask for 32-bit denormals kept or flushed. Programs run here flush them, so one that
-  // asks to keep them is refused rather than given zeros where it counts on denormals.
+  // Shader model 6.2 lets a program ask for 32-bit denormals kept, which it has no capability bit for, so such a
+  // program runs as any other, with the GPU's own handling; programs run here have flushed them. Said once.
   if (entry.function && entry.function->hasFnAttribute("fp32-denorm-mode") &&
-      entry.function->getFnAttribute("fp32-denorm-mode").getValueAsString() == "preserve")
-    return llvm::make_error<UnsupportedFeature>("dxil: 32-bit denormals kept (fp32-denorm-mode preserve)");
+      entry.function->getFnAttribute("fp32-denorm-mode").getValueAsString() == "preserve") {
+    static std::once_flag said;
+    std::call_once(said, [] {
+#if defined(__APPLE__)
+      os_log(OS_LOG_DEFAULT, "warn:  dxil: a program asks to keep 32-bit denormals, which run as the GPU handles them");
+#endif
+    });
+  }
 
   shader->dxil_entry = entry;
 
