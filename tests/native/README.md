@@ -77,7 +77,18 @@ to one:
   shader model to (Godot's programs are 6.2), with no 16-bit shader ops
   claimed, and a 6.2 compute program from `cs_raw_sm62.hlsl`, whose byte
   address buffer access is DXIL's `RawBufferLoad` and `RawBufferStore`,
-  making a pipeline that turns each of 256 words into 3 * word + 1.
+  making a pipeline that turns each of 256 words into 3 * word + 1;
+- 6.1's pixel shader inputs from `ps_sm61.hlsl`: SV_ViewID drawing as 0, as
+  no pipeline has view instancing, and SV_Barycentrics and
+  GetAttributeAtVertex, which the device does not offer, making no pipeline;
+- 6.2's 32-bit denormal modes from `cs_denorm_sm62.hlsl`: "any" and "ftz"
+  flush the smallest normal halved to 0, as programs run here flush
+  denormals, and "preserve" makes no pipeline;
+- a pixel shader input the vertex shader writes and the pixel shader leaves
+  unread, whose DXIL from Windows' `dxilconv.dll` gives it no interpolation
+  mode, as D3D9On12's texture coordinates without a texture get
+  (`unread_input_sm5.hlsl`, converted with the `dxbc2dxil` probe of OSMates'
+  research): it makes a pipeline.
 
 Its DXIL shader is compiled offline with dxc (SM 6.0) and embedded
 (`shaders_dxil.h`, regenerate with `xxd -n dxil_<name> -i <name>.cso`, the

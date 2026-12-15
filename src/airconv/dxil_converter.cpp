@@ -380,9 +380,25 @@ initialize_vertex_signature(dxmt::dxbc::SM50ShaderInternal *shader) {
   return llvm::Error::success();
 }
 
+// A pixel shader input that a program never interpolates, as the translation layers under D3D9On12 declare one their
+// vertex shader writes and their pixel shader leaves unread, has no mode: Direct3D's default, linear with
+// perspective, or constant for integers, which have no other.
 std::optional<Interpolation>
-to_air_interpolation(InterpolationMode mode) {
+to_air_interpolation(InterpolationMode mode, ComponentType type) {
   switch (mode) {
+  case InterpolationMode::Undefined:
+    switch (type) {
+    case ComponentType::I1:
+    case ComponentType::I16:
+    case ComponentType::U16:
+    case ComponentType::I32:
+    case ComponentType::U32:
+    case ComponentType::I64:
+    case ComponentType::U64:
+      return Interpolation::flat;
+    default:
+      return Interpolation::center_perspective;
+    }
   case InterpolationMode::Constant:
     return Interpolation::flat;
   case InterpolationMode::Linear:
@@ -441,7 +457,7 @@ initialize_pixel_signature(dxmt::dxbc::SM50ShaderInternal *shader) {
     }
     case SemanticKind::Arbitrary: {
       auto msl_type = to_signature_msl_type(element.component_type);
-      auto interpolation = to_air_interpolation(element.interpolation);
+      auto interpolation = to_air_interpolation(element.interpolation, element.component_type);
       if (!msl_type)
         return unsupported("dxil: unsupported pixel shader input component type");
       if (!interpolation)
@@ -504,7 +520,7 @@ initialize_pixel_signature(dxmt::dxbc::SM50ShaderInternal *shader) {
     }
     case SemanticKind::ClipDistance:
     case SemanticKind::CullDistance: {
-      auto interpolation = to_air_interpolation(element.interpolation);
+      auto interpolation = to_air_interpolation(element.interpolation, element.component_type);
       if (!interpolation)
         return unsupported("dxil: unsupported interpolation mode");
       for (unsigned row = 0; row < element.rows; row++) {
@@ -914,6 +930,12 @@ initialize_shader(dxmt::dxbc::SM50ShaderInternal *shader, const Info &info) {
   if (info.entry_points.size() != 1)
     return llvm::make_error<UnsupportedFeature>("dxil: only a single entry point is supported");
   const EntryPoint &entry = info.entry_points.front();
+
+  // Shader model 6.2 lets a program ask for 32-bit denormals kept or flushed. Programs run here flush them, so one that
+  // asks to keep them is refused rather than given zeros where it counts on denormals.
+  if (entry.function && entry.function->hasFnAttribute("fp32-denorm-mode") &&
+      entry.function->getFnAttribute("fp32-denorm-mode").getValueAsString() == "preserve")
+    return llvm::make_error<UnsupportedFeature>("dxil: 32-bit denormals kept (fp32-denorm-mode preserve)");
 
   shader->dxil_entry = entry;
 
