@@ -17,6 +17,7 @@
  */
 
 #include "dxmt_texture.hpp"
+#include "dxmt_format.hpp"
 #include "dxmt_residency.hpp"
 #include "wsi_platform.hpp"
 #include <atomic>
@@ -111,9 +112,11 @@ Texture::prepareAllocationViews(TextureAllocation *allocation) {
 
 bool
 Texture::canView(TextureViewDescriptor const &descriptor) const {
-  if (!descriptor.miplevelCount || descriptor.firstMiplevel + descriptor.miplevelCount > info_.mipmap_level_count)
+  if (!MTLCanViewAs(info_.pixel_format, descriptor.format))
     return false;
-  if (!descriptor.arraySize || descriptor.firstArraySlice + descriptor.arraySize > arrayLength())
+  if (!descriptor.miplevelCount || (uint64_t)descriptor.firstMiplevel + descriptor.miplevelCount > info_.mipmap_level_count)
+    return false;
+  if (!descriptor.arraySize || (uint64_t)descriptor.firstArraySlice + descriptor.arraySize > arrayLength())
     return false;
   const auto from = info_.type;
   const bool layered_2d = from == WMTTextureType2DArray || from == WMTTextureTypeCube || from == WMTTextureTypeCubeArray;

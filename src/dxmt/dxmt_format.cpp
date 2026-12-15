@@ -1299,6 +1299,43 @@ MTLGetTexelSize(WMTPixelFormat format) {
   return 0;
 };
 
+static uint32_t
+ColorTexelSize(WMTPixelFormat format) {
+  if (format == WMTPixelFormatInvalid || format == WMTPixelFormatGBGR422 || format == WMTPixelFormatBGRG422 ||
+      IsBlockCompressionFormat(format) || DepthStencilPlanarFlags(format))
+    return 0;
+  return MTLGetTexelSize(format);
+}
+
+bool
+MTLCanViewAs(WMTPixelFormat texture, WMTPixelFormat view) {
+  texture = Forget_sRGB(ORIGINAL_FORMAT(texture));
+  view = Forget_sRGB(ORIGINAL_FORMAT(view));
+  if (texture == view)
+    return texture != WMTPixelFormatInvalid;
+
+  auto is_pair = [&](WMTPixelFormat a, WMTPixelFormat b) {
+    return (texture == a && view == b) || (texture == b && view == a);
+  };
+  if (is_pair(WMTPixelFormatBC4_RUnorm, WMTPixelFormatBC4_RSnorm) ||
+      is_pair(WMTPixelFormatBC5_RGUnorm, WMTPixelFormatBC5_RGSnorm) ||
+      is_pair(WMTPixelFormatBC6H_RGBFloat, WMTPixelFormatBC6H_RGBUfloat))
+    return true;
+  if (texture == WMTPixelFormatDepth32Float_Stencil8)
+    return view == WMTPixelFormatX32_Stencil8;
+
+  // Any other cast is between colour formats of one texel size.
+  auto castable_size = [](WMTPixelFormat format) -> uint32_t {
+    return format == WMTPixelFormatBGR10_XR || format == WMTPixelFormatBGRA10_XR ? 0 : ColorTexelSize(format);
+  };
+  return castable_size(texture) && castable_size(texture) == castable_size(view);
+}
+
+bool
+MTLCanViewAsTexelBuffer(WMTPixelFormat format) {
+  return ColorTexelSize(ORIGINAL_FORMAT(format)) != 0;
+}
+
 WMTPixelFormat
 MTLGetUnsignedIntegerFormat(WMTPixelFormat format) {
   switch (format) {

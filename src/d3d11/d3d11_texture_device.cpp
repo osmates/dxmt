@@ -230,7 +230,8 @@ public:
     if (FAILED(InitializeAndNormalizeViewDescriptor(
             this->m_parent, this->desc.MipLevels, arraySize, this->texture_.ptr(), finalDesc,
             attachment_desc, descriptor
-        ))) {
+        )) ||
+        !this->texture_->canView(descriptor)) {
       return E_FAIL;
     }
     if (IsIntegerColorFormat(descriptor.format))
@@ -263,7 +264,8 @@ public:
     if (FAILED(InitializeAndNormalizeViewDescriptor(
             this->m_parent, this->desc.MipLevels, arraySize, this->texture_.ptr(), finalDesc,
             attachment_desc, descriptor
-        ))) {
+        )) ||
+        !this->texture_->canView(descriptor)) {
       return E_FAIL;
     }
     if (!ppView) {
@@ -292,7 +294,8 @@ public:
     }
     if (FAILED(InitializeAndNormalizeViewDescriptor(
             this->m_parent, this->desc.MipLevels, arraySize, this->texture_.ptr(), finalDesc, descriptor
-        ))) {
+        )) ||
+        !this->texture_->canView(descriptor)) {
       ERR("DeviceTexture: Failed to create texture SRV");
       return E_FAIL;
     }
@@ -321,7 +324,8 @@ public:
     }
     if (FAILED(InitializeAndNormalizeViewDescriptor(
             this->m_parent, this->desc.MipLevels, arraySize, this->texture_.ptr(), finalDesc, descriptor
-        ))) {
+        )) ||
+        !this->texture_->canView(descriptor)) {
       ERR("DeviceTexture: Failed to create texture UAV");
       return E_FAIL;
     }

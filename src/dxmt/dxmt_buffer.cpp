@@ -180,7 +180,7 @@ Buffer::prepareAllocationViews(BufferAllocation *allocation) {
     auto total_length = allocation->suballocation_size_ * allocation->suballocation_count_;
     WMTTextureInfo info;
     info.type = WMTTextureTypeTextureBuffer;
-    info.width = total_length / (uint64_t)texel_size;
+    info.width = std::min(total_length / (uint64_t)texel_size, kMaxTexelBufferWidth);
     info.height = 1;
     info.depth = 1;
     info.array_length = 1;
@@ -199,7 +199,7 @@ Buffer::prepareAllocationViews(BufferAllocation *allocation) {
     }
     info.usage = usage;
 
-    auto view = allocation->obj_.newTexture(info, 0, total_length);
+    auto view = allocation->obj_.newTexture(info, 0, info.width * texel_size);
 
     allocation->cached_view_.push_back(std::make_unique<BufferView>(
         std::move(view), info.gpu_resource_id, allocation->suballocation_size_ / texel_size
@@ -207,6 +207,11 @@ Buffer::prepareAllocationViews(BufferAllocation *allocation) {
   }
   allocation->version_ = version_;
 };
+
+bool
+Buffer::canView(WMTPixelFormat format, BufferSlice const &slice) {
+  return MTLCanViewAsTexelBuffer(format) && (uint64_t)slice.firstElement + slice.elementCount <= kMaxTexelBufferWidth;
+}
 
 BufferViewKey
 Buffer::createView(BufferViewDescriptor const &descriptor) {

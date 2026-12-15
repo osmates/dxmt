@@ -643,16 +643,6 @@ HRESULT GetLinearTextureLayout(MTLD3D11Device *pDevice,
                                const TEXTURE_DESC &Desc, uint32_t Level,
                                uint32_t &BytesPerRow, uint32_t &BytesPerImage,
                                uint32_t &BytesPerSlice, bool Aligned = true);
-
-constexpr void
-CalculateBufferViewOffsetAndSize(const D3D11_BUFFER_DESC &buffer_desc,
-                                 uint32_t element_stride,
-                                 uint32_t first_element, uint32_t num_elements,
-                                 uint32_t &offset, uint32_t &size) {
-  offset = first_element * element_stride;
-  size = std::min(std::max(0u, buffer_desc.ByteWidth - offset),
-                  element_stride * num_elements);
-};
 #pragma endregion
 
 constexpr UINT kD3D11OutputBindFlags =

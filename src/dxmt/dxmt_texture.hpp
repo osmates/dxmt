@@ -41,13 +41,14 @@ enum class TextureAllocationFlag : uint32_t {
   AllocatedOnHeap = 7,
 };
 
+// Full width, so that canView() sees what the application asked for and not a value cut to a key's bits.
 struct TextureViewDescriptor {
-  WMTPixelFormat format    : 24;
-  WMTTextureType type      : 8;
-  uint32_t firstMiplevel   : 4 = 0;
-  uint32_t miplevelCount   : 4 = 1;
-  uint32_t firstArraySlice : 12 = 0;
-  uint32_t arraySize       : 12 = 1;
+  WMTPixelFormat format;
+  WMTTextureType type;
+  uint32_t firstMiplevel = 0;
+  uint32_t miplevelCount = 1;
+  uint32_t firstArraySlice = 0;
+  uint32_t arraySize = 1;
 };
 
 struct TextureViewKey {

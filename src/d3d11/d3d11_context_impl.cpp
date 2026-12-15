@@ -936,26 +936,21 @@ public:
                 view = uav->viewId()](ArgumentEncodingContext &enc) {
           enc.clear_uav_cmd.begin(color, texture.ptr(), view);
         });
-      } else if (desc.Buffer.Flags & D3D11_BUFFER_UAV_FLAG_RAW) {
-        EmitST([=, buffer = uav->buffer(),
-                view = uav->viewId()](ArgumentEncodingContext &enc) {
-          enc.clear_uav_cmd.begin(color, buffer.ptr(), view);
+      } else if (desc.Format == DXGI_FORMAT_UNKNOWN || desc.Buffer.Flags & D3D11_BUFFER_UAV_FLAG_RAW) {
+        EmitST([=, buffer = uav->buffer(), slice = uav->bufferSlice()](ArgumentEncodingContext &enc) {
+          enc.clear_uav_cmd.begin(color, buffer.ptr(), slice.byteOffset, slice.byteLength);
         });
       } else {
-        EmitST([=, buffer = uav->buffer()](ArgumentEncodingContext &enc) {
-          enc.clear_uav_cmd.begin(color, buffer.ptr());
+        EmitST([=, buffer = uav->buffer(), view = uav->viewId(),
+                slice = uav->bufferSlice()](ArgumentEncodingContext &enc) {
+          enc.clear_uav_cmd.begin(color, buffer.ptr(), view, slice.firstElement, slice.elementCount);
         });
       }
+      if (!NumRects)
+        EmitOP([](ArgumentEncodingContext &enc) { enc.clear_uav_cmd.clear(); });
       for (unsigned i = 0; i < NumRects; i++) {
-        auto rect = pRect[i];
-        uint32_t rect_offset_x = std::max(rect.left, (LONG)0);
-        uint32_t rect_offset_y = std::max(rect.top, (LONG)0);
-        int32_t rect_width = rect.right - rect_offset_x;
-        int32_t rect_height = rect.bottom - rect_offset_y;
-        if (rect_height <= 0 || rect_width <= 0)
-          continue;
-        EmitOP([=](ArgumentEncodingContext &enc) {
-          enc.clear_uav_cmd.clear(rect_offset_x, rect_offset_y, rect_width, rect_height);
+        EmitOP([rect = pRect[i]](ArgumentEncodingContext &enc) {
+          enc.clear_uav_cmd.clear(rect.left, rect.top, rect.right, rect.bottom);
         });
       }
       EmitST([](ArgumentEncodingContext &enc) { enc.clear_uav_cmd.end(); });

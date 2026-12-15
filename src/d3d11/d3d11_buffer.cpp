@@ -28,14 +28,6 @@
 
 namespace dxmt {
 
-struct BufferViewInfo {
-  BufferViewKey viewKey;
-  uint32_t viewElementOffset;
-  uint32_t viewElementWidth;
-  uint32_t byteOffset;
-  uint32_t byteWidth;
-};
-
 class D3D11Buffer : public TResourceBase<tag_buffer> {
 private:
 #ifdef DXMT_DEBUG
@@ -57,13 +49,13 @@ private:
   public:
     TBufferSRV(
         const tag_shader_resource_view<>::DESC1 *pDesc, D3D11Buffer *pResource, MTLD3D11Device *pDevice,
-        BufferViewInfo const &info
+        BufferViewKey view, BufferSlice const &slice
     ) :
         SRVBase(pDesc, pResource, pDevice) {
       buffer_ = pResource->buffer_.ptr();
-      view_id_ = info.viewKey;
-      slice_ = {info.byteOffset, info.byteWidth, info.viewElementOffset, info.viewElementWidth };
-      subset_ = ResourceSubsetState(info.byteOffset, info.byteWidth);
+      view_id_ = view;
+      slice_ = slice;
+      subset_ = ResourceSubsetState(slice.byteOffset, slice.byteLength);
     }
 
     ~TBufferSRV() {}
@@ -75,14 +67,14 @@ private:
   public:
     UAVWithCounter(
         const tag_unordered_access_view<>::DESC1 *pDesc, D3D11Buffer *pResource, MTLD3D11Device *pDevice,
-        BufferViewInfo const &info, Rc<Counter>&& counter
+        BufferViewKey view, BufferSlice const &slice, Rc<Counter>&& counter
     ) :
         UAVBase(pDesc, pResource, pDevice) {
       buffer_ = pResource->buffer_.ptr();
-      view_id_ = info.viewKey;
-      slice_ = {info.byteOffset, info.byteWidth, info.viewElementOffset, info.viewElementWidth };
+      view_id_ = view;
+      slice_ = slice;
       counter_ = std::move(counter);
-      subset_ = ResourceSubsetState(info.byteOffset, info.byteWidth);
+      subset_ = ResourceSubsetState(slice.byteOffset, slice.byteLength);
     }
   };
 
@@ -182,6 +174,41 @@ public:
   };
 
   HRESULT
+  SliceView(
+      DXGI_FORMAT Format, bool IsRaw, UINT FirstElement, UINT NumElements, WMTPixelFormat &view_format,
+      BufferSlice &slice
+  ) {
+    uint32_t stride;
+    view_format = WMTPixelFormatR32Uint;
+    if (structured) {
+      if (Format != DXGI_FORMAT_UNKNOWN)
+        return E_INVALIDARG;
+      stride = desc.StructureByteStride;
+    } else if (IsRaw) {
+      if (!allow_raw_view || Format != DXGI_FORMAT_R32_TYPELESS)
+        return E_INVALIDARG;
+      stride = sizeof(uint32_t);
+    } else {
+      MTL_DXGI_FORMAT_DESC format;
+      if (FAILED(MTLQueryDXGIFormat(m_parent->GetMTLDevice(), Format, format)))
+        return E_FAIL;
+      view_format = format.PixelFormat;
+      stride = format.BytesPerTexel;
+    }
+    if (!SliceWithin(desc.ByteWidth, FirstElement, NumElements, stride, slice))
+      return E_INVALIDARG;
+    if (structured) {
+      // for a shader that declares the buffer typed
+      slice.firstElement = slice.byteOffset >> 2;
+      slice.elementCount = slice.byteLength >> 2;
+    } else if (!IsRaw && !Buffer::canView(view_format, slice)) {
+      ERR("D3D11Buffer: no texel buffer view of format ", Format);
+      return E_INVALIDARG;
+    }
+    return S_OK;
+  }
+
+  HRESULT
   STDMETHODCALLTYPE
   CreateShaderResourceView(const D3D11_SHADER_RESOURCE_VIEW_DESC1 *pDesc, ID3D11ShaderResourceView1 **ppView) override {
     D3D11_SHADER_RESOURCE_VIEW_DESC1 finalDesc;
@@ -192,65 +219,21 @@ public:
         finalDesc.ViewDimension != D3D11_SRV_DIMENSION_BUFFEREX) {
       return E_FAIL;
     }
-    WMTPixelFormat view_format = WMTPixelFormatInvalid;
-    uint32_t offset, size, viewElementOffset, viewElementWidth;
-    if (structured) {
-      if (finalDesc.Format != DXGI_FORMAT_UNKNOWN) {
-        return E_INVALIDARG;
-      }
-      // StructuredBuffer
-      CalculateBufferViewOffsetAndSize(
-          this->desc, desc.StructureByteStride, finalDesc.Buffer.FirstElement, finalDesc.Buffer.NumElements, offset,
-          size
-      );
-      view_format = WMTPixelFormatR32Uint;
-      viewElementOffset = finalDesc.Buffer.FirstElement * (desc.StructureByteStride >> 2);
-      viewElementWidth = finalDesc.Buffer.NumElements * (desc.StructureByteStride >> 2);
-    } else if (finalDesc.ViewDimension == D3D11_SRV_DIMENSION_BUFFEREX && finalDesc.BufferEx.Flags & D3D11_BUFFEREX_SRV_FLAG_RAW) {
-      if (!allow_raw_view)
-        return E_INVALIDARG;
-      if (finalDesc.Format != DXGI_FORMAT_R32_TYPELESS)
-        return E_INVALIDARG;
-      CalculateBufferViewOffsetAndSize(
-          this->desc, sizeof(uint32_t), finalDesc.Buffer.FirstElement, finalDesc.Buffer.NumElements, offset, size
-      );
-      view_format = WMTPixelFormatR32Uint;
-      viewElementOffset = finalDesc.Buffer.FirstElement;
-      viewElementWidth = finalDesc.Buffer.NumElements;
-    } else {
-      MTL_DXGI_FORMAT_DESC format;
-      if (FAILED(MTLQueryDXGIFormat(m_parent->GetMTLDevice(), finalDesc.Format, format))) {
-        return E_FAIL;
-      }
-      if (!format.BytesPerTexel) {
-        ERR("D3D11Buffer::CreateShaderResourceView: not an ordinary or packed format: ", finalDesc.Format);
-        return E_FAIL;
-      }
-
-      view_format = format.PixelFormat;
-      offset = finalDesc.Buffer.FirstElement * format.BytesPerTexel;
-      size = finalDesc.Buffer.NumElements * format.BytesPerTexel;
-      viewElementOffset = finalDesc.Buffer.FirstElement;
-      viewElementWidth = finalDesc.Buffer.NumElements;
-    }
+    WMTPixelFormat view_format;
+    BufferSlice slice;
+    const bool is_raw =
+        finalDesc.ViewDimension == D3D11_SRV_DIMENSION_BUFFEREX && finalDesc.BufferEx.Flags & D3D11_BUFFEREX_SRV_FLAG_RAW;
+    if (HRESULT hr = SliceView(
+            finalDesc.Format, is_raw, finalDesc.Buffer.FirstElement, finalDesc.Buffer.NumElements, view_format, slice
+        );
+        FAILED(hr))
+      return hr;
 
     if (!ppView) {
       return S_FALSE;
     }
 
-    auto viewId = buffer_->createView({.format = view_format});
-
-    auto srv = ref(new TBufferSRV(
-        &finalDesc, this, m_parent,
-        {
-            .viewKey = viewId,
-            .viewElementOffset = viewElementOffset,
-            .viewElementWidth = viewElementWidth,
-            .byteOffset = offset,
-            .byteWidth = size,
-        }
-    ));
-    *ppView = srv;
+    *ppView = ref(new TBufferSRV(&finalDesc, this, m_parent, buffer_->createView({.format = view_format}), slice));
     return S_OK;
   };
 
@@ -265,71 +248,25 @@ public:
     if (finalDesc.ViewDimension != D3D11_UAV_DIMENSION_BUFFER) {
       return E_FAIL;
     }
-    WMTPixelFormat view_format = WMTPixelFormatInvalid;
-    uint32_t offset, size, viewElementOffset, viewElementWidth;
+    WMTPixelFormat view_format;
+    BufferSlice slice;
+    if (HRESULT hr = SliceView(
+            finalDesc.Format, finalDesc.Buffer.Flags & D3D11_BUFFER_UAV_FLAG_RAW, finalDesc.Buffer.FirstElement,
+            finalDesc.Buffer.NumElements, view_format, slice
+        );
+        FAILED(hr))
+      return hr;
     Rc<Counter> counter = {};
-    if (structured) {
-      if (finalDesc.Format != DXGI_FORMAT_UNKNOWN) {
-        return E_INVALIDARG;
-      }
-      // StructuredBuffer
-      CalculateBufferViewOffsetAndSize(
-          this->desc, desc.StructureByteStride, finalDesc.Buffer.FirstElement, finalDesc.Buffer.NumElements, offset,
-          size
-      );
-      view_format = WMTPixelFormatR32Uint;
-      // when structured buffer is interpreted as typed buffer for any reason
-      viewElementOffset = finalDesc.Buffer.FirstElement * (desc.StructureByteStride >> 2);
-      viewElementWidth = finalDesc.Buffer.NumElements * (desc.StructureByteStride >> 2);
-      if (finalDesc.Buffer.Flags & (D3D11_BUFFER_UAV_FLAG_APPEND | D3D11_BUFFER_UAV_FLAG_COUNTER)) {
-        counter = new Counter();
-      }
-    } else if (finalDesc.Buffer.Flags & D3D11_BUFFER_UAV_FLAG_RAW) {
-      if (!allow_raw_view)
-        return E_INVALIDARG;
-      if (finalDesc.Format != DXGI_FORMAT_R32_TYPELESS)
-        return E_INVALIDARG;
-      CalculateBufferViewOffsetAndSize(
-          this->desc, sizeof(uint32_t), finalDesc.Buffer.FirstElement, finalDesc.Buffer.NumElements, offset, size
-      );
-      view_format = WMTPixelFormatR32Uint;
-      viewElementOffset = finalDesc.Buffer.FirstElement;
-      viewElementWidth = finalDesc.Buffer.NumElements;
-    } else {
-      MTL_DXGI_FORMAT_DESC format;
-      if (FAILED(MTLQueryDXGIFormat(m_parent->GetMTLDevice(), finalDesc.Format, format))) {
-        return E_FAIL;
-      }
-      if (!format.BytesPerTexel) {
-        ERR("D3D11Buffer::CreateUnorderedAccessView: not an ordinary or packed format: ", finalDesc.Format);
-        return E_FAIL;
-      }
-
-      view_format = format.PixelFormat;
-      offset = finalDesc.Buffer.FirstElement * format.BytesPerTexel;
-      size = finalDesc.Buffer.NumElements * format.BytesPerTexel;
-      viewElementOffset = finalDesc.Buffer.FirstElement;
-      viewElementWidth = finalDesc.Buffer.NumElements;
-    }
+    if (structured && finalDesc.Buffer.Flags & (D3D11_BUFFER_UAV_FLAG_APPEND | D3D11_BUFFER_UAV_FLAG_COUNTER))
+      counter = new Counter();
 
     if (!ppView) {
       return S_FALSE;
     }
 
-    auto viewId = buffer_->createView({.format = view_format});
-
-    auto srv = ref(new UAVWithCounter(
-        &finalDesc, this, m_parent,
-        {
-            .viewKey = viewId,
-            .viewElementOffset = viewElementOffset,
-            .viewElementWidth = viewElementWidth,
-            .byteOffset = offset,
-            .byteWidth = size,
-        },
-        std::move(counter)
+    *ppView = ref(new UAVWithCounter(
+        &finalDesc, this, m_parent, buffer_->createView({.format = view_format}), slice, std::move(counter)
     ));
-    *ppView = srv;
     return S_OK;
   };
 

@@ -470,6 +470,10 @@ HRESULT InitializeAndNormalizeViewDescriptor(
     ArraySize = std::max(ArraySize >> ViewDesc.Texture3D.MipSlice, 1u); 
     if (~ViewDesc.Texture3D.WSize == 0)
       ViewDesc.Texture3D.WSize = ArraySize - ViewDesc.Texture3D.FirstWSlice;
+    // Metal does not check the planes of a pass against the attachment.
+    if (ViewDesc.Texture3D.FirstWSlice >= ArraySize || !ViewDesc.Texture3D.WSize ||
+        ViewDesc.Texture3D.WSize > ArraySize - ViewDesc.Texture3D.FirstWSlice)
+      return E_INVALIDARG;
     if (texture_type == WMTTextureType3D) {
       if (ViewDesc.Texture3D.WSize == 1) {
         Descriptor.type = WMTTextureType3D;

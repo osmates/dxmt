@@ -25,23 +25,6 @@
 
 namespace dxmt {
 
-// A view's elements within a buffer of `Bytes`, in 64 bits: a view running past the end is cut at it, and one that
-// starts at or past the end, or that BufferSlice cannot hold, is false, for a null descriptor.
-static bool
-SliceWithin(uint64_t Bytes, uint64_t FirstElement, uint64_t ElementCount, uint64_t Stride, BufferSlice &Slice) {
-  if (!Stride || FirstElement >= Bytes / Stride)
-    return false;
-  ElementCount = std::min(ElementCount, Bytes / Stride - FirstElement);
-  uint64_t Offset = FirstElement * Stride, Length = ElementCount * Stride;
-  if (Offset > UINT32_MAX || Length > UINT32_MAX)
-    return false;
-  Slice.firstElement = (uint32_t)FirstElement;
-  Slice.elementCount = (uint32_t)ElementCount;
-  Slice.byteOffset = (uint32_t)Offset;
-  Slice.byteLength = (uint32_t)Length;
-  return true;
-}
-
 class MTLD3D12Buffer : public MTLD3D12Pageable<MTLD3D12Resource> {
   D3D12_RESOURCE_DESC desc_;
   D3D12_HEAP_PROPERTIES heap_props_;
@@ -210,7 +193,8 @@ public:
     BufferViewDescriptor view_descriptor{Format.PixelFormat};
     if (!SliceWithin(
             desc_.Width, ViewDesc.Buffer.FirstElement, ViewDesc.Buffer.NumElements, Format.BytesPerTexel, Slice
-        ))
+        ) ||
+        !Buffer::canView(Format.PixelFormat, Slice))
       return Heap->AddShaderResourceView(Index, &ViewDesc);
 
     auto view = buffer->createView(view_descriptor);
@@ -272,7 +256,8 @@ public:
     BufferViewDescriptor view_descriptor{Format.PixelFormat};
     if (!SliceWithin(
             desc_.Width, ViewDesc.Buffer.FirstElement, ViewDesc.Buffer.NumElements, Format.BytesPerTexel, Slice
-        ))
+        ) ||
+        !Buffer::canView(Format.PixelFormat, Slice))
       return Heap->AddUnorderedAccessView(Index, &ViewDesc);
 
     auto view = buffer->createView(view_descriptor);

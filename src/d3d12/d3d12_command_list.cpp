@@ -24,15 +24,6 @@
 
 namespace dxmt {
 
-static bool
-ClipRectToView(D3D12_RECT &rect, const D3D12_RECT &bounds) {
-  rect.left = std::max(rect.left, bounds.left);
-  rect.top = std::max(rect.top, bounds.top);
-  rect.right = std::min(rect.right, bounds.right);
-  rect.bottom = std::min(rect.bottom, bounds.bottom);
-  return rect.left < rect.right && rect.top < rect.bottom;
-}
-
 enum class DirtyState {
   VertexBuffer,
   GraphicsRootArguments,
@@ -1728,73 +1719,61 @@ public:
     EndCommandListPass();
   };
 
-  void STDMETHODCALLTYPE
-  ClearUnorderedAccessViewUint(
-      D3D12_GPU_DESCRIPTOR_HANDLE GpuHandle, D3D12_CPU_DESCRIPTOR_HANDLE CpuHandle, ID3D12Resource *pResource,
-      const UINT Values[4], UINT RectCount, const D3D12_RECT *pRects
+  template <typename T>
+  void
+  ClearUnorderedAccessView(
+      D3D12_CPU_DESCRIPTOR_HANDLE CpuHandle, const T Values[4], UINT RectCount, const D3D12_RECT *pRects,
+      const char *pCall
   ) {
     ShaderVisibleDescriptorCPUStorage Descriptor;
     {
-      auto [lock, Heap, Index] = LockShaderVisibleDescriptor(device_, CpuHandle, "ClearUnorderedAccessViewUint");
+      auto [lock, Heap, Index] = LockShaderVisibleDescriptor(device_, CpuHandle, pCall);
       if (!Heap)
         return;
       Descriptor = Heap->GetDescriptor(Index);
     }
     if (!Values || (RectCount && !pRects))
       return;
-    auto color = std::array<uint32_t, 4>({Values[0], Values[1], Values[2], Values[3]});
-    D3D12_RECT full_rect;
+    const std::array<T, 4> color{Values[0], Values[1], Values[2], Values[3]};
+    const auto &Slice = Descriptor.slice;
+    auto &clear_uav = allocator_->clear_uav_;
     EndCommandListPass();
     switch (Descriptor.type) {
-    case ShaderVisibleDescriptorType::UAVBuffer: {
+    case ShaderVisibleDescriptorType::UAVBuffer:
       if (!Descriptor.buffer)
         return;
       allocator_->Retain(Descriptor.buffer);
-      allocator_->clear_uav_.begin(color, Descriptor.buffer.ptr());
-      full_rect = {
-          (LONG)Descriptor.slice.byteOffset >> 2, 0,
-          (LONG)((Descriptor.slice.byteOffset + Descriptor.slice.byteLength) >> 2), 1
-      };
+      clear_uav.begin(color, Descriptor.buffer.ptr(), Slice.byteOffset, Slice.byteLength);
       break;
-    }
-    case ShaderVisibleDescriptorType::UAVTexture: {
+    case ShaderVisibleDescriptorType::UAVTexture:
       if (!Descriptor.texture)
         return;
       allocator_->Retain(Descriptor.texture);
-      allocator_->clear_uav_.begin(color, Descriptor.texture.ptr(), Descriptor.texture_view);
-      full_rect = {
-          0, 0, (LONG)Descriptor.texture->width(Descriptor.texture_view),
-          (LONG)Descriptor.texture->height(Descriptor.texture_view)
-      };
+      clear_uav.begin(color, Descriptor.texture.ptr(), Descriptor.texture_view);
       break;
-    }
-    case ShaderVisibleDescriptorType::UAVTexelBuffer: {
+    case ShaderVisibleDescriptorType::UAVTexelBuffer:
       if (!Descriptor.buffer)
         return;
       allocator_->Retain(Descriptor.buffer);
-      allocator_->clear_uav_.begin(color, Descriptor.buffer.ptr(), Descriptor.buffer_view);
-      full_rect = {
-          (LONG)Descriptor.slice.firstElement, 0,
-          (LONG)(Descriptor.slice.firstElement + Descriptor.slice.elementCount), 1
-      };
+      clear_uav.begin(color, Descriptor.buffer.ptr(), Descriptor.buffer_view, Slice.firstElement, Slice.elementCount);
       break;
-    }
     default:
-      allocator_->clear_uav_.end();
       return;
     }
 
-    const D3D12_RECT *rects = RectCount > 0 ? pRects : &full_rect;
-    UINT rect_count = RectCount > 0 ? RectCount : 1;
+    if (!RectCount)
+      clear_uav.clear();
+    for (unsigned i = 0; i < RectCount; i++)
+      clear_uav.clear(pRects[i].left, pRects[i].top, pRects[i].right, pRects[i].bottom);
+    clear_uav.end();
+  }
 
-    for (unsigned i = 0; i < rect_count; i++) {
-      D3D12_RECT rect = rects[i];
-      if (!ClipRectToView(rect, full_rect))
-        continue;
-      allocator_->clear_uav_.clear(rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top);
-    }
-
-    allocator_->clear_uav_.end();
+  void STDMETHODCALLTYPE
+  ClearUnorderedAccessViewUint(
+      D3D12_GPU_DESCRIPTOR_HANDLE GpuHandle, D3D12_CPU_DESCRIPTOR_HANDLE CpuHandle, ID3D12Resource *pResource,
+      const UINT Values[4], UINT RectCount, const D3D12_RECT *pRects
+  ) {
+    ClearUnorderedAccessView(CpuHandle, Values, RectCount, pRects, "ClearUnorderedAccessViewUint");
   };
 
   void STDMETHODCALLTYPE
@@ -1802,68 +1781,7 @@ public:
       D3D12_GPU_DESCRIPTOR_HANDLE GpuHandle, D3D12_CPU_DESCRIPTOR_HANDLE CpuHandle, ID3D12Resource *pResource,
       const float Values[4], UINT RectCount, const D3D12_RECT *pRects
   ) {
-    ShaderVisibleDescriptorCPUStorage Descriptor;
-    {
-      auto [lock, Heap, Index] = LockShaderVisibleDescriptor(device_, CpuHandle, "ClearUnorderedAccessViewFloat");
-      if (!Heap)
-        return;
-      Descriptor = Heap->GetDescriptor(Index);
-    }
-    if (!Values || (RectCount && !pRects))
-      return;
-    auto color = std::array<float, 4>({Values[0], Values[1], Values[2], Values[3]});
-    D3D12_RECT full_rect;
-    EndCommandListPass();
-    switch (Descriptor.type) {
-    case ShaderVisibleDescriptorType::UAVBuffer: {
-      if (!Descriptor.buffer)
-        return;
-      allocator_->Retain(Descriptor.buffer);
-      allocator_->clear_uav_.begin(color, Descriptor.buffer.ptr());
-      full_rect = {
-          (LONG)Descriptor.slice.byteOffset >> 2, 0,
-          (LONG)((Descriptor.slice.byteOffset + Descriptor.slice.byteLength) >> 2), 1
-      };
-      break;
-    }
-    case ShaderVisibleDescriptorType::UAVTexture: {
-      if (!Descriptor.texture)
-        return;
-      allocator_->Retain(Descriptor.texture);
-      allocator_->clear_uav_.begin(color, Descriptor.texture.ptr(), Descriptor.texture_view);
-      full_rect = {
-          0, 0, (LONG)Descriptor.texture->width(Descriptor.texture_view),
-          (LONG)Descriptor.texture->height(Descriptor.texture_view)
-      };
-      break;
-    }
-    case ShaderVisibleDescriptorType::UAVTexelBuffer: {
-      if (!Descriptor.buffer)
-        return;
-      allocator_->Retain(Descriptor.buffer);
-      allocator_->clear_uav_.begin(color, Descriptor.buffer.ptr(), Descriptor.buffer_view);
-      full_rect = {
-          (LONG)Descriptor.slice.firstElement, 0,
-          (LONG)(Descriptor.slice.firstElement + Descriptor.slice.elementCount), 1
-      };
-      break;
-    }
-    default:
-      allocator_->clear_uav_.end();
-      return;
-    }
-
-    const D3D12_RECT *rects = RectCount > 0 ? pRects : &full_rect;
-    UINT rect_count = RectCount > 0 ? RectCount : 1;
-
-    for (unsigned i = 0; i < rect_count; i++) {
-      D3D12_RECT rect = rects[i];
-      if (!ClipRectToView(rect, full_rect))
-        continue;
-      allocator_->clear_uav_.clear(rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top);
-    }
-
-    allocator_->clear_uav_.end();
+    ClearUnorderedAccessView(CpuHandle, Values, RectCount, pRects, "ClearUnorderedAccessViewFloat");
   };
 
   void STDMETHODCALLTYPE DiscardResource(ID3D12Resource *pResource, const D3D12_DISCARD_REGION *pRegion) {

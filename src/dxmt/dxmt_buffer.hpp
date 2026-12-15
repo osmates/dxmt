@@ -26,6 +26,7 @@
 #include "thread.hpp"
 #include "util_flags.hpp"
 #include "util_svector.hpp"
+#include <algorithm>
 #include <memory>
 
 namespace dxmt {
@@ -74,6 +75,33 @@ struct BufferViewKey {
 struct BufferViewDescriptor {
   WMTPixelFormat format;
 };
+
+struct BufferSlice {
+  uint32_t byteOffset = 0;
+  uint32_t byteLength = 0;
+  uint32_t firstElement = 0;
+  uint32_t elementCount = 0;
+};
+
+// A view's elements within a buffer of `Bytes`, in 64 bits: a view running past the end is cut at it, and one that
+// starts at or past the end, or that BufferSlice cannot hold, is false.
+inline bool
+SliceWithin(uint64_t Bytes, uint64_t FirstElement, uint64_t ElementCount, uint64_t Stride, BufferSlice &Slice) {
+  if (!Stride || FirstElement >= Bytes / Stride)
+    return false;
+  ElementCount = std::min(ElementCount, Bytes / Stride - FirstElement);
+  uint64_t Offset = FirstElement * Stride, Length = ElementCount * Stride;
+  if (Offset > UINT32_MAX || Length > UINT32_MAX)
+    return false;
+  Slice.firstElement = (uint32_t)FirstElement;
+  Slice.elementCount = (uint32_t)ElementCount;
+  Slice.byteOffset = (uint32_t)Offset;
+  Slice.byteLength = (uint32_t)Length;
+  return true;
+}
+
+// The widest texel buffer Metal makes; a view is of the whole buffer, or of this many texels of it.
+constexpr uint64_t kMaxTexelBufferWidth = 1ull << 28;
 
 class Buffer;
 
@@ -197,7 +225,7 @@ private:
   void *mappedMemory_;
   uint64_t gpuAddress_;
   uint32_t current_suballocation_ = 0;
-  uint32_t suballocation_size_;
+  uint64_t suballocation_size_;
   uint32_t suballocation_count_ = 1;
 
   void * placed_buffer = nullptr;
@@ -209,6 +237,10 @@ public:
   void decRef();
 
   BufferViewKey createView(BufferViewDescriptor const &);
+
+  /* Whether a texel buffer of `format` reaches the slice.  createView()
+   * must not be given another format: Metal aborts on it. */
+  static bool canView(WMTPixelFormat format, BufferSlice const &slice);
 
   constexpr BufferAllocation *
   current() {
@@ -264,13 +296,6 @@ private:
   small_vector<BufferViewDescriptor, 1> viewDescriptors_;
   dxmt::mutex mutex_;
   WMT::Device device_;
-};
-
-struct BufferSlice {
-  uint32_t byteOffset = 0;
-  uint32_t byteLength = 0;
-  uint32_t firstElement = 0;
-  uint32_t elementCount = 0;
 };
 
 } // namespace dxmt

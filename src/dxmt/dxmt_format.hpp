@@ -139,6 +139,12 @@ MTLRowBytes(const MTL_DXGI_FORMAT_DESC &format, uint32_t width) {
 
 uint32_t MTLGetTexelSize(WMTPixelFormat format);
 
+// Whether Metal makes a `view` view of a `texture` texture that allows pixel format views; it aborts on the others.
+bool MTLCanViewAs(WMTPixelFormat texture, WMTPixelFormat view);
+
+// The same for a texture of a buffer's texels.
+bool MTLCanViewAsTexelBuffer(WMTPixelFormat format);
+
 WMTPixelFormat MTLGetUnsignedIntegerFormat(WMTPixelFormat format);
 
 bool IsUnorm8RenderTargetFormat(WMTPixelFormat format);

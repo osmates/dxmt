@@ -494,9 +494,10 @@ public:
     static std::atomic<uint32_t> logged{0};
     if (logged.fetch_add(1, std::memory_order_relaxed) < 32)
       WARN(
-          "D3D12Texture: refused a view of type ", (unsigned)view.type, " on type ", (unsigned)texture->textureType(),
-          ", levels ", (unsigned)view.firstMiplevel, "+", (unsigned)view.miplevelCount, " of ", texture->miplevelCount(),
-          ", slices ", (unsigned)view.firstArraySlice, "+", (unsigned)view.arraySize, " of ", texture->arrayLength()
+          "D3D12Texture: refused a view of type ", (unsigned)view.type, ", format ", (unsigned)view.format, ", levels ",
+          view.firstMiplevel, "+", view.miplevelCount, ", slices ", view.firstArraySlice, "+", view.arraySize,
+          " on type ", (unsigned)texture->textureType(), ", format ", (unsigned)texture->pixelFormat(), ", levels ",
+          texture->miplevelCount(), ", slices ", texture->arrayLength()
       );
     write_null();
     return E_INVALIDARG;
@@ -628,7 +629,7 @@ public:
       if (ViewDesc.TextureCubeArray.NumCubes == ~0u)
         view_descriptor.arraySize = desc_.DepthOrArraySize - ViewDesc.TextureCubeArray.First2DArrayFace;
       else
-        view_descriptor.arraySize = ViewDesc.TextureCubeArray.NumCubes * 6;
+        view_descriptor.arraySize = std::min(ViewDesc.TextureCubeArray.NumCubes, 4096u) * 6;
       if (!texture->canView(view_descriptor))
         return RefuseView(view_descriptor, [&] { Heap->AddShaderResourceView(Index, &ViewDesc); });
       View = texture->createView(view_descriptor);
@@ -834,8 +835,10 @@ public:
       view_descriptor.firstMiplevel = ViewDesc.Texture1DArray.MipSlice;
       view_descriptor.miplevelCount = 1;
       view_descriptor.firstArraySlice = ViewDesc.Texture1DArray.FirstArraySlice;
-      view_descriptor.arraySize =
-          ViewDesc.Texture1DArray.ArraySize == ~0u ? texture->arrayLength() : ViewDesc.Texture1DArray.ArraySize;
+      if (ViewDesc.Texture1DArray.ArraySize == ~0u)
+        view_descriptor.arraySize = texture->arrayLength() - ViewDesc.Texture1DArray.FirstArraySlice;
+      else
+        view_descriptor.arraySize = ViewDesc.Texture1DArray.ArraySize;
       RenderTargetDesc.RenderTargetArrayLength = view_descriptor.arraySize;
       if (!texture->canView(view_descriptor))
         return RefuseView(view_descriptor, [&] { Heap->AddRenderTarget(Index, nullptr); });
@@ -862,8 +865,10 @@ public:
       view_descriptor.firstMiplevel = ViewDesc.Texture2DArray.MipSlice;
       view_descriptor.miplevelCount = 1;
       view_descriptor.firstArraySlice = ViewDesc.Texture2DArray.FirstArraySlice;
-      view_descriptor.arraySize =
-          ViewDesc.Texture2DArray.ArraySize == ~0u ? texture->arrayLength() : ViewDesc.Texture2DArray.ArraySize;
+      if (ViewDesc.Texture2DArray.ArraySize == ~0u)
+        view_descriptor.arraySize = texture->arrayLength() - ViewDesc.Texture2DArray.FirstArraySlice;
+      else
+        view_descriptor.arraySize = ViewDesc.Texture2DArray.ArraySize;
       RenderTargetDesc.RenderTargetArrayLength = view_descriptor.arraySize;
       if (!texture->canView(view_descriptor))
         return RefuseView(view_descriptor, [&] { Heap->AddRenderTarget(Index, nullptr); });
@@ -886,8 +891,10 @@ public:
       view_descriptor.firstMiplevel = 0;
       view_descriptor.miplevelCount = 1;
       view_descriptor.firstArraySlice = ViewDesc.Texture2DMSArray.FirstArraySlice;
-      view_descriptor.arraySize =
-          ViewDesc.Texture2DMSArray.ArraySize == ~0u ? texture->arrayLength() : ViewDesc.Texture2DMSArray.ArraySize;
+      if (ViewDesc.Texture2DMSArray.ArraySize == ~0u)
+        view_descriptor.arraySize = texture->arrayLength() - ViewDesc.Texture2DMSArray.FirstArraySlice;
+      else
+        view_descriptor.arraySize = ViewDesc.Texture2DMSArray.ArraySize;
       RenderTargetDesc.RenderTargetArrayLength = view_descriptor.arraySize;
       if (!texture->canView(view_descriptor))
         return RefuseView(view_descriptor, [&] { Heap->AddRenderTarget(Index, nullptr); });
@@ -900,11 +907,18 @@ public:
       view_descriptor.miplevelCount = 1;
       view_descriptor.firstArraySlice = 0;
       view_descriptor.arraySize = 1;
-      auto ArraySize = std::max<UINT16>(desc_.DepthOrArraySize >> ViewDesc.Texture3D.MipSlice, 1);
-      RenderTargetDesc.DepthPlane = ViewDesc.Texture3D.FirstWSlice;
-      RenderTargetDesc.RenderTargetArrayLength = ViewDesc.Texture3D.WSize == ~0u ? ArraySize : ViewDesc.Texture3D.WSize;
       if (!texture->canView(view_descriptor))
         return RefuseView(view_descriptor, [&] { Heap->AddRenderTarget(Index, nullptr); });
+      const uint32_t Depth = std::max(desc_.DepthOrArraySize >> ViewDesc.Texture3D.MipSlice, 1);
+      const uint32_t First = ViewDesc.Texture3D.FirstWSlice;
+      const uint32_t Count = ViewDesc.Texture3D.WSize == ~0u ? Depth - First : ViewDesc.Texture3D.WSize;
+      // Metal does not check the planes of a pass against the attachment.
+      if (First >= Depth || !Count || Count > Depth - First) {
+        Heap->AddRenderTarget(Index, nullptr);
+        return E_INVALIDARG;
+      }
+      RenderTargetDesc.DepthPlane = First;
+      RenderTargetDesc.RenderTargetArrayLength = Count;
       View = texture->createView(view_descriptor);
       break;
     }
@@ -968,8 +982,10 @@ public:
       view_descriptor.firstMiplevel = ViewDesc.Texture1DArray.MipSlice;
       view_descriptor.miplevelCount = 1;
       view_descriptor.firstArraySlice = ViewDesc.Texture1DArray.FirstArraySlice;
-      view_descriptor.arraySize =
-          ViewDesc.Texture1DArray.ArraySize == ~0u ? texture->arrayLength() : ViewDesc.Texture1DArray.ArraySize;
+      if (ViewDesc.Texture1DArray.ArraySize == ~0u)
+        view_descriptor.arraySize = texture->arrayLength() - ViewDesc.Texture1DArray.FirstArraySlice;
+      else
+        view_descriptor.arraySize = ViewDesc.Texture1DArray.ArraySize;
       RenderTargetDesc.RenderTargetArrayLength = view_descriptor.arraySize;
       if (!texture->canView(view_descriptor))
         return RefuseView(view_descriptor, [&] { Heap->AddRenderTarget(Index, nullptr); });
@@ -992,8 +1008,10 @@ public:
       view_descriptor.firstMiplevel = ViewDesc.Texture2DArray.MipSlice;
       view_descriptor.miplevelCount = 1;
       view_descriptor.firstArraySlice = ViewDesc.Texture2DArray.FirstArraySlice;
-      view_descriptor.arraySize =
-          ViewDesc.Texture2DArray.ArraySize == ~0u ? texture->arrayLength() : ViewDesc.Texture2DArray.ArraySize;
+      if (ViewDesc.Texture2DArray.ArraySize == ~0u)
+        view_descriptor.arraySize = texture->arrayLength() - ViewDesc.Texture2DArray.FirstArraySlice;
+      else
+        view_descriptor.arraySize = ViewDesc.Texture2DArray.ArraySize;
       RenderTargetDesc.RenderTargetArrayLength = view_descriptor.arraySize;
       if (!texture->canView(view_descriptor))
         return RefuseView(view_descriptor, [&] { Heap->AddRenderTarget(Index, nullptr); });
@@ -1016,8 +1034,10 @@ public:
       view_descriptor.firstMiplevel = 0;
       view_descriptor.miplevelCount = 1;
       view_descriptor.firstArraySlice = ViewDesc.Texture2DMSArray.FirstArraySlice;
-      view_descriptor.arraySize =
-          ViewDesc.Texture2DMSArray.ArraySize == ~0u ? texture->arrayLength() : ViewDesc.Texture2DMSArray.ArraySize;
+      if (ViewDesc.Texture2DMSArray.ArraySize == ~0u)
+        view_descriptor.arraySize = texture->arrayLength() - ViewDesc.Texture2DMSArray.FirstArraySlice;
+      else
+        view_descriptor.arraySize = ViewDesc.Texture2DMSArray.ArraySize;
       RenderTargetDesc.RenderTargetArrayLength = view_descriptor.arraySize;
       if (!texture->canView(view_descriptor))
         return RefuseView(view_descriptor, [&] { Heap->AddRenderTarget(Index, nullptr); });

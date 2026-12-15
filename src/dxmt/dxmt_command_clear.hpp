@@ -21,6 +21,10 @@
 #include "dxmt_command_constants.hpp"
 #include "dxmt_command_context.hpp"
 #include "dxmt_format.hpp"
+#include "log/log.hpp"
+#include "util_string.hpp"
+
+#include <optional>
 
 namespace dxmt {
 
@@ -41,175 +45,77 @@ public:
 #undef CREATE_COMPUTE_PIPELINE
   }
 
+  // Rects are relative to the view, so a buffer's begin() takes where the view starts and how far it goes.
   void
   begin(const std::array<float, 4> &color, Texture *texture, TextureViewKey view) {
-
-    clearing_texture_ = texture;
-    clearing_view_ = view;
-    ctx_.startComputePass();
-
-    setClearColor(color);
-
-    bool is_array = false, is_3d = false;
-    switch (texture->textureType(view)) {
-    case WMTTextureType1DArray:
-    case WMTTextureType2DArray:
-      is_array = true;
-      dispatch_depth_ = texture->arrayLength(view);
-      break;
-    case WMTTextureType3D:
-      is_3d = true;
-      dispatch_depth_ = texture->depth(view);
-      break;
-    case WMTTextureTypeCube:
-    case WMTTextureTypeCubeArray:
-    case WMTTextureType2DMultisample:
-    case WMTTextureType2DMultisampleArray:
-      // not a valid clear target
-      return;
-    default:
-      break;
-    }
-
-    ctx_.setComputePSO(
-        is_3d ? cs_clear_texture3d_float_ : (is_array ? cs_clear_texture2d_array_float_ : cs_clear_texture2d_float_),
-        {32, 1, 1}
+    auto pso = selectPSO(
+        texture, view, cs_clear_texture2d_float_, cs_clear_texture2d_array_float_, cs_clear_texture3d_float_
     );
+    if (!pso)
+      return;
+    setClearColor(color);
+    beginTexture(texture, view, pso);
   }
 
   void
   begin(const std::array<uint32_t, 4> &color, Texture *texture, TextureViewKey view) {
-
-    clearing_texture_ = texture;
-    clearing_view_ = view;
-    ctx_.startComputePass();
-
+    auto pso =
+        selectPSO(texture, view, cs_clear_texture2d_uint_, cs_clear_texture2d_array_uint_, cs_clear_texture3d_uint_);
     auto view_format = texture->pixelFormat(view);
-    auto uint_format = MTLGetUnsignedIntegerFormat(view_format);
-    if (view_format == WMTPixelFormatRG11B10Float || view_format == WMTPixelFormatRGB9E5Float) {
-      uint_format = WMTPixelFormatR32Uint;
-    }
-
-    if (view_format != uint_format) {
-      clearing_view_ = texture->checkViewUseFormat(clearing_view_, uint_format);
-    }
-
-    setClearColor(color, view_format);
-
-    bool is_array = false, is_3d = false;
-    switch (texture->textureType(view)) {
-    case WMTTextureType1DArray:
-    case WMTTextureType2DArray:
-      is_array = true;
-      dispatch_depth_ = texture->arrayLength(view);
-      break;
-    case WMTTextureType3D:
-      is_3d = true;
-      dispatch_depth_ = texture->depth(view);
-      break;
-    case WMTTextureTypeCube:
-    case WMTTextureTypeCubeArray:
-    case WMTTextureType2DMultisample:
-    case WMTTextureType2DMultisampleArray:
-      // not a valid clear target
+    auto uint_format = getClearFormat(view_format);
+    if (!pso || uint_format == WMTPixelFormatInvalid)
       return;
-    default:
-      break;
-    }
+    setClearColor(color, view_format);
+    beginTexture(texture, view_format == uint_format ? view : texture->checkViewUseFormat(view, uint_format), pso);
+  }
 
-    ctx_.setComputePSO(
-        is_3d ? cs_clear_texture3d_uint_ : (is_array ? cs_clear_texture2d_array_uint_ : cs_clear_texture2d_uint_),
-        {32, 1, 1}
+  void
+  begin(
+      const std::array<float, 4> &color, Buffer *buffer, BufferViewKey view, uint32_t first_element,
+      uint32_t element_count
+  ) {
+    setClearColor(color);
+    beginBuffer(buffer, view, first_element, element_count, cs_clear_tbuffer_float_);
+  }
+
+  void
+  begin(
+      const std::array<uint32_t, 4> &color, Buffer *buffer, BufferViewKey view, uint32_t first_element,
+      uint32_t element_count
+  ) {
+    auto view_format = buffer->pixelFormat(view);
+    auto uint_format = getClearFormat(view_format);
+    if (uint_format == WMTPixelFormatInvalid)
+      return;
+    setClearColor(color, view_format);
+    beginBuffer(
+        buffer, view_format == uint_format ? view : buffer->createView({uint_format}), first_element, element_count,
+        cs_clear_tbuffer_uint_
     );
   }
 
   void
-  begin(const std::array<float, 4> &color, Buffer *buffer, BufferViewKey view) {
-
-    clearing_buffer_ = buffer;
-    clearing_view_ = view;
-
-    ctx_.startComputePass();
+  begin(const std::array<float, 4> &color, Buffer *buffer, uint32_t byte_offset, uint32_t byte_length) {
     setClearColor(color);
-    ctx_.setComputePSO(cs_clear_tbuffer_float_, {32, 1, 1});
+    beginBuffer(buffer, std::nullopt, byte_offset >> 2, byte_length >> 2, cs_clear_buffer_float_);
   }
 
   void
-  begin(const std::array<uint32_t, 4> &color, Buffer *buffer, BufferViewKey view) {
-
-    clearing_buffer_ = buffer;
-    clearing_view_ = view;
-
-    ctx_.startComputePass();
-
-    auto view_format = buffer->pixelFormat(view);
-    auto uint_format = MTLGetUnsignedIntegerFormat(view_format);
-    if (view_format == WMTPixelFormatRG11B10Float) {
-      uint_format = WMTPixelFormatR32Uint;
-    }
-
-    if (view_format != uint_format) {
-      BufferViewDescriptor view;
-      view.format = uint_format;
-      clearing_view_ = buffer->createView(view);
-    }
-
-    setClearColor(color, view_format);
-    ctx_.setComputePSO(cs_clear_tbuffer_uint_, {32, 1, 1});
-  }
-
-  void
-  begin(const std::array<float, 4> &color, Buffer *buffer) {
-
-    clearing_buffer_ = buffer;
-    clearing_view_ = 0;
-
-    ctx_.startComputePass();
-    setClearColor(color);
-    ctx_.setComputePSO(cs_clear_buffer_float_, {32, 1, 1});
-  }
-
-  void
-  begin(const std::array<uint32_t, 4> &color, Buffer *buffer) {
-
-    clearing_buffer_ = buffer;
-    clearing_view_ = 0;
-
-    ctx_.startComputePass();
+  begin(const std::array<uint32_t, 4> &color, Buffer *buffer, uint32_t byte_offset, uint32_t byte_length) {
     setClearColor(color, WMTPixelFormatInvalid);
-    ctx_.setComputePSO(cs_clear_buffer_uint_, {32, 1, 1});
+    beginBuffer(buffer, std::nullopt, byte_offset >> 2, byte_length >> 2, cs_clear_buffer_uint_);
   }
 
   void
-  clear(uint32_t offset_x, uint32_t offset_y, uint32_t width, uint32_t height) {
-    meta_temp_.offset[0] = offset_x;
-    meta_temp_.offset[1] = offset_y;
-    meta_temp_.size[0] = width;
-    meta_temp_.size[1] = height;
+  clear() {
+    clearWithin(0, 0, width_, height_);
+  }
 
-    if (clearing_texture_) {
-      ctx_.setComputeTexture(0, clearing_texture_, clearing_view_, ResourceAccess::Write);
-    } else if (clearing_buffer_) {
-      if (clearing_view_) {
-        auto &dst_ = clearing_buffer_->view_(clearing_view_);
-        auto dst_sub_offset = clearing_buffer_->current()->currentSuballocationOffset(dst_.suballocation_texel);
-        ctx_.setComputeTexelBuffer(0, clearing_buffer_, clearing_view_, ResourceAccess::Write);
-        meta_temp_.offset[0] += dst_sub_offset; // TODO: wrong?
-        assert(!dst_sub_offset);
-      } else {
-        auto dst_ = clearing_buffer_->current();
-        auto dst_sub_offset = dst_->currentSuballocationOffset();
-        ctx_.setComputeBuffer(0, clearing_buffer_, offset_x, width, ResourceAccess::Write);
-        meta_temp_.offset[0] += dst_sub_offset;
-      }
-    } else {
-      return;
-    }
-
-    void *temp = ctx_.setComputeBytes(1, sizeof(meta_temp_));
-    memcpy(temp, &meta_temp_, sizeof(meta_temp_));
-
-    ctx_.dispatch({width, height, dispatch_depth_});
+  void
+  clear(int32_t left, int32_t top, int32_t right, int32_t bottom) {
+    clearWithin(
+        std::max(left, 0), std::max(top, 0), std::min<int64_t>(right, width_), std::min<int64_t>(bottom, height_)
+    );
   }
 
   void
@@ -219,11 +125,98 @@ public:
     ctx_.endPass();
     clearing_texture_ = nullptr;
     clearing_buffer_ = nullptr;
-    clearing_view_ = 0;
+    clearing_view_ = {};
     dispatch_depth_ = 1;
   };
 
 private:
+  static WMTPixelFormat
+  getClearFormat(WMTPixelFormat view_format) {
+    if (view_format == WMTPixelFormatRG11B10Float || view_format == WMTPixelFormatRGB9E5Float)
+      return WMTPixelFormatR32Uint;
+    auto uint_format = MTLGetUnsignedIntegerFormat(view_format);
+    if (uint_format == WMTPixelFormatInvalid)
+      WARN("ClearUAV: no integer format to clear format ", view_format, " with");
+    return uint_format;
+  }
+
+  WMT::ComputePipelineState
+  selectPSO(
+      Texture *texture, TextureViewKey view, WMT::ComputePipelineState tex2d, WMT::ComputePipelineState tex2d_array,
+      WMT::ComputePipelineState tex3d
+  ) {
+    switch (texture->textureType(view)) {
+    case WMTTextureType1DArray:
+    case WMTTextureType2DArray:
+      dispatch_depth_ = texture->arrayLength(view);
+      return tex2d_array;
+    case WMTTextureType3D:
+      dispatch_depth_ = texture->depth(view);
+      return tex3d;
+    case WMTTextureTypeCube:
+    case WMTTextureTypeCubeArray:
+    case WMTTextureType2DMultisample:
+    case WMTTextureType2DMultisampleArray:
+      return {};
+    default:
+      dispatch_depth_ = 1;
+      return tex2d;
+    }
+  }
+
+  void
+  beginTexture(Texture *texture, TextureViewKey view, WMT::ComputePipelineState pso) {
+    clearing_texture_ = texture;
+    clearing_view_ = view;
+    origin_ = 0;
+    width_ = texture->width(view);
+    height_ = texture->height(view);
+    ctx_.startComputePass();
+    ctx_.setComputePSO(pso, {32, 1, 1});
+  }
+
+  void
+  beginBuffer(
+      Buffer *buffer, std::optional<uint64_t> view, uint32_t origin, uint32_t width, WMT::ComputePipelineState pso
+  ) {
+    clearing_buffer_ = buffer;
+    clearing_view_ = view;
+    origin_ = origin;
+    width_ = width;
+    height_ = 1;
+    dispatch_depth_ = 1;
+    ctx_.startComputePass();
+    ctx_.setComputePSO(pso, {32, 1, 1});
+  }
+
+  void
+  clearWithin(int64_t left, int64_t top, int64_t right, int64_t bottom) {
+    if ((!clearing_texture_ && !clearing_buffer_) || left >= right || top >= bottom)
+      return;
+    const uint32_t width = right - left, height = bottom - top;
+    meta_temp_.offset[0] = origin_ + left;
+    meta_temp_.offset[1] = top;
+    meta_temp_.size[0] = width;
+    meta_temp_.size[1] = height;
+
+    if (clearing_texture_) {
+      ctx_.setComputeTexture(0, clearing_texture_, *clearing_view_, ResourceAccess::Write);
+    } else if (clearing_view_) {
+      ctx_.setComputeTexelBuffer(0, clearing_buffer_, *clearing_view_, ResourceAccess::Write);
+      meta_temp_.offset[0] += clearing_buffer_->current()->currentSuballocationOffset(
+          clearing_buffer_->view_(*clearing_view_).suballocation_texel
+      );
+    } else {
+      ctx_.setComputeBuffer(0, clearing_buffer_, meta_temp_.offset[0] << 2, width << 2, ResourceAccess::Write);
+      meta_temp_.offset[0] += clearing_buffer_->current()->currentSuballocationOffset() >> 2;
+    }
+
+    void *temp = ctx_.setComputeBytes(1, sizeof(meta_temp_));
+    memcpy(temp, &meta_temp_, sizeof(meta_temp_));
+
+    ctx_.dispatch({width, height, dispatch_depth_});
+  }
+
   void
   setClearColor(const std::array<float, 4> &color) {
     meta_temp_.color_f32[0] = color[0];
@@ -339,8 +332,11 @@ private:
   WMT::Reference<WMT::ComputePipelineState> cs_clear_texture3d_float_;
   Rc<Texture> clearing_texture_;
   Rc<Buffer> clearing_buffer_;
-  uint64_t clearing_view_ = 0; // type compatible with BufferViewKey
+  std::optional<uint64_t> clearing_view_; // a texture's or a typed buffer's; a raw buffer has none
   uint32_t dispatch_depth_ = 1;
+  uint32_t origin_ = 0;
+  uint32_t width_ = 0;
+  uint32_t height_ = 0;
 
   struct DXMTClearMetadata {
     union {

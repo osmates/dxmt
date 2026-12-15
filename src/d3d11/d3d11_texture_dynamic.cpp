@@ -83,7 +83,8 @@ public:
     }
     if (FAILED(InitializeAndNormalizeViewDescriptor(
             this->m_parent, this->desc.MipLevels, arraySize, this->texture_.ptr(), finalDesc, descriptor
-        ))) {
+        )) ||
+        !this->texture_->canView(descriptor)) {
       ERR("DynamicTexture: Failed to create texture SRV");
       return E_FAIL;
     }
