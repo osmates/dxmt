@@ -3859,6 +3859,25 @@ test_hull_limits() {
   CHECK("hull_limits.factor_64", made({}, 64));
   for (float factor : {0.5f, -1.0f, 1e30f, HUGE_VALF, NAN})
     CHECK("hull_limits.factor", made({}, factor));
+
+  /* A tessellation factor declared before the phases, none of which has an output. */
+  EditedShader shader(dxbc_hs_tri, sizeof(dxbc_hs_tri));
+  size_t fork = shader.chunk + 16;
+  while (shader.at(fork) != 0x01000073)
+    fork += (shader.at(fork) >> 24 & 0x7f) * 4;
+  const std::vector<uint32_t> before(&shader.at(shader.chunk + 16), &shader.at(fork));
+  shader.program(tokens({before, {0x04000067, 0x00102012, 0, 13}, {0x01000073}, kReturn}));
+  CHECK_HR(T, c.device->CreateHullShader(shader.bytes.data(), shader.bytes.size(), nullptr, &g_hs));
+  CHECK_HR(T, c.device->CreateDomainShader(dxbc_ds_tri, sizeof(dxbc_ds_tri), nullptr, &g_ds));
+  auto img = draw_and_read(
+      c, 16, 16, kQuadFull, 6, dxbc_vs_pass, sizeof(dxbc_vs_pass), dxbc_ps_color, sizeof(dxbc_ps_color),
+      DXGI_FORMAT_R8G8B8A8_UNORM, bind_tessellation
+  );
+  CHECK("hull_limits.factor_outside_a_phase", img.size() == 16 * 16 * 4 && px_eq(img, 16, 8, 8, 0, 0, 0, 255, 1));
+  g_hs.p->Release();
+  g_ds.p->Release();
+  g_hs.p = nullptr;
+  g_ds.p = nullptr;
 }
 
 /* Ends the process at 2 GB, so a shader that takes memory without end fails its test and not the Mac. */
