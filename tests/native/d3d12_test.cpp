@@ -3415,6 +3415,38 @@ static void test_list_after_allocator_reset(ID3D12Device *device) {
       object->Release();
 }
 
+static void test_write_inverted_box(ID3D12Device *device) {
+  const char *T = "write_inverted_box";
+  D3D12_HEAP_PROPERTIES cpu = {D3D12_HEAP_TYPE_CUSTOM, D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+                               D3D12_MEMORY_POOL_L0};
+  D3D12_RESOURCE_DESC td = {};
+  td.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+  td.Width = 64;
+  td.Height = 64;
+  td.DepthOrArraySize = 1;
+  td.MipLevels = 1;
+  td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+  td.SampleDesc.Count = 1;
+  ID3D12Resource *tex = nullptr;
+  CHECK(T, SUCCEEDED(device->CreateCommittedResource(&cpu, D3D12_HEAP_FLAG_NONE, &td,
+                                                     D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                                     __uuidof(ID3D12Resource), (void **)&tex)));
+  if (!tex)
+    return;
+  std::vector<uint8_t> texels(64 * 64 * 4, 0x5a);
+  D3D12_BOX whole = {0, 0, 0, 64, 64, 1};
+  CHECK(T, SUCCEEDED(tex->WriteToSubresource(0, &whole, texels.data(), 64 * 4, 0)));
+  D3D12_BOX inverted = {10, 0, 0, 5, 1, 1};
+  CHECK(T, tex->WriteToSubresource(0, &inverted, texels.data(), 64 * 4, 0) == E_INVALIDARG);
+  inverted = {0, 10, 0, 64, 5, 1};
+  CHECK(T, tex->WriteToSubresource(0, &inverted, texels.data(), 64 * 4, 0) == E_INVALIDARG);
+  std::vector<uint8_t> back(64 * 4, 0);
+  D3D12_BOX row = {0, 0, 0, 64, 1, 1};
+  CHECK(T, SUCCEEDED(tex->ReadFromSubresource(back.data(), 64 * 4, 0, 0, &row)));
+  CHECK(T, back[0] == 0x5a && back[64 * 4 - 1] == 0x5a);
+  tex->Release();
+}
+
 struct IsolatedTest {
   const char *name;
   void (*run)(ID3D12Device *);
@@ -3429,6 +3461,7 @@ static const IsolatedTest kIsolatedTests[] = {
     {"descriptor_handle_whole_heap", test_handle_whole_heap},
     {"root_signature_blob", test_root_signature_blob},
     {"list_after_allocator_reset", test_list_after_allocator_reset},
+    {"write_inverted_box", test_write_inverted_box},
 };
 
 // Runs `test` in a copy of this program, `--only <name>`, and takes its counts

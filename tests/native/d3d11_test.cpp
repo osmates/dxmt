@@ -1776,6 +1776,54 @@ test_bytecode_limits(Ctx &c) {
            ) == E_INVALIDARG);
 }
 
+/* Buffer updates and copies whose range leaves a buffer are dropped whole:
+ * their in-range part does not land either. */
+static void
+test_buffer_box_limits(Ctx &c) {
+  const char *T = "buffer_box_limits";
+  const UINT N = 256;
+  std::vector<uint8_t> a(N + 2, 0xab), b(N, 0x11);
+  D3D11_BUFFER_DESC bd = {N + 2, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ | D3D11_CPU_ACCESS_WRITE, 0, 0};
+  D3D11_SUBRESOURCE_DATA ia = {a.data(), 0, 0}, ib = {b.data(), 0, 0};
+  Com<ID3D11Buffer> dst, src;
+  CHECK_HR(T, c.device->CreateBuffer(&bd, &ia, &dst));
+  bd.ByteWidth = N;
+  CHECK_HR(T, c.device->CreateBuffer(&bd, &ib, &src));
+
+  D3D11_BOX past = {N, 0, 0, N + 8, 1, 1};
+  c.ctx->UpdateSubresource(dst, 0, &past, b.data(), 0, 0);
+  D3D11_BOX tail = {N - 16, 0, 0, N + 16, 1, 1};
+  c.ctx->CopySubresourceRegion(dst, 0, 0, 0, 0, src, 0, &tail);
+  D3D11_BOX head = {0, 0, 0, 16, 1, 1};
+  c.ctx->CopySubresourceRegion(dst, 0, N - 8, 0, 0, src, 0, &head);
+
+  D3D11_BUFFER_DESC sd = {64, D3D11_USAGE_DEFAULT, D3D11_BIND_UNORDERED_ACCESS, 0,
+                          D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, 4};
+  Com<ID3D11Buffer> structured;
+  CHECK_HR(T, c.device->CreateBuffer(&sd, nullptr, &structured));
+  D3D11_UNORDERED_ACCESS_VIEW_DESC ud = {};
+  ud.Format = DXGI_FORMAT_UNKNOWN;
+  ud.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
+  ud.Buffer.NumElements = 16;
+  ud.Buffer.Flags = D3D11_BUFFER_UAV_FLAG_COUNTER;
+  Com<ID3D11UnorderedAccessView> counted;
+  CHECK_HR(T, c.device->CreateUnorderedAccessView(structured, &ud, &counted));
+  c.ctx->CopyStructureCount(dst, N, counted);
+
+  D3D11_MAPPED_SUBRESOURCE m = {};
+  CHECK_HR(T, c.ctx->Map(dst, 0, D3D11_MAP_READ, 0, &m));
+  CHECK(T, memcmp(m.pData, a.data(), N + 2) == 0);
+  c.ctx->Unmap(dst, 0);
+
+  c.ctx->CopySubresourceRegion(dst, 0, N - 16, 0, 0, src, 0, &head);
+  c.ctx->CopyStructureCount(dst, N - 4, counted);
+  CHECK_HR(T, c.ctx->Map(dst, 0, D3D11_MAP_READ, 0, &m));
+  const uint8_t *got = (const uint8_t *)m.pData;
+  CHECK(T, got[N - 16] == 0x11 && got[N - 5] == 0x11 && got[N] == 0xab);
+  CHECK(T, got[N - 4] == 0 && got[N - 1] == 0);
+  c.ctx->Unmap(dst, 0);
+}
+
 int
 main(int argc, char **argv) {
   g_out = stdout;
@@ -1839,6 +1887,7 @@ main(int argc, char **argv) {
   test_fence_event(c);
   test_srgb(c);
   test_bc1_texture(c);
+  test_buffer_box_limits(c);
   test_bytecode_limits(c);
 
   emit("[SUMMARY] passed=%d failed=%d", g_passes, g_fails);

@@ -17,7 +17,8 @@ texture's sample positions), EVENT + OCCLUSION queries,
 ID3D11Fence with dxmt_event_*,
 sRGB render targets, input layouts and stream output refused for a
 container longer than the length passed with it, an input slot past 31 or a
-fifth stride, and BC1 through every upload path (IMMUTABLE initial
+fifth stride, buffer updates, copies and structure counts dropped whole when
+their range leaves the buffer, and BC1 through every upload path (IMMUTABLE initial
 data, UpdateSubresource, staging copy -- including one written after being
 recorded on a deferred context -- DYNAMIC initial data / Map(DISCARD) on the
 immediate and deferred contexts, the R32G32_UINT reinterpret-alias upload,
@@ -189,10 +190,12 @@ to one:
   end is refused by `D3D12CreateRootSignatureDeserializer` and
   `CreateRootSignature`;
 - a list executed after its allocator was reset is skipped, and runs again
-  once reset onto the allocator.
+  once reset onto the allocator;
+- WriteToSubresource with a box whose right or bottom edge comes before its
+  left or top returns E_INVALIDARG and leaves the texture as it was.
 
-The handle, root signature and allocator cases run each in a process of their
-own (`d3d12_test --only <name>`), so one that crashes the library counts as a
+The handle, root signature, allocator and inverted box cases run each in a
+process of their own (`d3d12_test --only <name>`), so one that crashes the library counts as a
 failure and the rest still run.
 
 Its DXIL shaders are compiled offline with dxc and embedded (`shaders_dxil.h`,
