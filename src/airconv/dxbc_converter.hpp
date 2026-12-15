@@ -413,7 +413,7 @@ void handle_signature(
 
 std::vector<std::unique_ptr<BasicBlock>> read_control_flow(
     microsoft::D3D10ShaderBinary::CShaderCodeParser &Parser, SM50ShaderInternal *sm50_shader,
-    microsoft::CSignatureParser &inputParser, microsoft::CSignatureParser5 &outputParser
+    microsoft::CSignatureParser &inputParser, microsoft::CSignatureParser5 &outputParser, const char *&refusal
 );
 
 uint32_t next_pow2(uint32_t x);

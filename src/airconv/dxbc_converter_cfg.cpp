@@ -251,13 +251,18 @@ uses_declared_registers(
   return true;
 }
 
-// Returns no blocks for a malformed program.
+// Returns no blocks for a program it refuses, and why.
 std::vector<std::unique_ptr<BasicBlock>>
 read_control_flow(
     D3D10ShaderBinary::CShaderCodeParser &Parser, SM50ShaderInternal *sm50_shader, CSignatureParser &inputParser,
-    CSignatureParser5 &outputParser
+    CSignatureParser5 &outputParser, const char *&refusal
 ) {
   using namespace air;
+
+  auto refuse = [&](const char *why) -> std::vector<std::unique_ptr<BasicBlock>> {
+    refusal = why;
+    return {};
+  };
 
   std::vector<std::unique_ptr<BasicBlock>> all_bb;
 
@@ -301,17 +306,17 @@ read_control_flow(
   auto &func_signature = sm50_shader->func_signature;
 
   if (Parser.Malformed())
-    return {};
+    return refuse("a program length that doesn't fit its chunk");
   while (!Parser.EndOfShader()) {
     if (++instructions > kMaxInstructions)
-      return {};
+      return refuse("more than 65536 instructions");
     D3D10ShaderBinary::CInstruction Inst;
     Parser.ParseInstruction(&Inst);
     if (Parser.Malformed())
-      return {};
+      return refuse("an instruction that doesn't fit the program");
     if (Inst.m_OpClass != D3D10ShaderBinary::D3D10_SB_DCL_OP &&
         !uses_declared_registers(Inst, sm50_shader->shader_type, shader_info, phase))
-      return {};
+      return refuse("an operand its stage doesn't have, or a register past the last one or not declared");
 
     switch (Inst.OpCode()) {
 
@@ -325,7 +330,7 @@ read_control_flow(
     }
     case D3D10_SB_OPCODE_ELSE: {
       if (bb_endif.empty())
-        return {};
+        return refuse("else without if");
       auto end_if = fresh_bb("end_if");
 
       bb_current->target = BasicBlockUnconditionalBranch{end_if};
@@ -338,7 +343,7 @@ read_control_flow(
     }
     case D3D10_SB_OPCODE_ENDIF: {
       if (bb_endif.empty())
-        return {};
+        return refuse("endif without if");
       bb_current->target = BasicBlockUnconditionalBranch{bb_endif.top()};
       bb_current = bb_endif.top();
       bb_endif.pop();
@@ -357,7 +362,7 @@ read_control_flow(
     }
     case D3D10_SB_OPCODE_ENDLOOP: {
       if (bb_continue_target.empty() || bb_break_target.empty())
-        return {};
+        return refuse("endloop without loop");
       bb_current->target = BasicBlockUnconditionalBranch{bb_continue_target.top()};
       bb_current = bb_break_target.top();
       bb_continue_target.pop();
@@ -366,21 +371,21 @@ read_control_flow(
     }
     case D3D10_SB_OPCODE_BREAK: {
       if (bb_break_target.empty())
-        return {};
+        return refuse("break outside a loop or switch");
       bb_current->target = BasicBlockUnconditionalBranch{bb_break_target.top()};
       bb_current = dead_bb();
       break;
     }
     case D3D10_SB_OPCODE_CONTINUE: {
       if (bb_continue_target.empty())
-        return {};
+        return refuse("continue outside a loop");
       bb_current->target = BasicBlockUnconditionalBranch{bb_continue_target.top()};
       bb_current = dead_bb();
       break;
     }
     case D3D10_SB_OPCODE_BREAKC: {
       if (bb_break_target.empty())
-        return {};
+        return refuse("breakc outside a loop or switch");
       auto after_breakc = fresh_bb("after_breakc");
       bb_current->target =
           BasicBlockConditionalBranch{readCondition(Inst, 0, phase), bb_break_target.top(), after_breakc};
@@ -389,7 +394,7 @@ read_control_flow(
     }
     case D3D10_SB_OPCODE_CONTINUEC: {
       if (bb_continue_target.empty())
-        return {};
+        return refuse("continuec outside a loop");
       auto after_continuec = fresh_bb("after_continuec");
       bb_current->target =
           BasicBlockConditionalBranch{readCondition(Inst, 0, phase), bb_continue_target.top(), after_continuec};
@@ -410,7 +415,7 @@ read_control_flow(
     case D3D10_SB_OPCODE_CASE: {
       auto current = current_switch();
       if (!current)
-        return {};
+        return refuse("case outside a switch");
       auto case_body = fresh_bb("switch_case");
 
       const D3D10ShaderBinary::COperandBase &O = Inst.m_Operands[0];
@@ -425,7 +430,7 @@ read_control_flow(
     case D3D10_SB_OPCODE_DEFAULT: {
       auto current = current_switch();
       if (!current)
-        return {};
+        return refuse("default outside a switch");
       auto case_default = fresh_bb("case_default");
 
       current->case_default = case_default;
@@ -435,7 +440,7 @@ read_control_flow(
     }
     case D3D10_SB_OPCODE_ENDSWITCH: {
       if (switch_ctx.empty() || bb_break_target.empty())
-        return {};
+        return refuse("endswitch without switch");
       bb_current->target = BasicBlockUnconditionalBranch{bb_break_target.top()};
       bb_current = bb_break_target.top();
       bb_break_target.pop();
@@ -481,7 +486,7 @@ read_control_flow(
 
     case D3D11_SB_OPCODE_HS_CONTROL_POINT_PHASE: {
       if (sm50_shader->shader_type != D3D11_SB_HULL_SHADER)
-        return {};
+        return refuse("a hull shader phase in another stage");
       shader_info.no_control_point_phase_passthrough = true;
       auto control_point_active = fresh_bb("control_point_active");
       auto control_point_end = fresh_bb("control_point_end");
@@ -501,7 +506,7 @@ read_control_flow(
     case D3D11_SB_OPCODE_HS_JOIN_PHASE:
     case D3D11_SB_OPCODE_HS_FORK_PHASE: {
       if (sm50_shader->shader_type != D3D11_SB_HULL_SHADER)
-        return {};
+        return refuse("a hull shader phase in another stage");
       phase++;
       shader_info.phases.push_back(PhaseInfo{});
 
@@ -522,7 +527,7 @@ read_control_flow(
     case D3D11_SB_OPCODE_DCL_HS_FORK_PHASE_INSTANCE_COUNT: {
       auto instance = current_instance();
       if (!instance)
-        return {};
+        return refuse("an instance count outside a fork or join phase");
       instance->instance_count = Inst.m_HSForkPhaseInstanceCountDecl.InstanceCount;
       sm50_shader->hull_maximum_threads_per_patch =
           std::max(sm50_shader->hull_maximum_threads_per_patch, Inst.m_HSForkPhaseInstanceCountDecl.InstanceCount);
@@ -573,7 +578,7 @@ read_control_flow(
                         : UINT_MAX;
         break;
       default:
-        return {};
+        return refuse("a constant buffer declared without its register");
       }
       shader_info.cbufferMap[RangeID] = {
           .range =
@@ -599,7 +604,7 @@ read_control_flow(
                         : UINT_MAX;
         break;
       default:
-        return {};
+        return refuse("a sampler declared without its register");
       }
       shader_info.samplerMap[RangeID] = {
           .range = {.range_id = RangeID, .lower_bound = LB, .size = RangeSize, .space = Inst.m_SamplerDecl.Space},
@@ -732,14 +737,14 @@ read_control_flow(
     }
     case D3D10_SB_OPCODE_DCL_TEMPS: {
       if (Inst.m_TempsDecl.NumTemps > kMaxTemps)
-        return {};
+        return refuse("more than 4096 temporaries");
       auto &temps = phase != ~0u ? shader_info.phases[phase].tempRegisterCount : shader_info.tempRegisterCount;
       temps = std::max<uint32_t>(temps, Inst.m_TempsDecl.NumTemps);
       break;
     }
     case D3D10_SB_OPCODE_DCL_INDEXABLE_TEMP: {
       if (Inst.m_IndexableTempDecl.NumRegisters > kMaxTemps)
-        return {};
+        return refuse("more than 4096 registers in an indexable temporary");
       if (phase != ~0u) {
         assert(shader_info.phases.size() > phase);
         shader_info.phases[phase].indexableTempRegisterCounts[Inst.m_IndexableTempDecl.IndexableTempNumber] =
@@ -752,7 +757,7 @@ read_control_flow(
     }
     case D3D11_SB_OPCODE_DCL_THREAD_GROUP: {
       if (!valid_thread_group(Inst.m_ThreadGroupDecl.x, Inst.m_ThreadGroupDecl.y, Inst.m_ThreadGroupDecl.z))
-        return {};
+        return refuse("a thread group past D3D11's limits");
       sm50_shader->threadgroup_size[0] = Inst.m_ThreadGroupDecl.x;
       sm50_shader->threadgroup_size[1] = Inst.m_ThreadGroupDecl.y;
       sm50_shader->threadgroup_size[2] = Inst.m_ThreadGroupDecl.z;
@@ -770,14 +775,14 @@ read_control_flow(
         tgsm.size_in_uint = tgsm.size / 4;
         tgsm.structured = false;
         if (!valid_group_memory(1, Inst.m_RawTGSMDecl.ByteCount))
-          return {};
+          return refuse("more group memory than D3D11's limit");
       } else {
         tgsm.stride = Inst.m_StructuredTGSMDecl.StructByteStride;
         tgsm.size = Inst.m_StructuredTGSMDecl.StructCount;
         tgsm.size_in_uint = tgsm.stride * tgsm.size / 4;
         tgsm.structured = true;
         if (tgsm.stride & 3 || !valid_group_memory(tgsm.stride, tgsm.size))
-          return {};
+          return refuse("more group memory than D3D11's limit");
       }
 
       shader_info.tgsmMap[Inst.m_Operands[0].m_Index[0].m_RegIndex] = tgsm;
@@ -804,9 +809,10 @@ read_control_flow(
     case D3D10_SB_OPCODE_DCL_OUTPUT_SGV:
     case D3D10_SB_OPCODE_DCL_OUTPUT_SIV:
     case D3D10_SB_OPCODE_DCL_OUTPUT: {
-      if (!declares_valid_register(Inst.m_Operands[0], sm50_shader->shader_type) ||
-          ++register_declarations > kMaxRegisterDeclarations)
-        return {};
+      if (!declares_valid_register(Inst.m_Operands[0], sm50_shader->shader_type))
+        return refuse("a declared register past the last one, or an index on something else");
+      if (++register_declarations > kMaxRegisterDeclarations)
+        return refuse("more than 4096 register declarations");
       handle_signature(inputParser, outputParser, Inst, sm50_shader, phase);
       break;
     }
@@ -832,12 +838,12 @@ read_control_flow(
       break;
     case D3D10_SB_OPCODE_DCL_MAX_OUTPUT_VERTEX_COUNT:
       if (Inst.m_GSMaxOutputVertexCountDecl.MaxOutputVertexCount > kMaxGeometryVertices)
-        return {};
+        return refuse("more than 1024 vertices from a geometry shader");
       sm50_shader->gs_max_vertex_output = Inst.m_GSMaxOutputVertexCountDecl.MaxOutputVertexCount;
       break;
     case D3D11_SB_OPCODE_DCL_GS_INSTANCE_COUNT:
       if (!Inst.m_GSInstanceCountDecl.InstanceCount || Inst.m_GSInstanceCountDecl.InstanceCount > kMaxGeometryInstances)
-        return {};
+        return refuse("no geometry shader instances, or more than 32");
       sm50_shader->gs_instance_count = Inst.m_GSInstanceCountDecl.InstanceCount;
       break;
     case D3D11_SB_OPCODE_DCL_STREAM:
@@ -917,7 +923,7 @@ read_control_flow(
   if (sm50_shader->shader_type == D3D11_SB_HULL_SHADER &&
       (sm50_shader->input_control_point_count > kMaxControlPoints ||
        sm50_shader->output_control_point_count > kMaxControlPoints))
-    return {};
+    return refuse("more than 32 control points, or their number not declared");
 
   if (bb_current != bb_return) {
     bb_current->target = BasicBlockUnconditionalBranch{bb_return};
@@ -927,7 +933,7 @@ read_control_flow(
   std::unordered_map<uint32_t, bool> ends;
   for (auto bb : call_targets) {
     if (auto call = std::get_if<BasicBlockCall>(&bb->target); call && !calls_end(func_entries, call->func_id, 1, ends))
-      return {};
+      return refuse("a call without a function, to itself, or over 32 deep");
   }
 
   size_t inlined_size = 0;
@@ -958,7 +964,7 @@ read_control_flow(
 
       while (!block_to_redirect.empty()) {
         if (inlined_size > kMaxInlinedSize)
-          return {};
+          return refuse("over 16 MB of instructions from copied functions");
         auto current = block_to_redirect.top();
         block_to_redirect.pop();
         auto cloned = visited[current];

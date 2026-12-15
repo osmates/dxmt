@@ -1017,7 +1017,7 @@ AIRCONV_API int SM50Initialize(
   for (unsigned i = 0; i < D3D11_SO_STREAM_COUNT; i++)
     valid_registers = valid_registers && has_valid_registers(*outputParser.Signature(i));
   if (!valid_registers) {
-    errorOut << "Invalid DXBC bytecode: a signature has a register past the last one\0";
+    errorOut << "Invalid DXBC bytecode: a signature has a register past the last one, or over 256 parameters\0";
     SM50_RETURN_ERROR(errorObj, ppError, 1);
   }
 
@@ -1033,9 +1033,10 @@ AIRCONV_API int SM50Initialize(
     }
   }
 
-  sm50_shader->bbs = read_control_flow(CodeParser, sm50_shader.get(), inputParser, outputParser);
+  const char *refusal = "no instructions";
+  sm50_shader->bbs = read_control_flow(CodeParser, sm50_shader.get(), inputParser, outputParser, refusal);
   if (sm50_shader->bbs.empty()) {
-    errorOut << "Invalid DXBC bytecode: malformed program\0";
+    errorOut << "Invalid DXBC bytecode: " << refusal;
     SM50_RETURN_ERROR(errorObj, ppError, 1);
   }
   if (sm50_shader->shader_type == microsoft::D3D11_SB_COMPUTE_SHADER && !sm50_shader->threadgroup_size[0]) {
