@@ -113,6 +113,7 @@ public:
     auto pParameters = AllocateBuffer<ROOT_PARAMETER>(raw_root_sig_->NumParameters);
     if (raw_root_sig_->NumParameters && !pParameters)
       return E_OUTOFMEMORY;
+    uint64_t Cost = 0;
     for (unsigned i = 0; i < raw_root_sig_->NumParameters; i++) {
       ROOT_PARAMETER &ParameterOut = pParameters[i];
       auto RootParameter = Parameters[i];
@@ -130,13 +131,14 @@ public:
         ParameterOut.DescriptorTable.NumDescriptorRanges = Table->NumDescriptorRanges;
         auto Ranges = (DESCRIPTOR_RANGE *)((char *)raw_root_sig_ + Table->DescriptorRangesOffset);
         ParameterOut.DescriptorTable.pDescriptorRanges = Ranges;
-
+        Cost += 1;
         break;
       }
       case D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS: {
         if (!Fits(RootParameter.PayloadOffset, 1, sizeof(D3D12_ROOT_CONSTANTS)))
           return E_INVALIDARG;
         ParameterOut.Constants = *(D3D12_ROOT_CONSTANTS *)((char *)raw_root_sig_ + RootParameter.PayloadOffset);
+        Cost += ParameterOut.Constants.Num32BitValues;
         break;
       }
       case D3D12_ROOT_PARAMETER_TYPE_CBV:
@@ -145,12 +147,15 @@ public:
         if (!Fits(RootParameter.PayloadOffset, 1, sizeof(ROOT_DESCRIPTOR)))
           return E_INVALIDARG;
         ParameterOut.Descriptor = *(ROOT_DESCRIPTOR *)((char *)raw_root_sig_ + RootParameter.PayloadOffset);
+        Cost += 2;
         break;
       }
       default:
         return E_INVALIDARG;
       }
     }
+    if (Cost > D3D12_MAX_ROOT_COST)
+      return E_INVALIDARG;
     Output.NumParameters = raw_root_sig_->NumParameters;
     Output.pParameters = pParameters;
 

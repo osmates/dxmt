@@ -411,6 +411,8 @@ read_control_flow(
     }
 
     case D3D11_SB_OPCODE_HS_CONTROL_POINT_PHASE: {
+      if (sm50_shader->shader_type != D3D11_SB_HULL_SHADER)
+        return {};
       shader_info.no_control_point_phase_passthrough = true;
       auto control_point_active = fresh_bb("control_point_active");
       auto control_point_end = fresh_bb("control_point_end");
@@ -429,6 +431,8 @@ read_control_flow(
 
     case D3D11_SB_OPCODE_HS_JOIN_PHASE:
     case D3D11_SB_OPCODE_HS_FORK_PHASE: {
+      if (sm50_shader->shader_type != D3D11_SB_HULL_SHADER)
+        return {};
       phase++;
       shader_info.phases.push_back(PhaseInfo{});
 

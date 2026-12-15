@@ -352,17 +352,13 @@ setup_binding_rootsig(
   const void *pRawRootSig;
   UINT RawRootSigSize;
   HRESULT hr = microsoft::DXBCGetRootSignature(bytecode, &pRawRootSig, &RawRootSigSize);
-  if (FAILED(hr)) {
-    assert(0 && "invalid root signature blob");
+  if (FAILED(hr))
     return {};
-  }
 
   RootSignatureDeserializer deserializer;
   hr = deserializer.Deserialize(pRawRootSig, RawRootSigSize);
-  if (FAILED(hr)) {
-    assert(0 && "invalid root signature");
+  if (FAILED(hr))
     return {};
-  }
 
   auto &root_sig = deserializer.desc_1_1_.Desc_1_1;
 
@@ -406,9 +402,8 @@ setup_binding_rootsig(
       return true;
     if (range.size == ~0u)
       return true;
-    if (range.lower_bound + range.size <= range_rootsig.BaseShaderRegister + range_rootsig.NumDescriptors)
-      return true;
-    return false;
+    auto skipped = range.lower_bound - range_rootsig.BaseShaderRegister;
+    return skipped <= range_rootsig.NumDescriptors && range.size <= range_rootsig.NumDescriptors - skipped;
   };
 
   for (unsigned i = 0; i < root_sig.NumParameters; i++) {
@@ -484,7 +479,6 @@ setup_binding_rootsig(
           }
           break;
         default:
-          assert(0 && "unknown range type");
           return {};
         }
       }

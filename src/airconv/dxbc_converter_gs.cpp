@@ -140,6 +140,8 @@ convert_dxbc_geometry_shader(
                                    rootsig->bytecode_length
                                )
                              : setup_binding_table2(shader_info, func_signature, module);
+  if (!binding_map)
+    return llvm::make_error<UnsupportedFeature>("no valid root signature");
 
   auto gs_output_topology = pShaderInternal->gs_output_topology;
   int32_t max_vertex_out = pShaderInternal->gs_max_vertex_output;
@@ -570,6 +572,8 @@ convert_dxbc_vertex_for_geometry_shader(
                                    rootsig->bytecode_length
                                )
                              : setup_binding_table2(shader_info, func_signature, module);
+  if (!binding_map)
+    return llvm::make_error<UnsupportedFeature>("no valid root signature");
 
   uint32_t payload_idx = func_signature.DefineInput(air::InputPayload{.size = 16256});
   // (warp_size, 1, 1)

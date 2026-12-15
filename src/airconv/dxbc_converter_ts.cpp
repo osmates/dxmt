@@ -253,6 +253,8 @@ convert_dxbc_vertex_hull_shader(
                                       rootsig->bytecode, rootsig->bytecode_length
                                   )
                                 : setup_binding_table2(&hull_shader_info, func_signature, module);
+  if (!binding_map || !binding_map_hs)
+    return llvm::make_error<UnsupportedFeature>("no valid root signature");
 
   uint32_t threads_per_patch = next_pow2(pHullStage->hull_maximum_threads_per_patch);
   uint32_t patch_per_group = next_pow2(32 / threads_per_patch);
@@ -874,6 +876,8 @@ convert_dxbc_tesselator_domain_shader(
                                    rootsig->bytecode_length
                                )
                              : setup_binding_table2(shader_info, func_signature, module);
+  if (!binding_map)
+    return llvm::make_error<UnsupportedFeature>("no valid root signature");
 
   uint32_t rta_idx_out = ~0u;
   if (gs_passthrough && gs_passthrough->Data.RenderTargetArrayIndexReg != 255) {
