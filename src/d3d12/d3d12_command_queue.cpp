@@ -99,7 +99,7 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
     CommittingScope(MTLD3D12CommandQueueImpl *queue) :
         queue(queue),
         lock(queue->mutex_commit_),
-        seq(queue->inflight_cmdbuf_seq_.load(std::memory_order_relaxed)),
+        seq(queue->ReserveSlot()),
         inflight(queue->inflight_cmdbuf_pool_[seq % kCommandQueueSize]),
         pool(WMT::MakeAutoreleasePool()) {
       inflight.cmdbuf = queue->queue_.commandBuffer();
@@ -107,15 +107,28 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
 
     ~CommittingScope() {
       inflight.cmdbuf.commit();
+      // Counted before the waiting thread can see the seq and count it down.
+      queue->inflight_cmdbuf_count_.fetch_add(1, std::memory_order_relaxed);
       queue->inflight_cmdbuf_seq_.fetch_add(1, std::memory_order_release);
       queue->inflight_cmdbuf_seq_.notify_one();
-      queue->inflight_cmdbuf_count_.fetch_add(1, std::memory_order_relaxed);
     }
   };
 
+  // Under mutex_commit_, so two committers cannot both take the last slot:
+  // the next seq's slot is one the waiting thread has cleared.
+  uint64_t
+  ReserveSlot() {
+    for (;;) {
+      auto count = inflight_cmdbuf_count_.load(std::memory_order_acquire);
+      if (count < kCommandQueueSize)
+        break;
+      inflight_cmdbuf_count_.wait(count, std::memory_order_acquire);
+    }
+    return inflight_cmdbuf_seq_.load(std::memory_order_relaxed);
+  }
+
   CommittingScope
   StartCommitting() {
-    inflight_cmdbuf_count_.wait(kCommandQueueSize, std::memory_order_acquire);
     return CommittingScope(this);
   }
 
