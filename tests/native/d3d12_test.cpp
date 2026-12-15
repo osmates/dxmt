@@ -1170,9 +1170,9 @@ template <typename F> static std::string logged_while(F run) {
   return text;
 }
 
-// Programs written by hand from cs_raw_sm62 whose dx.op declarations are not
-// DXIL's: the converter refuses each with the reason, and the unchanged one
-// runs.
+// Programs written by hand from cs_raw_sm62 whose dx.op declarations or entry
+// points are not DXIL's: the converter refuses each with the reason, and the
+// unchanged one runs.
 static void test_dxil_crafted_declarations(ID3D12Device *device) {
   const char *T = "dxil_crafted_declarations";
   std::vector<UINT> words(256);
@@ -1202,6 +1202,13 @@ static void test_dxil_crafted_declarations(ID3D12Device *device) {
       {"byte cbuffer", dxil_cs_crafted_byte_cbuffer,
        dxil_cs_crafted_byte_cbuffer_len,
        "dxil op 59 with an overload DXIL does not allow", true},
+      {"no thread group", dxil_cs_crafted_no_threads,
+       dxil_cs_crafted_no_threads_len,
+       "a compute shader without a thread group"},
+      {"no body", dxil_cs_crafted_no_body, dxil_cs_crafted_no_body_len,
+       "an entry point without a body"},
+      {"null signature element", dxil_cs_crafted_null_element,
+       dxil_cs_crafted_null_element_len, "slice requires tuple metadata"},
   };
   for (auto &c : crafted) {
     std::vector<UINT> w(256, 7);
@@ -2975,6 +2982,15 @@ static void test_signature_usage_masks(ID3D12Device *device) {
                          dxil_ds_crafted_usage_mask_len}));
   printf("[INFO] %s: with hull and domain shaders, pixel 0x%08x\n", T, pixel);
   CHECK(T, pixel == 0xff669933);
+  // A pixel shader that gives an input a vertex index.
+  bool made = true;
+  auto log = logged_while([&] {
+    made = draw_with_ps(device, T, dxil_ps_crafted_vertex_index,
+                        dxil_ps_crafted_vertex_index_len, &pixel, vs.data(),
+                        vs.size(), kColourQuad);
+  });
+  CHECK(T, !made);
+  CHECK(T, log.find("loadInput's vertex index") != std::string::npos);
 }
 
 static void test_shader_model_61_inputs(ID3D12Device *device) {
@@ -6063,6 +6079,8 @@ static const IsolatedTest kIsolatedTests[] = {
     {"fence_signal_down_up", test_fence_signal_down_up},
     {"texture_view_ranges", test_texture_view_ranges},
     {"views_from_threads", test_views_from_threads},
+    {"dxil_crafted_declarations", test_dxil_crafted_declarations},
+    {"signature_usage_masks", test_signature_usage_masks},
     {"resolve_refused", test_resolve_refused},
     {"unsupported_calls", test_unsupported_calls},
     {"bundle", test_bundle},
@@ -6180,12 +6198,10 @@ int main(int argc, char **argv) {
   test_buffer_views_within_their_buffer(device);
   test_uav_counters(device);
   test_cbv_within_its_size(device);
-  test_dxil_crafted_declarations(device);
   test_views_of_other_dimensions(device);
   test_gather_offsets(device);
   test_gather_compare(device);
   test_unread_ps_input(device);
-  test_signature_usage_masks(device);
   test_denorm_modes(device);
   test_shader_model_61_inputs(device);
   test_wave_ops_compute(device);

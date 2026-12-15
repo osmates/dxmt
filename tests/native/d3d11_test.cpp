@@ -3263,6 +3263,12 @@ test_program_blocks() {
       {"fork_count_in_loop",
        tokens({kMoveColor, kReturn, {0x01000073}, label, kReturn, loop, {0x02000099, 3}, endloop, kReturn})},
   };
+  // Made only: a draw would loop forever.
+  EditedShader empty_loop(dxbc_gs_green, sizeof(dxbc_gs_green));
+  empty_loop.program(tokens({{0x0100185d, 0x0100285c, 0x0200005e, 3}, loop, endloop, kReturn}));
+  Com<ID3D11GeometryShader> gs;
+  CHECK((std::string(T) + ".empty_loop").c_str(),
+        SUCCEEDED(c.device->CreateGeometryShader(empty_loop.bytes.data(), empty_loop.bytes.size(), nullptr, &gs)));
   // A block converted wrong can loop forever on the GPU, which every other process then waits for.
   const bool draw = getenv("DXMT_TEST_DRAW_BLOCKS");
   for (auto &body : works) {
@@ -3826,6 +3832,11 @@ test_failed_compute_pipeline() {
         memcpy(&cs.at(i + 4), group, 12);
     CHECK(T, made(cs) == (group[0] * group[1] * group[2] == 1024));
   }
+  EditedShader groupless(dxbc_cs_main, sizeof(dxbc_cs_main));
+  for (size_t i = groupless.chunk + 16; i + 16 <= groupless.chunk + 8 + groupless.at(groupless.chunk + 4); i += 4)
+    if (groupless.at(i) == 0x0400009b)
+      std::fill_n(&groupless.at(i), 4, 0x0100003a); /* nop */
+  CHECK(T, !made(groupless));
 
   EditedShader big(dxbc_cs_main, sizeof(dxbc_cs_main));
   big.declare({0x0400009f, 0x0011f000, 0, 32768}).declare({0x0400009f, 0x0011f000, 1, 32768});
@@ -3906,6 +3917,87 @@ copy_changes(
     changed |= ((uint8_t *)map.pData)[i] != 0;
   c.ctx->Unmap(read, 0);
   return changed;
+}
+
+/* The table of "Format Conversion Using Direct3D 10.1", Microsoft's block
+ * compression guide: these formats take each other's bytes as they are. */
+struct ConvertedPair {
+  DXGI_FORMAT texels, other;
+  UINT bytes, block;
+};
+
+static std::vector<ConvertedPair>
+converted_pairs() {
+  std::vector<ConvertedPair> pairs;
+  for (auto texels : {DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32_SINT})
+    pairs.push_back({texels, DXGI_FORMAT_R9G9B9E5_SHAREDEXP, 4, 1});
+  for (auto texels : {DXGI_FORMAT_R16G16B16A16_UINT, DXGI_FORMAT_R16G16B16A16_SINT, DXGI_FORMAT_R32G32_UINT,
+                      DXGI_FORMAT_R32G32_SINT})
+    for (auto blocks : {DXGI_FORMAT_BC1_UNORM, DXGI_FORMAT_BC1_UNORM_SRGB, DXGI_FORMAT_BC4_UNORM, DXGI_FORMAT_BC4_SNORM})
+      pairs.push_back({texels, blocks, 8, 4});
+  for (auto texels : {DXGI_FORMAT_R32G32B32A32_UINT, DXGI_FORMAT_R32G32B32A32_SINT})
+    for (auto blocks : {DXGI_FORMAT_BC2_UNORM, DXGI_FORMAT_BC2_UNORM_SRGB, DXGI_FORMAT_BC3_UNORM,
+                        DXGI_FORMAT_BC3_UNORM_SRGB, DXGI_FORMAT_BC5_UNORM, DXGI_FORMAT_BC5_SNORM})
+      pairs.push_back({texels, blocks, 16, 4});
+  return pairs;
+}
+
+static void
+test_converted_copies() {
+  const char *T = "converted_copies";
+  Ctx c;
+  if (!create_device(c))
+    return;
+  const UINT kMips = 3;
+  std::vector<uint8_t> pattern(4 * 4 * 16), zeros(pattern.size());
+  for (size_t i = 0; i < pattern.size(); i++)
+    pattern[i] = uint8_t(i * 37 + 11);
+  for (auto &pair : converted_pairs()) {
+    /* 4x4, 2x2 and 1x1 texels or blocks */
+    auto make = [&](bool texels, D3D11_USAGE usage, const std::vector<uint8_t> &bytes, ID3D11Texture2D **out) {
+      const UINT size = texels ? 4 : 4 * pair.block;
+      D3D11_TEXTURE2D_DESC td = {size, size, kMips, 1, texels ? pair.texels : pair.other, {1, 0}, usage, 0, 0, 0};
+      if (usage == D3D11_USAGE_STAGING)
+        td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+      else
+        td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+      D3D11_SUBRESOURCE_DATA init[kMips];
+      for (UINT mip = 0; mip < kMips; mip++)
+        init[mip] = {bytes.data(), (4 >> mip) * pair.bytes, 0};
+      return SUCCEEDED(c.device->CreateTexture2D(&td, init, out));
+    };
+    for (bool from_texels : {true, false}) {
+      for (auto [from, to] : {std::pair(D3D11_USAGE_DEFAULT, D3D11_USAGE_DEFAULT),
+                              std::pair(D3D11_USAGE_STAGING, D3D11_USAGE_DEFAULT),
+                              std::pair(D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING)}) {
+        for (bool whole : {true, false}) {
+          Com<ID3D11Texture2D> src, dst, read;
+          bool right = make(from_texels, from, pattern, &src) && make(!from_texels, to, zeros, &dst) &&
+                       make(!from_texels, D3D11_USAGE_STAGING, zeros, &read);
+          if (right && whole)
+            c.ctx->CopyResource(dst, src);
+          for (UINT mip = 0; right && !whole && mip < kMips; mip++)
+            c.ctx->CopySubresourceRegion(dst, mip, 0, 0, 0, src, mip, nullptr);
+          if (right)
+            c.ctx->CopyResource(read, dst);
+          for (UINT mip = 0; right && mip < kMips; mip++) {
+            const UINT rows = 4 >> mip, length = rows * pair.bytes;
+            D3D11_MAPPED_SUBRESOURCE map = {};
+            if (FAILED(c.ctx->Map(read, mip, D3D11_MAP_READ, 0, &map))) {
+              right = false;
+              break;
+            }
+            for (UINT y = 0; y < rows; y++)
+              right &= !memcmp((uint8_t *)map.pData + y * map.RowPitch, &pattern[y * length], length);
+            c.ctx->Unmap(read, mip);
+          }
+          CHECK(T, right, emit("[INFO] %s: format %u to %u, usage %u to %u, %s", T, from_texels ? pair.texels : pair.other,
+                               from_texels ? pair.other : pair.texels, from, to,
+                               whole ? "CopyResource" : "CopySubresourceRegion"));
+        }
+      }
+    }
+  }
 }
 
 /* Copies between formats that aren't of one family, and of more blocks or
@@ -4018,6 +4110,7 @@ static const IsolatedTest kIsolatedTests[] = {
     {"signature_registers", test_signature_registers},
     {"hull_limits", test_hull_limits},
     {"copy_formats", test_copy_formats},
+    {"converted_copies", test_converted_copies},
     {"context_threads", test_context_threads},
     {"variant_threads", test_variant_threads},
     {"command_list_open_queries", test_command_list_open_queries},

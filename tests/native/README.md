@@ -73,7 +73,8 @@ listed in `kIsolatedTests`; `./d3d11_test --only <name>` runs one.  They cover:
   every stage
 - containers, signatures and programs whose counts, offsets and lengths don't
   fit what they are in
-- programs whose blocks don't pair up, or whose functions call themselves.
+- programs whose blocks don't pair up, or whose functions call themselves, and a
+  geometry shader that loops with nothing to do.
   Those that work are drawn only with `DXMT_TEST_DRAW_BLOCKS=1`: converted
   wrong, one can hang the GPU for the whole Mac
 - children that outlive every other reference to their device, and a device
@@ -88,6 +89,8 @@ listed in `kIsolatedTests`; `./d3d11_test --only <name>` runs one.  They cover:
   factors up to and past D3D11's limits
 - copies between formats of one family and of two, between blocks and texels,
   and of more than the destination has room for
+- copies both ways between every pair of D3D10.1's format conversion table,
+  R32 with R9G9B9E5 and texels with blocks of their size, whole and by level
 - one immediate and one deferred context used from four threads each, with
   `SetMultithreadProtected` never called
 - three deferred contexts that need variants of one shader at once: alone, behind
@@ -96,8 +99,9 @@ listed in `kIsolatedTests`; `./d3d11_test --only <name>` runs one.  They cover:
 - a device released after a thread ended inside `ID3D11Multithread::Enter`
 - staging buffers written, copied and mapped again before the GPU is done
 - a fence wait after a dispatch that had no shader
-- thread groups and group memory up to and past D3D11's limits, and a dispatch
-  whose shader takes more group memory than Metal has, between two that work
+- thread groups and group memory up to and past D3D11's limits, a shader without
+  a group, and a dispatch whose shader takes more group memory than Metal has,
+  between two that work
 
 Shaders are compiled offline with fxc (SM 5.0), or with `D3DCompile` of
 Windows' `d3dcompiler_47.dll`, which fxc uses, and embedded as DXBC
@@ -197,10 +201,12 @@ hands it to one:
   reads 0, through `cbufferLoadLegacy` as DXC emits it, through
   `cbufferLoad` (`cs_crafted_cbuffer_load.ll`), which DXC does not emit, and
   through fxc's DXBC at the thread's row and at constant rows 2 and 40;
-- programs written by hand whose `dx.op` declarations are not DXIL's
-  (`cs_crafted_*.ll`): `createHandle` with its opcode alone,
+- programs written by hand whose `dx.op` declarations or entry points are not
+  DXIL's (`cs_crafted_*.ll`): `createHandle` with its opcode alone,
   `rawBufferStore` with a float index, `rawBufferStore.i32` with an i64
-  value, and `cbufferLoadLegacy.i8`, an overload DXIL does not allow for it;
+  value, `cbufferLoadLegacy.i8`, an overload DXIL does not allow for it, and
+  entry points without a thread group, without a body or with a null
+  signature element;
   the converter refuses each and logs why, and the unchanged one, from
   `cs_raw_sm62`, runs. `dxil_assemble.cpp`, built against DXMT's LLVM,
   prints a container's program (`--dis`) and makes a container of a
@@ -244,7 +250,8 @@ hands it to one:
   signature elements declare four columns and a usage mask of x alone, as
   Mesa's DXIL compiler gives its inputs', while they read and write all four:
   a quad from a vertex buffer, with and without the geometry shader, and a patch
-  through the hull and domain shaders draw the colour their vertices give;
+  through the hull and domain shaders draw the colour their vertices give, and
+  `ps_crafted_vertex_index.ll`, which reads an input by vertex, is refused;
 - CPU descriptor handles as a guest hands them back, on every heap type and
   on CPU-only and shader-visible heaps: a random value and 0, a handle into a
   released heap and into the heap made after it (whose start must differ), a
