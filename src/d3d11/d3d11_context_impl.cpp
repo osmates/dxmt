@@ -1566,6 +1566,8 @@ public:
     auto draw_arguments_offset = PreAllocateArgumentBuffer(sizeof(DXMT_DRAW_ARGUMENTS), 32);
     auto max_object_threadgroups = max_object_threadgroups_;
     EmitOP([=](ArgumentEncodingContext &enc) {
+      if (!enc.inPass(EncoderType::Render))
+        return;
       DXMT_DRAW_ARGUMENTS *draw_argument = enc.getMappedArgumentBuffer<DXMT_DRAW_ARGUMENTS>(draw_arguments_offset);
       draw_argument->StartVertex = StartVertexLocation;
       draw_argument->VertexCount = VertexCountPerInstance;
@@ -1573,11 +1575,13 @@ public:
       draw_argument->StartInstance = StartInstanceLocation;
 
       auto PatchCountPerInstance = VertexCountPerInstance / NumControlPoint;
+      if (!enc.tess_threads_per_patch)
+        return;
       auto PatchPerGroup = 32 / enc.tess_threads_per_patch;
       auto ThreadsPerPatch = enc.tess_threads_per_patch;
       auto PatchPerObjectInstance = (PatchCountPerInstance - 1) / PatchPerGroup + 1;
 
-      if (PatchPerObjectInstance * InstanceCount > max_object_threadgroups) {
+      if ((uint64_t)PatchPerObjectInstance * InstanceCount > max_object_threadgroups) {
         WARN(
             "Omitted mesh draw (TS) because of too many object threadgroups (", PatchPerObjectInstance, "x",
             InstanceCount, ")"
@@ -1606,6 +1610,8 @@ public:
     auto draw_arguments_offset = PreAllocateArgumentBuffer(sizeof(DXMT_DRAW_INDEXED_ARGUMENTS), 32);
     auto max_object_threadgroups = max_object_threadgroups_;
     EmitOP([=](ArgumentEncodingContext &enc) {
+      if (!enc.inPass(EncoderType::Render))
+        return;
       DXMT_DRAW_INDEXED_ARGUMENTS *draw_argument = enc.getMappedArgumentBuffer<DXMT_DRAW_INDEXED_ARGUMENTS>(draw_arguments_offset);
       draw_argument->BaseVertex = BaseVertexLocation;
       draw_argument->IndexCount = IndexCountPerInstance;
@@ -1614,11 +1620,13 @@ public:
       draw_argument->StartInstance = BaseInstance;
 
       auto PatchCountPerInstance = IndexCountPerInstance / NumControlPoint;
+      if (!enc.tess_threads_per_patch)
+        return;
       auto PatchPerGroup = 32 / enc.tess_threads_per_patch;
       auto ThreadsPerPatch = enc.tess_threads_per_patch;
       auto PatchPerObjectInstance = (PatchCountPerInstance - 1) / PatchPerGroup + 1;
 
-      if (PatchPerObjectInstance * InstanceCount > max_object_threadgroups) {
+      if ((uint64_t)PatchPerObjectInstance * InstanceCount > max_object_threadgroups) {
         WARN(
             "Omitted mesh draw (TS) because of too many object threadgroups (", PatchPerObjectInstance, "x",
             InstanceCount, ")"
@@ -1649,6 +1657,8 @@ public:
     auto draw_arguments_offset = PreAllocateArgumentBuffer(sizeof(DXMT_DRAW_ARGUMENTS), 32);
     auto max_object_threadgroups = max_object_threadgroups_;
     EmitOP([=, topo = state_.InputAssembler.Topology](ArgumentEncodingContext &enc) {
+      if (!enc.inPass(EncoderType::Render))
+        return;
       DXMT_DRAW_ARGUMENTS *draw_argument = enc.getMappedArgumentBuffer<DXMT_DRAW_ARGUMENTS>(draw_arguments_offset);
       draw_argument->StartVertex = StartVertexLocation;
       draw_argument->VertexCount = VertexCountPerInstance;
@@ -1658,7 +1668,7 @@ public:
       auto [vertex_per_warp, vertex_increment_per_wrap] = get_gs_vertex_count(topo);
       auto warp_count = (VertexCountPerInstance - 1) / vertex_increment_per_wrap + 1;
 
-      if (warp_count * InstanceCount > max_object_threadgroups) {
+      if ((uint64_t)warp_count * InstanceCount > max_object_threadgroups) {
         WARN("Omitted mesh draw (GS) because of too many object threadgroups(", warp_count, "x", InstanceCount, ")");
         return;
       }
@@ -1683,6 +1693,8 @@ public:
     auto draw_arguments_offset = PreAllocateArgumentBuffer(sizeof(DXMT_DRAW_INDEXED_ARGUMENTS), 32);
     auto max_object_threadgroups = max_object_threadgroups_;
     EmitOP([=, topo = state_.InputAssembler.Topology](ArgumentEncodingContext &enc) {
+      if (!enc.inPass(EncoderType::Render))
+        return;
       DXMT_DRAW_INDEXED_ARGUMENTS *draw_argument = enc.getMappedArgumentBuffer<DXMT_DRAW_INDEXED_ARGUMENTS>(draw_arguments_offset);
       draw_argument->BaseVertex = BaseVertexLocation;
       draw_argument->IndexCount = IndexCountPerInstance;
@@ -1694,7 +1706,7 @@ public:
       auto [vertex_per_warp, vertex_increment_per_wrap] = get_gs_vertex_count(topo);
       auto warp_count = (IndexCountPerInstance - 1) / vertex_increment_per_wrap + 1;
 
-      if (warp_count * InstanceCount > max_object_threadgroups) {
+      if ((uint64_t)warp_count * InstanceCount > max_object_threadgroups) {
         WARN("Omitted mesh draw (GS) because of too many object threadgroups(", warp_count, "x", InstanceCount, ")");
         return;
       }
@@ -1869,6 +1881,8 @@ public:
         );
         auto dispatch_arg = enc.allocateTempBuffer1(sizeof(DXMT_DISPATCH_ARGUMENTS), 4);
 
+        if (!enc.tess_threads_per_patch)
+          return;
         auto PatchPerGroup = 32 / enc.tess_threads_per_patch;
         auto ThreadsPerPatch = enc.tess_threads_per_patch;
   
@@ -1906,6 +1920,8 @@ public:
         );
         auto dispatch_arg = enc.allocateTempBuffer1(sizeof(DXMT_DISPATCH_ARGUMENTS), 4);
 
+        if (!enc.tess_threads_per_patch)
+          return;
         auto PatchPerGroup = 32 / enc.tess_threads_per_patch;
         auto ThreadsPerPatch = enc.tess_threads_per_patch;
         auto [index_buffer, index_sub_offset] = enc.currentIndexBuffer();
@@ -3391,7 +3407,8 @@ public:
   uint64_t *allocated_encoder_argbuf_size_ = nullptr;
 
   uint64_t PreAllocateArgumentBuffer(size_t size, size_t alignment) {
-    assert(allocated_encoder_argbuf_size_ && "otherwise invalid call");
+    if (!allocated_encoder_argbuf_size_)
+      return 0;
     std::size_t adjustment = align_forward_adjustment((void *)*allocated_encoder_argbuf_size_, alignment);
     auto aligned = *allocated_encoder_argbuf_size_ + adjustment;
     *allocated_encoder_argbuf_size_ = aligned + size;
@@ -5469,6 +5486,7 @@ public:
                ArgumentEncodingContext &enc) {
       MTL_COMPILED_COMPUTE_PIPELINE ComputePipeline;
       pso->GetPipeline(&ComputePipeline); // may block
+      enc.setComputePipelineInvalid(!ComputePipeline.PipelineState);
       if (!ComputePipeline.PipelineState) {
         return;
       }

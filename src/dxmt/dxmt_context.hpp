@@ -228,6 +228,8 @@ struct ComputeEncoderData : EncoderData {
   WMT::Buffer allocated_argbuf;
   uint64_t allocated_argbuf_offset;
   void *allocated_argbuf_mapping;
+  // As for a render encoder: dispatches go to scratch until a valid pipeline is bound.
+  bool pipeline_invalid = 0;
 };
 
 struct BlitEncoderData : EncoderData {
@@ -625,24 +627,38 @@ public:
           std::is_same<cmd_struct, wmtcmd_render_dxmt_tessellation_mesh_draw_indexed_indirect>>;
 
   template <typename cmd_struct>
+  static constexpr bool is_compute_dispatch_command =
+      std::disjunction_v<
+          std::is_same<cmd_struct, wmtcmd_compute_dispatch>, std::is_same<cmd_struct, wmtcmd_compute_dispatch_indirect>>;
+
+  bool
+  inPass(EncoderType type) const {
+    return encoder_current && encoder_current->type == type;
+  }
+
+  /* Without an encoder the command goes to scratch: allocated but never
+   * linked into a command list, so the caller can fill it in harmlessly. */
+  template <typename cmd_struct, typename Encoder>
+  cmd_struct &
+  appendCommand(Encoder *encoder) {
+    auto storage = (cmd_struct *)allocate_cpu_heap(sizeof(cmd_struct), 16);
+    storage->next.set(nullptr);
+    if (encoder) {
+      encoder->cmd_tail->next.set(storage);
+      encoder->cmd_tail = (wmtcmd_base *)storage;
+    }
+    return *storage;
+  }
+
+  template <typename cmd_struct>
   cmd_struct &
   encodeRenderCommand() {
-    assert(encoder_current->type == EncoderType::Render);
-    auto encoder = static_cast<RenderEncoderData *>(encoder_current);
+    auto encoder = inPass(EncoderType::Render) ? static_cast<RenderEncoderData *>(encoder_current) : nullptr;
     if constexpr (is_render_draw_command<cmd_struct>) {
-      if (encoder->pipeline_invalid) {
-        /* Divert to scratch: allocated but never linked into the
-         * command list, so the caller can fill it in harmlessly. */
-        auto scratch = (cmd_struct *)allocate_cpu_heap(sizeof(cmd_struct), 16);
-        scratch->next.set(nullptr);
-        return *scratch;
-      }
+      if (encoder && encoder->pipeline_invalid)
+        encoder = nullptr;
     }
-    auto storage = (cmd_struct *)allocate_cpu_heap(sizeof(cmd_struct), 16);
-    encoder->cmd_tail->next.set(storage);
-    encoder->cmd_tail = (wmtcmd_base *)storage;
-    storage->next.set(nullptr);
-    return *storage;
+    return appendCommand<cmd_struct>(encoder);
   }
 
   void
@@ -650,7 +666,8 @@ public:
       WMT::Buffer draw_args, uint64_t draw_args_resource_id, uint32_t draw_args_offset, uint32_t vertex_count_per_warp,
       WMT::Buffer dispatch_args, uint64_t dispatch_args_resource_id, uint32_t write_offset, uint64_t max_object_threadgroups
   ) {
-    assert(encoder_current->type == EncoderType::Render);
+    if (!inPass(EncoderType::Render))
+      return;
     auto data = static_cast<RenderEncoderData *>(encoder_current);
     data->gs_arg_marshal_tasks.push_back(
         {draw_args, draw_args_resource_id + draw_args_offset, max_object_threadgroups, dispatch_args,
@@ -664,7 +681,8 @@ public:
       uint32_t patch_per_group, WMT::Buffer dispatch_args, uint64_t dispatch_args_resource_id, uint32_t write_offset,
       uint64_t max_object_threadgroups
   ) {
-    assert(encoder_current->type == EncoderType::Render);
+    if (!inPass(EncoderType::Render))
+      return;
     auto data = static_cast<RenderEncoderData *>(encoder_current);
     data->ts_arg_marshal_tasks.push_back(
         {draw_args, draw_args_resource_id + draw_args_offset, max_object_threadgroups, dispatch_args,
@@ -675,25 +693,20 @@ public:
   template <typename cmd_struct>
   cmd_struct &
   encodeComputeCommand() {
-    assert(encoder_current->type == EncoderType::Compute);
-    auto encoder = static_cast<ComputeEncoderData *>(encoder_current);
-    auto storage = (cmd_struct *)allocate_cpu_heap(sizeof(cmd_struct), 16);
-    encoder->cmd_tail->next.set(storage);
-    encoder->cmd_tail = (wmtcmd_base *)storage;
-    storage->next.set(nullptr);
-    return *storage;
+    auto encoder = inPass(EncoderType::Compute) ? static_cast<ComputeEncoderData *>(encoder_current) : nullptr;
+    if constexpr (is_compute_dispatch_command<cmd_struct>) {
+      if (encoder && encoder->pipeline_invalid)
+        encoder = nullptr;
+    }
+    return appendCommand<cmd_struct>(encoder);
   }
 
   template <typename cmd_struct>
   cmd_struct &
   encodeBlitCommand() {
-    assert(encoder_current->type == EncoderType::Blit);
-    auto encoder = static_cast<BlitEncoderData *>(encoder_current);
-    auto storage = (cmd_struct *)allocate_cpu_heap(sizeof(cmd_struct), 16);
-    encoder->cmd_tail->next.set(storage);
-    encoder->cmd_tail = (wmtcmd_base *)storage;
-    storage->next.set(nullptr);
-    return *storage;
+    return appendCommand<cmd_struct>(
+        inPass(EncoderType::Blit) ? static_cast<BlitEncoderData *>(encoder_current) : nullptr
+    );
   }
 
   template <typename T>
@@ -734,27 +747,32 @@ public:
 
   void endPass();
 
-  constexpr EncoderData *
+  // Outside a pass, and outside a render pass, these give an encoder no command list holds.
+  EncoderData *
   currentEncoder() {
-    assert(encoder_current);
-    return encoder_current;
+    return encoder_current ? encoder_current : &no_encoder_;
   }
 
-  constexpr uint64_t
+  uint64_t
   currentEncoderId() {
-    assert(encoder_current);
-    return encoder_current->id;
+    return currentEncoder()->id;
   }
 
-  constexpr RenderEncoderData *
+  RenderEncoderData *
   currentRenderEncoder() {
-    assert(encoder_current && encoder_current->type == EncoderType::Render);
-    return static_cast<RenderEncoderData *>(encoder_current);
+    return inPass(EncoderType::Render) ? static_cast<RenderEncoderData *>(encoder_current) : &no_encoder_;
+  }
+
+  void
+  setComputePipelineInvalid(bool invalid) {
+    if (inPass(EncoderType::Compute))
+      static_cast<ComputeEncoderData *>(encoder_current)->pipeline_invalid = invalid;
   }
 
   void *
   allocate_cpu_heap(size_t size, size_t alignment) {
-    assert(size < kEncodingContextCPUHeapSize);
+    if (unlikely(size >= kEncodingContextCPUHeapSize))
+      return cpu_large_buffers_.emplace_back(std::make_unique<char[]>(size)).get();
     for (;;) {
       std::size_t adjustment = align_forward_adjustment((void *)cpu_buffer_offset_, alignment);
       auto aligned = cpu_buffer_offset_ + adjustment;
@@ -782,7 +800,7 @@ public:
           (char *)static_cast<ComputeEncoderData *>(encoder_current)->allocated_argbuf_mapping + offset
       );
     return reinterpret_cast<T *>(
-        (char *)static_cast<RenderEncoderData *>(encoder_current)->allocated_argbuf_mapping + offset
+        (char *)currentRenderEncoder()->allocated_argbuf_mapping + offset
     );
   }
 
@@ -791,7 +809,7 @@ public:
   getFinalArgumentBufferOffset(size_t offset) {
     if constexpr (ComputeCommandEncoder)
       return static_cast<ComputeEncoderData *>(encoder_current)->allocated_argbuf_offset + offset;
-    return static_cast<RenderEncoderData *>(encoder_current)->allocated_argbuf_offset + offset;
+    return currentRenderEncoder()->allocated_argbuf_offset + offset;
   }
 
   template <bool ComputeCommandEncoder = false>
@@ -799,7 +817,7 @@ public:
   getFinalArgumentBuffer() {
     if constexpr (ComputeCommandEncoder)
       return static_cast<ComputeEncoderData *>(encoder_current)->allocated_argbuf;
-    return static_cast<RenderEncoderData *>(encoder_current)->allocated_argbuf;
+    return currentRenderEncoder()->allocated_argbuf;
   }
 
   std::pair<WMT::Buffer , size_t> allocateTempBuffer(size_t size, size_t alignment);
@@ -826,8 +844,8 @@ public:
   }
   void
   popDeferredVisibilityQueries() {
-    assert(!deferred_visibility_query_stack_.empty());
-    deferred_visibility_query_stack_.pop_back();
+    if (!deferred_visibility_query_stack_.empty())
+      deferred_visibility_query_stack_.pop_back();
   }
   Rc<VisibilityResultQuery>
   currentDeferredVisibilityQuery(uint32_t query_id) {
@@ -918,6 +936,7 @@ private:
   EncoderData encoder_head = {EncoderType::Null, nullptr, ~0ull};
   EncoderData *encoder_last = &encoder_head;
   EncoderData *encoder_current = nullptr;
+  RenderEncoderData no_encoder_ = {};
   unsigned encoder_count_ = 0;
   
   uint64_t encoder_id_ = kParityLane; // actually important to not start from 0
@@ -947,6 +966,7 @@ private:
     }
   };
   std::vector<chunk> cpu_buffer_chunks_;
+  std::vector<std::unique_ptr<char[]>> cpu_large_buffers_;
   uint32_t current_buffer_chunk_ = 0;
   void *cpu_buffer_;
   uint64_t cpu_buffer_offset_;
@@ -1015,6 +1035,8 @@ ArgumentEncodingContext::bindOutputTexture<PipelineStage::Pixel>(
 template <PipelineStage stage>
 inline void
 ArgumentEncodingContext::track(GenericAccessTracker &tracker, int flags) {
+  if (!inPass(EncoderType::Render))
+    return;
   auto current_encoder = currentRenderEncoder();
   auto id = current_encoder->encoder_id_vertex;
   EncoderBarrierState &barrier_state = current_encoder->barrier_state;
@@ -1029,6 +1051,8 @@ ArgumentEncodingContext::track(GenericAccessTracker &tracker, int flags) {
 template <>
 inline void
 ArgumentEncodingContext::track<PipelineStage::Compute>(GenericAccessTracker &tracker, int flags) {
+  if (!encoder_current)
+    return;
   auto current_encoder = currentEncoder();
   EncoderBarrierState &barrier_state = current_encoder->barrier_state;
   if (flags & ResourceAccess::Write)
@@ -1042,6 +1066,8 @@ ArgumentEncodingContext::track<PipelineStage::Compute>(GenericAccessTracker &tra
 template <>
 inline void
 ArgumentEncodingContext::track<PipelineStage::Pixel>(GenericAccessTracker &tracker, int flags) {
+  if (!inPass(EncoderType::Render))
+    return;
   auto current_encoder = currentRenderEncoder();
   EncoderBarrierState &barrier_state = current_encoder->barrier_state;
   if (flags & ResourceAccess::Write)

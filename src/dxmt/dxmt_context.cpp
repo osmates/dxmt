@@ -85,6 +85,8 @@ ArgumentEncodingContext::encodeVertexBuffers(uint32_t slot_mask, uint64_t offset
     uint32_t stride;
     uint32_t length;
   };
+  if (!slot_mask || !inPass(EncoderType::Render))
+    return;
   uint32_t max_slot = 32 - __builtin_clz(slot_mask);
 
   VERTEX_BUFFER_ENTRY *entries = getMappedArgumentBuffer<VERTEX_BUFFER_ENTRY>(offset);
@@ -127,6 +129,8 @@ struct SO_BUFFER_ENTRY {
 template <>
 void
 ArgumentEncodingContext::encodeStreamOutputBuffers<PipelineKind::Ordinary>(uint64_t offset) {
+  if (!inPass(EncoderType::Render))
+    return;
 
   SO_BUFFER_ENTRY *entries = getMappedArgumentBuffer<SO_BUFFER_ENTRY>(offset);
 
@@ -208,6 +212,8 @@ template void ArgumentEncodingContext::encodeConstantBuffers<PipelineStage::Pixe
 template <PipelineStage stage, PipelineKind kind>
 void
 ArgumentEncodingContext::encodeConstantBuffers(const MTL_SHADER_REFLECTION *reflection, const MTL_SM50_SHADER_ARGUMENT * constant_buffers, uint64_t offset) {
+  if (!inPass(stage == PipelineStage::Compute ? EncoderType::Compute : EncoderType::Render))
+    return;
   uint64_t *encoded_buffer = getMappedArgumentBuffer<uint64_t, stage == PipelineStage::Compute>(offset);
 
   for (unsigned i = 0; i < reflection->NumConstantBuffers; i++) {
@@ -307,6 +313,8 @@ ArgumentEncodingContext::encodeShaderResources(
     const MTL_SHADER_REFLECTION *reflection, const MTL_SM50_SHADER_ARGUMENT *arguments, uint64_t offset
 ) {
   auto BindingCount = reflection->NumArguments;
+  if (!inPass(stage == PipelineStage::Compute ? EncoderType::Compute : EncoderType::Render))
+    return;
   uint64_t *encoded_buffer = getMappedArgumentBuffer<uint64_t, stage == PipelineStage::Compute>(offset);
 
   auto &UAVBindingSet = stage == PipelineStage::Compute ? cs_uav_ : om_uav_;
@@ -480,7 +488,7 @@ ArgumentEncodingContext::retainAllocation(Allocation* allocation) {
 
 void
 ArgumentEncodingContext::clearColor(Rc<Texture> &&texture, uint64_t viewId, unsigned arrayLength, WMTClearColor color) {
-  assert(!encoder_current);
+  endPass();
   auto encoder_info = allocate<ClearEncoderData>();
   encoder_info->type = EncoderType::Clear;
   encoder_info->id = nextEncoderId();
@@ -505,7 +513,7 @@ void
 ArgumentEncodingContext::clearDepthStencil(
     Rc<Texture> &&texture, uint64_t viewId, unsigned arrayLength, unsigned flag, float depth, uint8_t stencil
 ) {
-  assert(!encoder_current);
+  endPass();
   auto encoder_info = allocate<ClearEncoderData>();
   encoder_info->type = EncoderType::Clear;
   encoder_info->id = nextEncoderId();
@@ -529,7 +537,7 @@ void
 ArgumentEncodingContext::resolveTexture(
     Rc<Texture> &&src, TextureViewKey src_view, Rc<Texture> &&dst, TextureViewKey dst_view
 ) {
-  assert(!encoder_current);
+  endPass();
   auto encoder_info = allocate<ResolveEncoderData>();
   encoder_info->type = EncoderType::Resolve;
   encoder_info->id = nextEncoderId();
@@ -545,7 +553,7 @@ ArgumentEncodingContext::resolveTexture(
 
 void
 ArgumentEncodingContext::present(Rc<Texture> &texture, Rc<Presenter> &presenter, double after, DXMTPresentMetadata metadata) {
-  assert(!encoder_current);
+  endPass();
   auto encoder_info = allocate<PresentData>();
   encoder_info->type = EncoderType::Present;
   encoder_info->id = nextEncoderId();
@@ -562,7 +570,7 @@ ArgumentEncodingContext::present(Rc<Texture> &texture, Rc<Presenter> &presenter,
 
 void
 ArgumentEncodingContext::upscale(Rc<Texture> &texture, Rc<Texture> &upscaled, Rc<SpatialScaler> &scaler) {
-  assert(!encoder_current);
+  endPass();
   auto encoder_info = allocate<SpatialUpscaleData>();
   encoder_info->type = EncoderType::SpatialUpscale;
   encoder_info->id = nextEncoderId();
@@ -581,7 +589,7 @@ ArgumentEncodingContext::upscaleTemporal(
     Rc<Texture> &input, Rc<Texture> &output, Rc<Texture> &depth, Rc<Texture> &motion_vector, TextureViewKey mvViewId,
     Rc<Texture> &exposure, Rc<TemporalScaler> &scaler, const WMTFXTemporalScalerProps &props
 ) {
-  assert(!encoder_current);
+  endPass();
   auto encoder_info = allocate<TemporalUpscaleData>();
   encoder_info->type = EncoderType::TemporalUpscale;
   encoder_info->id = nextEncoderId();
@@ -603,7 +611,7 @@ ArgumentEncodingContext::upscaleTemporal(
 
 void
 ArgumentEncodingContext::signalEvent(uint64_t value) {
-  assert(!encoder_current);
+  endPass();
   auto encoder_info = allocate<SignalEventData>();
   encoder_info->type = EncoderType::SignalEvent;
   encoder_info->id = ~0ull;
@@ -616,7 +624,7 @@ ArgumentEncodingContext::signalEvent(uint64_t value) {
 
 void
 ArgumentEncodingContext::signalEvent(WMT::Reference<WMT::Event> &&event, uint64_t value) {
-  assert(!encoder_current);
+  endPass();
   auto encoder_info = allocate<SignalEventData>();
   encoder_info->type = EncoderType::SignalEvent;
   encoder_info->id = ~0ull;
@@ -629,7 +637,7 @@ ArgumentEncodingContext::signalEvent(WMT::Reference<WMT::Event> &&event, uint64_
 
 void
 ArgumentEncodingContext::waitEvent(WMT::Reference<WMT::Event> &&event, uint64_t value) {
-  assert(!encoder_current);
+  endPass();
   auto encoder_info = allocate<WaitForEventData>();
   encoder_info->type = EncoderType::WaitForEvent;
   encoder_info->id = ~0ull;
@@ -644,7 +652,7 @@ RenderEncoderData *
 ArgumentEncodingContext::startRenderPass(
     uint8_t dsv_planar_flags, uint8_t dsv_readonly_flags, uint8_t render_target_count, uint64_t encoder_argbuf_size
 ) {
-  assert(!encoder_current);
+  endPass();
   auto encoder_info = allocate<RenderEncoderData>();
   encoder_info->type = EncoderType::Render;
   encoder_info->encoder_id_vertex = nextEncoderId();
@@ -674,7 +682,7 @@ ArgumentEncodingContext::startRenderPass(
 
 EncoderData *
 ArgumentEncodingContext::startComputePass(uint64_t encoder_argbuf_size) {
-  assert(!encoder_current);
+  endPass();
   auto encoder_info = allocate<ComputeEncoderData>();
   encoder_info->type = EncoderType::Compute;
   encoder_info->id = nextEncoderId();
@@ -696,7 +704,7 @@ ArgumentEncodingContext::startComputePass(uint64_t encoder_argbuf_size) {
 
 EncoderData *
 ArgumentEncodingContext::startBlitPass() {
-  assert(!encoder_current);
+  endPass();
   auto encoder_info = allocate<BlitEncoderData>();
   encoder_info->type = EncoderType::Blit;
   encoder_info->id = nextEncoderId();
@@ -714,7 +722,8 @@ ArgumentEncodingContext::startBlitPass() {
 
 void
 ArgumentEncodingContext::endPass() {
-  assert(encoder_current);
+  if (!encoder_current)
+    return;
   encoder_last->next = encoder_current;
   encoder_last = encoder_current;
 
@@ -767,11 +776,13 @@ ArgumentEncodingContext::beginVisibilityResultQuery(Rc<VisibilityResultQuery> &&
 void
 ArgumentEncodingContext::endVisibilityResultQuery(Rc<VisibilityResultQuery> &&query) {
   query->end(seq_id_, vro_state_.getNextReadOffset());
-  assert(active_visibility_query_count_);
-  active_visibility_query_count_--;
+  if (active_visibility_query_count_)
+    active_visibility_query_count_--;
 }
 void
 ArgumentEncodingContext::bumpVisibilityResultOffset() {
+  if (!inPass(EncoderType::Render))
+    return;
   auto render_encoder = currentRenderEncoder();
   render_encoder->use_visibility_result = render_encoder->use_visibility_result || bool(active_visibility_query_count_);
 
@@ -796,7 +807,7 @@ ArgumentEncodingContext::currentFrameStatistics() {
 
 void
 ArgumentEncodingContext::sampleTimestamp(Rc<TimestampQuery> &&query) {
-  assert(!encoder_current);
+  endPass();
   if (encoder_last && encoder_last->type == EncoderType::SampleTimestamp) {
     timestamp_state_.coalesceQuery(query.ptr());
     static_cast<SampleTimestampData *>(encoder_last)->queries.push_back(std::move(query));
@@ -815,8 +826,8 @@ ArgumentEncodingContext::sampleTimestamp(Rc<TimestampQuery> &&query) {
 
 void
 ArgumentEncodingContext::resolveComputePassBarrier() {
-  assert(encoder_current);
-  assert(encoder_current->type == EncoderType::Compute);
+  if (!inPass(EncoderType::Compute))
+    return;
   auto &barrier_state = encoder_current->barrier_state;
   if (barrier_state.barrierSet & ~intrapass_barrier_control_bits_) {
     auto &cmd = encodeComputeCommand<wmtcmd_compute_memory_barrier>();
@@ -828,8 +839,8 @@ ArgumentEncodingContext::resolveComputePassBarrier() {
 
 void
 ArgumentEncodingContext::resolveRenderPassBarrier() {
-  assert(encoder_current);
-  assert(encoder_current->type == EncoderType::Render);
+  if (!inPass(EncoderType::Render))
+    return;
   auto &barrier_state = encoder_current->barrier_state;
   if (barrier_state.barrierPreRasterAfterFragmentSet & ~intrapass_barrier_control_bits_) {
     // TODO(barrier): encoder split
@@ -866,6 +877,7 @@ ArgumentEncodingContext::resolveRenderPassBarrier() {
 void
 ArgumentEncodingContext::$$setEncodingContext(uint64_t seq_id, uint64_t frame_id) {
   current_buffer_chunk_ = 0;
+  cpu_large_buffers_.clear();
   cpu_buffer_ = cpu_buffer_chunks_[current_buffer_chunk_].ptr;
   cpu_buffer_offset_ = 0;
   seq_id_ = seq_id;
@@ -876,7 +888,7 @@ constexpr unsigned kEncoderOptimizerThreshold = 64;
 
 QueryReadbacks
 ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId, uint64_t event_seq_id) {
-  assert(!encoder_current);
+  endPass();
 
   unsigned encoder_count = encoder_count_;
   unsigned encoder_index = 0;
@@ -1731,7 +1743,7 @@ void
 SimpleCommandContext<ArgumentEncodingContext>::setColorAttachment(
     uint32_t index, const Rc<Texture> &texture, uint64_t viewId, uint32_t depth_plane
 ) {
-  auto encoder = static_cast<RenderEncoderData *>(ctx.encoder_current);
+  auto encoder = ctx.currentRenderEncoder();
 
   encoder->colors[index].attachment = ctx.access<PipelineStage::Pixel>(texture, viewId, ResourceAccess::Write);
   encoder->colors[index].depth_plane = depth_plane;
@@ -1751,7 +1763,7 @@ void
 SimpleCommandContext<ArgumentEncodingContext>::setDepthStencilAttachment(
     const Rc<Texture> &texture, uint64_t viewId, uint32_t dsv_flag
 ) {
-  auto encoder = static_cast<RenderEncoderData *>(ctx.encoder_current);
+  auto encoder = ctx.currentRenderEncoder();
   if (dsv_flag & 1) {
     encoder->depth.attachment = ctx.access<PipelineStage::Pixel>(texture, viewId, ResourceAccess::Write);
     encoder->depth.load_action = WMTLoadActionLoad;
