@@ -1385,7 +1385,13 @@ Converter::EmitBufferStore(CallInst &Call) {
     auto Component = Get(Call.getArgOperand(4 + i));
     if (!Component)
       return Component.takeError();
-    Value *Word = BitcastIfNeeded(*Component, ir.getInt32Ty());
+    Value *Word = *Component;
+    // A 16-bit value here has minimum precision, which takes 32 bits in memory. The program doesn't tell its sign.
+    if (Word->getType()->isHalfTy())
+      Word = air.CreateConvertToFloat(Word);
+    else if (Word->getType()->isIntegerTy(16))
+      Word = ir.CreateSExt(Word, ir.getInt32Ty());
+    Word = BitcastIfNeeded(Word, ir.getInt32Ty());
     auto *Ptr = CreateGEPInt32WithBoundCheck(*Buffer, ir.CreateAdd(Base, ir.getInt32(i)));
     if (Coherent)
       air.CreateDeviceCoherentStore(Word, Ptr);
