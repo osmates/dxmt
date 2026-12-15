@@ -99,6 +99,8 @@ public:
     return *this;
   };
 
+  size_t size_bytes() const { return size; }
+
   template <typename T> void push_back(const T &value) {
     static_assert((std::is_same_v<T, Types> || ...), "invalid type");
     size_t offset = size;

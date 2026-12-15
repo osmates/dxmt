@@ -1,8 +1,10 @@
 #include "DXBCParser/ShaderBinary.h"
 #include "dxbc_converter.hpp"
 #include "dxbc_instructions.hpp"
+#include <deque>
 #include <memory>
 #include <stack>
+#include <unordered_set>
 
 using namespace microsoft;
 using namespace dxmt::shader::common;
@@ -63,6 +65,99 @@ to_shader_scaler_type(microsoft::D3D10_SB_RESOURCE_RETURN_TYPE type) {
   return ScalerDataType::Float;
 };
 
+// What copying functions into their callers may add, in bytes.
+constexpr size_t kMaxInlinedSize = 16 << 20;
+// D3D11 allows calls to nest this deep, and none to reach themselves.
+constexpr int kMaxCallDepth = 32;
+
+using FunctionEntries = std::map<uint32_t, BasicBlock *>;
+
+static bool
+calls_end(const FunctionEntries &entries, uint32_t func_id, int depth, std::unordered_map<uint32_t, bool> &ends) {
+  auto entry = entries.find(func_id);
+  if (entry == entries.end() || depth > kMaxCallDepth)
+    return false;
+  if (auto [known, first] = ends.insert({func_id, false}); !first)
+    return known->second;
+
+  std::unordered_set<BasicBlock *> visited;
+  std::stack<BasicBlock *> to_visit;
+  std::unordered_set<uint32_t> callees;
+  auto visit = [&](BasicBlock *block) {
+    if (visited.insert(block).second)
+      to_visit.push(block);
+  };
+  visit(entry->second);
+  while (!to_visit.empty()) {
+    auto block = to_visit.top();
+    to_visit.pop();
+    std::visit(
+        patterns{
+            [](BasicBlockUndefined &) {},
+            [](BasicBlockReturn &) {},
+            [&](BasicBlockUnconditionalBranch &uncond) { visit(uncond.target); },
+            [&](BasicBlockConditionalBranch &cond) {
+              visit(cond.true_branch);
+              visit(cond.false_branch);
+            },
+            [&](BasicBlockSwitch &swc) {
+              visit(swc.case_default);
+              for (auto &[_, case_block] : swc.cases)
+                visit(case_block);
+            },
+            [&](BasicBlockInstanceBarrier &instance) {
+              visit(instance.active);
+              visit(instance.sync);
+            },
+            [&](BasicBlockCall &call) {
+              callees.insert(call.func_id);
+              visit(call.return_point);
+            },
+        },
+        block->target
+    );
+  }
+  for (auto callee : callees) {
+    if (!calls_end(entries, callee, depth + 1, ends))
+      return false;
+  }
+  return ends[func_id] = true;
+}
+
+// The converter keeps an array for each of these, and only for the declared ones.
+static bool
+uses_declared_registers(const D3D10ShaderBinary::CInstruction &Inst, const ShaderInfo &shader_info, uint32_t phase) {
+  auto &indexable_temps = phase == ~0u ? shader_info.indexableTempRegisterCounts
+                                       : shader_info.phases[phase].indexableTempRegisterCounts;
+  for (unsigned i = 0; i < Inst.NumOperands(); i++) {
+    auto &O = Inst.Operand(i);
+    switch (O.OperandType()) {
+    case D3D10_SB_OPERAND_TYPE_INDEXABLE_TEMP:
+      if (!indexable_temps.contains(O.RegIndex(0)))
+        return false;
+      break;
+    case D3D11_SB_OPERAND_TYPE_THREAD_GROUP_SHARED_MEMORY:
+      if (!shader_info.tgsmMap.contains(O.RegIndex(0)))
+        return false;
+      break;
+    case D3D10_SB_OPERAND_TYPE_IMMEDIATE_CONSTANT_BUFFER:
+      if (shader_info.immConstantBufferData.empty())
+        return false;
+      break;
+    default:
+      break;
+    }
+    for (unsigned dim = 0; dim < O.OperandIndexDimension(); dim++) {
+      auto type = O.OperandIndexType(dim);
+      if ((type == D3D10_SB_OPERAND_INDEX_RELATIVE || type == D3D10_SB_OPERAND_INDEX_IMMEDIATE32_PLUS_RELATIVE) &&
+          O.OperandIndex(dim)->m_RelRegType == D3D10_SB_OPERAND_TYPE_INDEXABLE_TEMP &&
+          !indexable_temps.contains(O.OperandIndex(dim)->m_RelIndex))
+        return false;
+    }
+  }
+  return true;
+}
+
 // Returns no blocks for a malformed program.
 std::vector<std::unique_ptr<BasicBlock>>
 read_control_flow(
@@ -73,9 +168,11 @@ read_control_flow(
 
   std::vector<std::unique_ptr<BasicBlock>> all_bb;
 
-  std::map<uint32_t, BasicBlock *> func_entries;
+  FunctionEntries func_entries;
 
-  BasicBlock bb_void("voidbb");
+  // What follows a jump is never reached. Each such stretch has its own block, as a switch or call in one is kept by block.
+  std::deque<BasicBlock> dead_bbs;
+  auto dead_bb = [&]() -> BasicBlock * { return &dead_bbs.emplace_back("voidbb"); };
 
   auto fresh_bb = [&](const char *name) -> BasicBlock * {
     all_bb.push_back(std::make_unique<BasicBlock>(name));
@@ -87,11 +184,17 @@ read_control_flow(
   std::stack<BasicBlock *> bb_endif;
   std::stack<BasicBlock *> bb_continue_target;
   std::stack<BasicBlock *> bb_break_target;
-  std::stack<BasicBlockSwitch *> switch_ctx;
-  std::stack<BasicBlockInstanceBarrier *> instance_ctx;
+  std::stack<BasicBlock *> switch_ctx;
+  std::stack<BasicBlock *> instance_ctx;
+  auto current_switch = [&]() {
+    return switch_ctx.empty() ? nullptr : std::get_if<BasicBlockSwitch>(&switch_ctx.top()->target);
+  };
+  auto current_instance = [&]() {
+    return instance_ctx.empty() ? nullptr : std::get_if<BasicBlockInstanceBarrier>(&instance_ctx.top()->target);
+  };
 
   BasicBlock *func_return_point = nullptr;
-  std::vector<std::pair<BasicBlock *, BasicBlockCall *>> call_targets;
+  std::vector<BasicBlock *> call_targets;
 
   bb_current = fresh_bb("entrybb");
 
@@ -109,6 +212,8 @@ read_control_flow(
     Parser.ParseInstruction(&Inst);
     if (Parser.Malformed())
       return {};
+    if (Inst.m_OpClass != D3D10ShaderBinary::D3D10_SB_DCL_OP && !uses_declared_registers(Inst, shader_info, phase))
+      return {};
 
     switch (Inst.OpCode()) {
 
@@ -121,6 +226,8 @@ read_control_flow(
       break;
     }
     case D3D10_SB_OPCODE_ELSE: {
+      if (bb_endif.empty())
+        return {};
       auto end_if = fresh_bb("end_if");
 
       bb_current->target = BasicBlockUnconditionalBranch{end_if};
@@ -132,6 +239,8 @@ read_control_flow(
       break;
     }
     case D3D10_SB_OPCODE_ENDIF: {
+      if (bb_endif.empty())
+        return {};
       bb_current->target = BasicBlockUnconditionalBranch{bb_endif.top()};
       bb_current = bb_endif.top();
       bb_endif.pop();
@@ -149,6 +258,8 @@ read_control_flow(
       break;
     }
     case D3D10_SB_OPCODE_ENDLOOP: {
+      if (bb_continue_target.empty() || bb_break_target.empty())
+        return {};
       bb_current->target = BasicBlockUnconditionalBranch{bb_continue_target.top()};
       bb_current = bb_break_target.top();
       bb_continue_target.pop();
@@ -156,16 +267,22 @@ read_control_flow(
       break;
     }
     case D3D10_SB_OPCODE_BREAK: {
+      if (bb_break_target.empty())
+        return {};
       bb_current->target = BasicBlockUnconditionalBranch{bb_break_target.top()};
-      bb_current = &bb_void;
+      bb_current = dead_bb();
       break;
     }
     case D3D10_SB_OPCODE_CONTINUE: {
+      if (bb_continue_target.empty())
+        return {};
       bb_current->target = BasicBlockUnconditionalBranch{bb_continue_target.top()};
-      bb_current = &bb_void;
+      bb_current = dead_bb();
       break;
     }
     case D3D10_SB_OPCODE_BREAKC: {
+      if (bb_break_target.empty())
+        return {};
       auto after_breakc = fresh_bb("after_breakc");
       bb_current->target =
           BasicBlockConditionalBranch{readCondition(Inst, 0, phase), bb_break_target.top(), after_breakc};
@@ -173,6 +290,8 @@ read_control_flow(
       break;
     }
     case D3D10_SB_OPCODE_CONTINUEC: {
+      if (bb_continue_target.empty())
+        return {};
       auto after_continuec = fresh_bb("after_continuec");
       bb_current->target =
           BasicBlockConditionalBranch{readCondition(Inst, 0, phase), bb_continue_target.top(), after_continuec};
@@ -185,32 +304,40 @@ read_control_flow(
 
       bb_current->target =
           BasicBlockSwitch{readSrcOperand(Inst.Operand(0), phase, OperandDataType::Integer), {}, end_switch};
-      switch_ctx.push(&std::get<BasicBlockSwitch>(bb_current->target));
-      bb_current = &bb_void;
+      switch_ctx.push(bb_current);
+      bb_current = dead_bb();
       break;
     }
 
     case D3D10_SB_OPCODE_CASE: {
+      auto current = current_switch();
+      if (!current)
+        return {};
       auto case_body = fresh_bb("switch_case");
 
       const D3D10ShaderBinary::COperandBase &O = Inst.m_Operands[0];
       DXASSERT_DXBC(O.m_Type == D3D10_SB_OPERAND_TYPE_IMMEDIATE32 && O.m_NumComponents == D3D10_SB_OPERAND_1_COMPONENT);
       uint32_t case_value = O.m_Value[0];
 
-      switch_ctx.top()->cases.insert({case_value, case_body});
+      current->cases.insert({case_value, case_body});
       bb_current->target = BasicBlockUnconditionalBranch{case_body};
       bb_current = case_body;
       break;
     }
     case D3D10_SB_OPCODE_DEFAULT: {
+      auto current = current_switch();
+      if (!current)
+        return {};
       auto case_default = fresh_bb("case_default");
 
-      switch_ctx.top()->case_default = case_default;
+      current->case_default = case_default;
       bb_current->target = BasicBlockUnconditionalBranch{case_default};
       bb_current = case_default;
       break;
     }
     case D3D10_SB_OPCODE_ENDSWITCH: {
+      if (switch_ctx.empty() || bb_break_target.empty())
+        return {};
       bb_current->target = BasicBlockUnconditionalBranch{bb_break_target.top()};
       bb_current = bb_break_target.top();
       bb_break_target.pop();
@@ -219,29 +346,25 @@ read_control_flow(
     }
 
     case D3D10_SB_OPCODE_RET: {
-      auto ret_target = func_return_point      ? func_return_point
-                        : instance_ctx.empty() ? bb_return
-                                               : instance_ctx.top()->sync;
+      auto instance = current_instance();
+      auto ret_target = func_return_point ? func_return_point : instance ? instance->sync : bb_return;
       bb_current->target = BasicBlockUnconditionalBranch{ret_target};
+      bb_current = dead_bb();
       if (bb_break_target.empty() && bb_endif.empty()) {
         // top-level return
-        bb_current = ret_target;
         if (func_return_point) {
-          bb_current = bb_return;
           func_return_point = nullptr;
         } else if (!instance_ctx.empty()) {
           // in hull shader, RET is effective for current phase only and we intend to continue execution
+          bb_current = ret_target;
           instance_ctx.pop();
         }
-      } else {
-        bb_current = &bb_void;
       }
       break;
     }
     case D3D10_SB_OPCODE_RETC: {
-      auto ret_target = func_return_point      ? func_return_point
-                        : instance_ctx.empty() ? bb_return
-                                               : instance_ctx.top()->sync;
+      auto instance = current_instance();
+      auto ret_target = func_return_point ? func_return_point : instance ? instance->sync : bb_return;
       auto after_retc = fresh_bb("after_retc");
       bb_current->target = BasicBlockConditionalBranch{readCondition(Inst, 0, phase), ret_target, after_retc};
       bb_current = after_retc;
@@ -270,7 +393,7 @@ read_control_flow(
 
       auto instance_count = sm50_shader->output_control_point_count;
       bb_current->target = BasicBlockInstanceBarrier{instance_count, control_point_active, control_point_end};
-      instance_ctx.push(&std::get<BasicBlockInstanceBarrier>(bb_current->target));
+      instance_ctx.push(bb_current);
       bb_current = control_point_active;
       break;
     }
@@ -289,13 +412,16 @@ read_control_flow(
       });
 
       bb_current->target = BasicBlockInstanceBarrier{1, fork_join_active, fork_join_end};
-      instance_ctx.push(&std::get<BasicBlockInstanceBarrier>(bb_current->target));
+      instance_ctx.push(bb_current);
       bb_current = fork_join_active;
       break;
     }
     case D3D11_SB_OPCODE_DCL_HS_JOIN_PHASE_INSTANCE_COUNT:
     case D3D11_SB_OPCODE_DCL_HS_FORK_PHASE_INSTANCE_COUNT: {
-      instance_ctx.top()->instance_count = Inst.m_HSForkPhaseInstanceCountDecl.InstanceCount;
+      auto instance = current_instance();
+      if (!instance)
+        return {};
+      instance->instance_count = Inst.m_HSForkPhaseInstanceCountDecl.InstanceCount;
       sm50_shader->hull_maximum_threads_per_patch =
           std::max(sm50_shader->hull_maximum_threads_per_patch, Inst.m_HSForkPhaseInstanceCountDecl.InstanceCount);
       break;
@@ -314,7 +440,7 @@ read_control_flow(
       auto after_call = fresh_bb("after_call");
       auto func_id = Inst.m_Operands[0].m_Index[0].m_RegIndex;
       bb_current->target = BasicBlockCall{func_id, after_call};
-      call_targets.push_back({bb_current, &std::get<BasicBlockCall>(bb_current->target)});
+      call_targets.push_back(bb_current);
       bb_current = after_call;
       break;
     }
@@ -322,9 +448,9 @@ read_control_flow(
       auto if_true = fresh_bb("if_true");
       auto after_callc = fresh_bb("after_callc");
       bb_current->target = BasicBlockConditionalBranch{readCondition(Inst, 0, phase), if_true, after_callc};
-      call_targets.push_back({bb_current, &std::get<BasicBlockCall>(bb_current->target)});
       auto func_id = Inst.m_Operands[1].m_Index[0].m_RegIndex;
       if_true->target = BasicBlockCall{func_id, after_callc};
+      call_targets.push_back(if_true);
       bb_current = after_callc;
       break;
     }
@@ -669,13 +795,21 @@ read_control_flow(
     bb_current = bb_return;
   }
 
-  for (int stack_depth = 32; stack_depth > 0; stack_depth--) {
-    if (call_targets.empty())
-      break;
+  std::unordered_map<uint32_t, bool> ends;
+  for (auto bb : call_targets) {
+    if (auto call = std::get_if<BasicBlockCall>(&bb->target); call && !calls_end(func_entries, call->func_id, 1, ends))
+      return {};
+  }
 
-    std::vector<std::pair<BasicBlock *, BasicBlockCall *>> new_call_targets;
+  size_t inlined_size = 0;
+  while (!call_targets.empty()) {
+    std::vector<BasicBlock *> new_call_targets;
 
-    for (auto [bb, call] : call_targets) {
+    for (auto bb : call_targets) {
+      auto call = std::get_if<BasicBlockCall>(&bb->target);
+      if (!call)
+        continue;
+      auto func_entry = func_entries.find(call->func_id);
       std::unordered_map<BasicBlock *, BasicBlock *> visited;
       std::stack<BasicBlock *> block_to_redirect;
 
@@ -683,6 +817,7 @@ read_control_flow(
         if (visited.contains(target))
           return visited.at(target);
         auto cloned = fresh_bb(target->debug_name.c_str());
+        inlined_size += sizeof(BasicBlock) + target->instructions.size_bytes();
         cloned->instructions = target->instructions; // copy instructions
         visited.insert({target, cloned});
         block_to_redirect.push(target);
@@ -690,9 +825,11 @@ read_control_flow(
       };
 
       auto call_return_point = call->return_point;
-      bb->target = BasicBlockUnconditionalBranch{clone(func_entries.at(call->func_id))};
+      bb->target = BasicBlockUnconditionalBranch{clone(func_entry->second)};
 
       while (!block_to_redirect.empty()) {
+        if (inlined_size > kMaxInlinedSize)
+          return {};
         auto current = block_to_redirect.top();
         block_to_redirect.pop();
         auto cloned = visited[current];
@@ -723,8 +860,6 @@ read_control_flow(
                   };
                 },
                 [&](BasicBlockCall call) -> BasicBlockTarget {
-                  if (stack_depth == 1)
-                    return BasicBlockUnconditionalBranch{clone(call.return_point)};
                   return BasicBlockCall{call.func_id, clone(call.return_point)};
                 },
             },
@@ -732,7 +867,7 @@ read_control_flow(
         );
         std::visit(
             patterns{
-                [&](BasicBlockCall &call) { new_call_targets.push_back({cloned, &call}); },
+                [&](BasicBlockCall &) { new_call_targets.push_back(cloned); },
                 [](auto) {},
             },
             cloned->target

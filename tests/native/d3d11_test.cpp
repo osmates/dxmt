@@ -2768,6 +2768,86 @@ test_container_tables() {
   CHECK("container_tables.stream", FAILED(hr) && !made);
 }
 
+/* Programs whose blocks don't pair up, or that use what they don't declare. */
+static void
+test_program_blocks() {
+  const char *T = "program_blocks";
+  Ctx c;
+  if (!create_device(c))
+    return;
+  const std::vector<uint32_t> one = {0x00004001, 1};
+  const std::vector<uint32_t> loop = {0x01000030}, endloop = {0x01000016}, brk = {0x01000002}, endswitch = {0x01000017},
+                              endif = {0x01000015}, els = {0x01000012}, dflt = {0x0100000a};
+  const auto if_one = tokens({{0x0304001f}, one}), switch_one = tokens({{0x0300004c}, one}),
+             case_one = tokens({{0x03000006}, one}), case_zero = std::vector<uint32_t>{0x03000006, 0x00004001, 0}, breakc = tokens({{0x03040003}, one}),
+             continuec = tokens({{0x03040008}, one});
+  const std::vector<uint32_t> call = {0x03000004, 0x0010a000, 0}, label = {0x0300002c, 0x0010a000, 0};
+  const std::vector<uint32_t> callee_one = {0x03000004, 0x0010a000, 1};
+  const auto callc = tokens({{0x05040005}, one, {0x0010a000, 0}});
+  // Each of 30 functions calls the next twice.
+  auto doubling = tokens({kMoveColor, call, kReturn});
+  for (uint32_t i = 0; i < 30; i++) {
+    const std::vector<uint32_t> next = {0x03000004, 0x0010a000, i + 1};
+    doubling = tokens({doubling, {0x0300002c, 0x0010a000, i}, next, next, kReturn});
+  }
+  doubling = tokens({doubling, {0x0300002c, 0x0010a000, 30}, kMoveColor, kReturn});
+
+  struct {
+    const char *name;
+    std::vector<uint32_t> body;
+  } works[] = {
+      {"if_else", tokens({if_one, kMoveColor, els, kMoveZero, endif, kReturn})},
+      {"loop", tokens({loop, kMoveColor, breakc, continuec, endloop, kReturn})},
+      {"switch", tokens({switch_one, dflt, kMoveZero, brk, case_one, kMoveColor, brk, endswitch, kReturn})},
+      {"call", tokens({kMoveZero, call, kReturn, label, kMoveColor, kReturn})},
+      {"callc", tokens({kMoveZero, callc, kReturn, label, kMoveColor, kReturn})},
+      {"switch_after_return",
+       tokens({kMoveColor, kReturn, switch_one, case_one, kMoveZero, brk, dflt, kMoveZero, brk, endswitch, kReturn})},
+      {"call_after_return",
+       tokens({kMoveColor, kReturn, call, if_one, kReturn, endif, kReturn, label, kMoveZero, kReturn})},
+      {"switch_after_break",
+       tokens({kMoveColor, loop, brk, switch_one, case_zero, case_one, brk, endswitch, endloop, kReturn})},
+      {"call_in_call",
+       tokens({kMoveZero, call, kReturn, label, callee_one, kReturn, {0x0300002c, 0x0010a000, 1},
+               kMoveColor, kReturn})},
+  }, refused[] = {
+      {"indexable_temp", tokens({{0x06000036, 0x001020f2, 0, 0x00203e46, 0, 0}, kReturn})},
+      {"indexable_temp_written",
+       tokens({{0x07000036, 0x002030f2, 3, 0, 0x00004001, 0}, kMoveColor, kReturn})},
+      {"indexable_temp_as_index", tokens({{0x07000036, 0x001020f2, 0, 0x00909e46, 0x0020300a, 0, 0}, kReturn})},
+      {"constant_table", tokens({{0x05000036, 0x001020f2, 0, 0x00109e46, 1}, kReturn})},
+      {"group_memory", tokens({{0x07000037 + 0x6e, 0x001020f2, 0, 0x00004001, 0, 0x0011fe46, 0}, kReturn})},
+      {"call_unknown", tokens({kMoveColor, call, kReturn})},
+      {"call_itself", tokens({kMoveColor, call, kReturn, label, call, kReturn})},
+      {"call_itself_often", tokens({kMoveColor, call, kReturn, label, call, call, call, kReturn})},
+      {"call_each_other",
+       tokens({kMoveColor, call, kReturn, label, callee_one, kReturn, {0x0300002c, 0x0010a000, 1}, call, kReturn})},
+      {"calls_doubling", doubling},
+      {"else", tokens({els, kMoveColor, kReturn})},
+      {"endif", tokens({endif, kMoveColor, kReturn})},
+      {"endloop", tokens({endloop, kMoveColor, kReturn})},
+      {"break", tokens({brk, kMoveColor, kReturn})},
+      {"breakc", tokens({breakc, kMoveColor, kReturn})},
+      {"continue", tokens({{0x01000007}, kMoveColor, kReturn})},
+      {"continuec", tokens({continuec, kMoveColor, kReturn})},
+      {"case", tokens({case_one, kMoveColor, kReturn})},
+      {"default", tokens({dflt, kMoveColor, kReturn})},
+      {"endswitch", tokens({endswitch, kMoveColor, kReturn})},
+      {"case_after_switch", tokens({switch_one, dflt, brk, endswitch, case_one, kMoveColor, kReturn})},
+      {"fork_count", tokens({{0x020000aa, 3}, kMoveColor, kReturn})},
+      {"fork_count_in_loop",
+       tokens({kMoveColor, kReturn, {0x01000073}, label, kReturn, loop, {0x020000aa, 3}, endloop, kReturn})},
+  };
+  for (auto &body : works) {
+    auto shader = pixel_program({kDeclareColor, body.body});
+    CHECK((std::string(T) + "." + body.name).c_str(), draws_color(c, shader));
+  }
+  for (auto &body : refused) {
+    auto shader = pixel_program({kDeclareColor, body.body});
+    CHECK((std::string(T) + "." + body.name).c_str(), !pixel_shader_made(c, shader));
+  }
+}
+
 /* Each of these makes its own device and runs in a process of its own: a crash
  * is one failure and the suite goes on. */
 struct IsolatedTest {
@@ -2780,6 +2860,7 @@ static const IsolatedTest kIsolatedTests[] = {
     {"program_lengths", test_program_lengths},
     {"program_nesting", test_program_nesting},
     {"container_tables", test_container_tables},
+    {"program_blocks", test_program_blocks},
 };
 
 static int
