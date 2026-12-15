@@ -1429,14 +1429,15 @@ public:
   }
 
   WMT::Reference<WMT::Buffer>
-  LookupBufferByVA(D3D12_GPU_VIRTUAL_ADDRESS VA, uint64_t *pOffset) {
+  LookupBufferByVA(D3D12_GPU_VIRTUAL_ADDRESS VA, uint64_t Size, uint64_t *pOffset) {
     std::unique_lock<dxmt::mutex> lock(residency_lock_);
     *pOffset = 0;
     auto iter = interval_map_.upper_bound(VA);
     if (iter == interval_map_.begin())
       return {};
     --iter;
-    if (VA - iter->first >= iter->second->length())
+    uint64_t length = iter->second->length();
+    if (VA - iter->first >= length || length - (VA - iter->first) < Size)
       return {};
     *pOffset = VA - iter->first;
     return WMT::Reference<WMT::Buffer>(iter->second->buffer());

@@ -206,8 +206,9 @@ public:
 
   virtual HRESULT UnregisterResidencyAndVA(BufferAllocation *allocation) = 0;
 
-  // The buffer holding VA, retained, or a null one when no buffer does.
-  virtual WMT::Reference<WMT::Buffer> LookupBufferByVA(D3D12_GPU_VIRTUAL_ADDRESS VA, uint64_t *pOffset) = 0;
+  // The buffer holding [VA, VA + Size), retained, or a null one when no buffer does.
+  virtual WMT::Reference<WMT::Buffer>
+  LookupBufferByVA(D3D12_GPU_VIRTUAL_ADDRESS VA, uint64_t Size, uint64_t *pOffset) = 0;
 
   virtual InternalCommandLibrary& GetLib() = 0;
 

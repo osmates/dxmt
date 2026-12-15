@@ -1537,7 +1537,7 @@ public:
   IASetIndexBuffer(const D3D12_INDEX_BUFFER_VIEW *pView) {
     WMT::Reference<WMT::Buffer> buffer;
     if (pView)
-      buffer = device_->LookupBufferByVA(pView->BufferLocation, &index_offset);
+      buffer = device_->LookupBufferByVA(pView->BufferLocation, 1, &index_offset);
     if (buffer) {
       allocator_->Retain(buffer);
       index_buffer_address = pView->BufferLocation;
@@ -2220,7 +2220,9 @@ public:
     auto [Mapped, Offset] = allocator_->AllocateGPUHeap(Count * sizeof(uint32_t), 16);
     for (unsigned i = 0; i < Count; i++) {
       uint64_t DstOffset;
-      auto Dst = device_->LookupBufferByVA(pParams[i].Dest, &DstOffset);
+      if (pParams[i].Dest & 3)
+        continue;
+      auto Dst = device_->LookupBufferByVA(pParams[i].Dest, sizeof(uint32_t), &DstOffset);
       if (!Dst)
         continue;
       allocator_->Retain(Dst);
