@@ -418,15 +418,16 @@ parse(const Module &mod) {
 }
 
 // Holds a module to the types DXIL has, in what its globals and functions use. The converter makes each again in its own
-// context, and walks types and constants as deep as they nest.
+// context, level by level, and LLVM writes an array out element by element when it folds one.
 class TypeCheck {
   static constexpr unsigned kMaxDepth = 64;
-  static constexpr uint64_t kMaxSize = UINT32_MAX;
+  static constexpr uint64_t kMaxElements = 1 << 20; // of what memory holds, such as a table
+  static constexpr uint64_t kMaxValueElements = 64; // of what an instruction takes or gives, such as a sample
 
   struct Measure {
     unsigned height = 0;
-    uint64_t size = 0; // at least what the type takes
-    bool open = false; // being measured
+    uint64_t elements = 1; // scalars in it, an empty one as one
+    bool open = false;     // being measured
   };
   DenseMap<Type *, Measure> types_;
   DenseMap<const Constant *, unsigned> constants_;
@@ -434,66 +435,67 @@ class TypeCheck {
 public:
   // Null when DXIL has no such type.
   const Measure *
-  Check(Type *type, unsigned depth = 0, Type *outer = nullptr) {
-    if (auto found = types_.find(type); found != types_.end()) {
-      // A named struct may reach itself through a pointer only.
-      const bool holds_itself = found->second.open && !type->isPointerTy() && !outer->isPointerTy();
-      return holds_itself || depth + found->second.height > kMaxDepth ? nullptr : &found->second;
-    }
+  Check(Type *type, unsigned depth = 0) {
+    // None of DXIL's types holds itself, through a pointer either.
+    if (auto found = types_.find(type); found != types_.end())
+      return found->second.open || depth + found->second.height > kMaxDepth ? nullptr : &found->second;
     if (depth > kMaxDepth)
       return nullptr;
     types_[type].open = true;
     Measure measure;
-    for (auto *element : type->subtypes()) {
-      auto *inner = Check(element, depth + 1, type);
+    uint64_t elements = 0;
+    for (auto *subtype : type->subtypes()) {
+      auto *inner = Check(subtype, depth + 1);
       if (!inner)
         return nullptr;
       measure.height = std::max(measure.height, inner->height + 1);
-      measure.size += inner->size;
+      elements = std::min(elements + inner->elements, kMaxElements + 1);
     }
     switch (type->getTypeID()) {
     case Type::VoidTyID:
     case Type::LabelTyID:
     case Type::MetadataTyID:
     case Type::FunctionTyID:
-      measure.size = 0;
-      break;
     case Type::HalfTyID:
     case Type::FloatTyID:
     case Type::DoubleTyID:
-      measure.size = 8;
       break;
     case Type::IntegerTyID:
       if (unsigned width = type->getIntegerBitWidth();
           width != 1 && width != 8 && width != 16 && width != 32 && width != 64)
         return nullptr;
-      measure.size = 8;
       break;
     case Type::PointerTyID:
       if (cast<PointerType>(type)->isOpaque())
         return nullptr;
-      measure.size = 8;
       break;
     case Type::StructTyID:
+      measure.elements = std::max<uint64_t>(elements, 1);
       break;
     case Type::FixedVectorTyID:
-      if (cast<FixedVectorType>(type)->getNumElements() > 4)
+      measure.elements = cast<FixedVectorType>(type)->getNumElements();
+      if (measure.elements > 4)
         return nullptr;
-      measure.size = 32;
       break;
     case Type::ArrayTyID:
-      if (measure.size && type->getArrayNumElements() > kMaxSize / measure.size)
+      if (type->getArrayNumElements() > kMaxElements / elements)
         return nullptr;
-      measure.size *= type->getArrayNumElements();
+      measure.elements = std::max<uint64_t>(elements * type->getArrayNumElements(), 1);
       break;
     default:
       return nullptr;
     }
-    if (measure.size > kMaxSize)
+    if (measure.elements > kMaxElements)
       return nullptr;
     auto &kept = types_[type];
     kept = measure;
     return &kept;
+  }
+
+  bool
+  CheckValue(Type *type) {
+    auto *measure = Check(type);
+    return measure && measure->elements <= kMaxValueElements;
   }
 
   // How deep a constant nests, none when it has a type DXIL doesn't.
@@ -525,7 +527,7 @@ public:
 
   bool
   Check(Instruction &instruction) {
-    if (!Check(instruction.getType()))
+    if (!CheckValue(instruction.getType()))
       return false;
     if (auto *alloca = dyn_cast<AllocaInst>(&instruction); alloca && !Check(alloca->getAllocatedType()))
       return false;
@@ -533,7 +535,7 @@ public:
       return false;
     return llvm::all_of(instruction.operands(), [&](Use &operand) {
       auto *constant = dyn_cast<Constant>(operand);
-      return constant ? Check(constant).has_value() : Check(operand->getType()) != nullptr;
+      return CheckValue(operand->getType()) && (!constant || Check(constant));
     });
   }
 
