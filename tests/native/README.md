@@ -117,6 +117,8 @@ listed in `kIsolatedTests`; `./d3d11_test --only <name>` runs one.  They cover:
 - thread groups and group memory up to and past D3D11's limits, a shader without
   a group, and a dispatch whose shader takes more group memory than Metal has,
   between two that work
+- shared textures on memory from `dxmt_set_shared_memory`, which gets back each
+  size it gave once, after a texture that failed too, and none for an opened one
 
 Shaders are compiled offline with fxc (SM 5.0), or with `D3DCompile` of
 Windows' `d3dcompiler_47.dll`, which fxc uses, and embedded as DXBC

@@ -12,6 +12,7 @@
 
 #include "log/log.hpp"
 #include "dxmt_native.h"
+#include "dxmt_shared_texture.hpp"
 #include "dxmt_unsupported.hpp"
 #include "../d3d11/d3d11_resource.hpp"
 
@@ -62,6 +63,11 @@ dxmt_event_wait(void *handle, uint64_t timeout_ns) {
 }
 
 extern "C" DXN_DEFINE_NATIVE_ABI_VERSION(dxmt_)
+
+extern "C" int
+dxmt_set_shared_memory(int (*create)(uint64_t size), void (*release)(uint64_t size)) {
+  return dxmt::SetSharedMemory(create, release) ? 0 : -1;
+}
 
 static_assert((uint32_t)dxmt::UnsupportedCall::Any == DXMT_UNSUPPORTED_ANY);
 

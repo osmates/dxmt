@@ -369,8 +369,7 @@ public:
     if (texture && texture->current() && !texture->current()->flags().test(TextureAllocationFlag::AllocatedOnHeap))
       device_->UnregisterResidency(ResidentAllocation());
 #ifdef DXMT_NATIVE
-    if (shared_.magic == DXN_SHARED_TEXTURE_MAGIC && shared_.fd >= 0)
-      close(shared_.fd);
+    CloseSharedTexture(shared_);
 #endif
   }
 

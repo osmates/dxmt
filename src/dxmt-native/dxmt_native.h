@@ -10,6 +10,7 @@
  *    return a pointer to and ID3D11Device::OpenSharedResource and
  *    ID3D12Device::OpenSharedHandle accept (see
  *    src/dxmt/dxmt_shared_texture.cpp).
+ *  - dxmt_set_shared_memory: where the memory of those textures comes from.
  *  - dxmt_native_abi_version: the DXN_ABI_VERSION this image was built
  *    with (dxn_embedder.h).
  *  - dxmt_unsupported_calls: how many calls the image left undone because
@@ -46,6 +47,17 @@ int   dxmt_event_dup_fd(void* handle);
 dxn_wait_status dxmt_event_wait(void* handle, uint64_t timeout_ns);
 
 uint32_t dxmt_native_abi_version(void);
+
+/* == Memory of shared textures ============================================= */
+
+/* The embedder's own shared memory in place of shm_open, which a sandbox may
+ * refuse.  create returns the fd of a new object of size bytes, whole pages,
+ * which the image owns, or -1.  release gets the same size once the texture
+ * that create was called for has closed the fd; the last command buffers may
+ * still hold the mapping then.  An opened texture calls neither.  Both come
+ * from any thread.  Set them before the first device, NULL twice for the
+ * default; -1 for one alone. */
+int dxmt_set_shared_memory(int (*create)(uint64_t size), void (*release)(uint64_t size));
 
 /* == Calls left undone ===================================================== */
 
