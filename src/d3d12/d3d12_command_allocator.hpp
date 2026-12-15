@@ -28,8 +28,10 @@ namespace dxmt {
 
 constexpr auto kCPUHeapSize = 0x400000u;
 constexpr auto kGPUHeapSize = 0x400000u;
-// Commands and references between two Resets. A list runs out of kGPUHeapSize of arguments long before.
+// Commands, references and arguments between two Resets.
 constexpr size_t kMaxRecordedSize = 0x10000000;
+// Metal's indirect command buffers take up to 2 KB a command and have to stay below 4 GB.
+constexpr uint32_t kMaxIndirectCommands = 1 << 17;
 
 inline std::size_t
 align_forward_adjustment(const void *const ptr, const std::size_t &alignment) noexcept {
@@ -85,6 +87,13 @@ struct IndirectRenderCommandData {
   uint32_t vertex_slot_mask;
 };
 
+struct GPUHeapSlice {
+  void *mapped;
+  WMT::Buffer buffer;
+  uint64_t offset;
+  uint64_t address;
+};
+
 class MTLD3D12CommandAllocatorImpl : public MTLD3D12Pageable<MTLD3D12CommandAllocator> {
   friend class MTLD3D12GraphicsCommandListImpl;
   friend struct SimpleCommandContext<MTLD3D12CommandAllocatorImpl>;
@@ -96,14 +105,18 @@ class MTLD3D12CommandAllocatorImpl : public MTLD3D12Pageable<MTLD3D12CommandAllo
   size_t cpu_heap_offset_ = 0;
   size_t recorded_size_ = 0;
 
-  // Metal owns the memory, so a command buffer still in flight keeps it after a reset or release.
-  WMT::Reference<WMT::Buffer> gpu_heap_buffer_;
-  void *gpu_heap_ = nullptr;
+  // Metal owns the memory, so a command buffer still in flight keeps what it binds after a reset or release.
+  struct GPUHeap {
+    WMT::Reference<WMT::Buffer> buffer;
+    void *mapped;
+    uint64_t address;
+    size_t size;
+  };
+  // Allocations come from the last one. Only the first stays across a Reset.
+  std::vector<GPUHeap> gpu_heaps_;
   size_t gpu_heap_offset_ = 0;
-  uint64_t gpu_heap_buffer_address_ = 0;
-  // What an allocation past the end of the GPU heap writes to; the list recording it fails to close.
+  // What an allocation without memory writes to; the list recording it fails to close.
   std::unique_ptr<char[]> gpu_heap_overflow_;
-  bool gpu_heap_overflowed_ = false;
 
   // Recorded commands name Metal objects by handle. Holding them until Reset keeps a guest that releases the D3D12
   // object before ExecuteCommandLists from leaving a handle to a freed object.
@@ -142,8 +155,7 @@ public:
       free(ptr);
     free(cpu_heap_);
     cpu_heap_ = nullptr;
-    gpu_heap_buffer_ = {};
-    gpu_heap_ = nullptr;
+    TrimGPUHeaps(0);
   }
 
   HRESULT
@@ -162,6 +174,10 @@ public:
 
   // Passes live in the CPU heap, which frees them without a destructor.
   void DestroyPasses();
+
+  bool AddGPUHeap(size_t Size);
+
+  void TrimGPUHeaps(size_t Count);
 
   void
   InvalidateCurrentPass() {
@@ -190,7 +206,6 @@ public:
     *pStartEncoder = encoder_last = &encoder_lists_.emplace_back(EncoderType::Null, nullptr);
     *pRecording = recording_ = ++recordings_;
     *pGeneration = generation_;
-    gpu_heap_overflowed_ = false;
     return S_OK;
   }
 
@@ -204,20 +219,16 @@ public:
     *pEncoderCount = encoder_count_;
     encoder_count_ = 0;
     if (recorded_size_ > kMaxRecordedSize) {
-      ERR("D3D12CommandList::Close(): the allocator holds more than ", kMaxRecordedSize, " bytes of commands, refused");
-      return E_OUTOFMEMORY;
-    }
-    if (gpu_heap_overflowed_) {
-      ERR("D3D12CommandList::Close(): the list needs more than ", kGPUHeapSize, " bytes of arguments, refused");
+      ERR("D3D12CommandList::Close(): the allocator holds more than ", kMaxRecordedSize, " bytes, refused");
       return E_OUTOFMEMORY;
     }
     return S_OK;
   }
 
-  // False also once the list has outgrown a heap: it will not close, so it takes no more.
+  // False also once the allocator is full: the list will not close, so it takes no more.
   bool
   Records(uint64_t Recording) const {
-    return Recording && Recording == recording_ && !gpu_heap_overflowed_ && recorded_size_ <= kMaxRecordedSize;
+    return Recording && Recording == recording_ && recorded_size_ <= kMaxRecordedSize;
   }
 
   void
@@ -350,23 +361,39 @@ public:
     return AppendCommand<cmd_struct>(pass ? &pass->cmd_tail : nullptr);
   }
 
-  // Callers keep Length at or below kGPUHeapSize; past the free space the caller writes to scratch.
-  std::tuple<void *, size_t>
+  // Makes the next allocations, of Length bytes with their alignment, share one buffer. False when there is no room.
+  bool
+  ReserveGPUHeap(uint64_t Length) {
+    if (Length <= gpu_heaps_.back().size - gpu_heap_offset_)
+      return true;
+    const auto size = std::max<uint64_t>(Length, kGPUHeapSize);
+    if (recorded_size_ + size > kMaxRecordedSize || !AddGPUHeap(size))
+      return false;
+    Count(size);
+    return true;
+  }
+
+  // Callers reserve what can be longer than kGPUHeapSize. Without room the caller writes to scratch, and the allocator
+  // counts as full.
+  GPUHeapSlice
   AllocateGPUHeap(size_t Length, size_t Alignment) {
     if (!Length)
-      return {nullptr, 0};
-    if (unlikely(Length > kGPUHeapSize))
-      abort();
-    std::size_t adjustment = align_forward_adjustment((void *)gpu_heap_offset_, Alignment);
-    auto aligned = gpu_heap_offset_ + adjustment;
-    if (unlikely(aligned > kGPUHeapSize - Length)) {
-      gpu_heap_overflowed_ = true;
-      if (!gpu_heap_overflow_)
-        gpu_heap_overflow_ = std::make_unique<char[]>(kGPUHeapSize);
-      return {gpu_heap_overflow_.get(), 0};
+      return {nullptr, gpu_heaps_.back().buffer, 0, gpu_heaps_.back().address};
+    auto offset = align(gpu_heap_offset_, Alignment);
+    if (unlikely(offset + Length > gpu_heaps_.back().size)) {
+      if (!ReserveGPUHeap(Length + Alignment)) {
+        if (Length > kGPUHeapSize)
+          abort();
+        Count(kMaxRecordedSize + 1);
+        if (!gpu_heap_overflow_)
+          gpu_heap_overflow_ = std::make_unique<char[]>(kGPUHeapSize);
+        return {gpu_heap_overflow_.get(), gpu_heaps_.back().buffer, 0, gpu_heaps_.back().address};
+      }
+      offset = 0;
     }
-    gpu_heap_offset_ = aligned + Length;
-    return {ptr_add(gpu_heap_, aligned), aligned};
+    gpu_heap_offset_ = offset + Length;
+    auto &heap = gpu_heaps_.back();
+    return {ptr_add(heap.mapped, offset), heap.buffer, offset, heap.address + offset};
   }
 
   // A null buffer when there is none to give.

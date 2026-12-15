@@ -61,21 +61,10 @@ MTLD3D12CommandAllocatorImpl::Initialize() {
   cpu_heap_offset_ = 0;
   recorded_size_ = 0;
 
+  TrimGPUHeaps(1);
+  if (gpu_heaps_.empty() && !AddGPUHeap(kGPUHeapSize))
+    return E_FAIL;
   gpu_heap_offset_ = 0;
-  gpu_heap_overflowed_ = false;
-  if (!gpu_heap_buffer_) {
-    WMTBufferInfo buffer_info;
-    buffer_info.memory.set(nullptr);
-    buffer_info.length = kGPUHeapSize;
-    buffer_info.options = WMTResourceHazardTrackingModeUntracked;
-    gpu_heap_buffer_ = device_->GetMTLDevice().newBuffer(buffer_info);
-    if (!gpu_heap_buffer_) {
-      ERR("CommandAllocator: failed to allocate gpu buffer");
-      return E_FAIL;
-    }
-    gpu_heap_ = buffer_info.memory.get_accessible_or_null();
-    gpu_heap_buffer_address_ = buffer_info.gpu_address;
-  }
 
   encoder_current = nullptr;
   encoder_last = nullptr;
@@ -145,6 +134,32 @@ MTLD3D12CommandAllocatorImpl::DestroyPasses() {
   encoder_lists_.clear();
 }
 
+bool
+MTLD3D12CommandAllocatorImpl::AddGPUHeap(size_t Size) {
+  WMTBufferInfo info;
+  info.memory.set(nullptr);
+  info.length = Size;
+  info.options = WMTResourceHazardTrackingModeUntracked;
+  auto buffer = device_->GetMTLDevice().newBuffer(info);
+  if (!buffer) {
+    ERR("CommandAllocator: failed to allocate a gpu buffer of ", Size, " bytes");
+    return false;
+  }
+  // Indirect commands reach it by address alone.
+  device_->RegisterResidency(buffer);
+  gpu_heaps_.push_back({std::move(buffer), info.memory.get_accessible_or_null(), info.gpu_address, Size});
+  gpu_heap_offset_ = 0;
+  return true;
+}
+
+void
+MTLD3D12CommandAllocatorImpl::TrimGPUHeaps(size_t Count) {
+  while (gpu_heaps_.size() > Count) {
+    device_->UnregisterResidency(gpu_heaps_.back().buffer);
+    gpu_heaps_.pop_back();
+  }
+}
+
 HRESULT STDMETHODCALLTYPE
 MTLD3D12CommandAllocatorImpl::Reset() {
   if (encoder_last)
@@ -193,9 +208,9 @@ MTLD3D12CommandAllocatorImpl::EncodeIndirectComputeCommand(MTLD3D12CommandSignat
   if (!icb)
     return nullptr;
 
-  auto [Ptr, Offset] = AllocateGPUHeap(sizeof(IndirectComputeCommandData), 16);
+  auto arguments = AllocateGPUHeap(sizeof(IndirectComputeCommandData), 16);
 
-  auto data = reinterpret_cast<IndirectComputeCommandData *>(Ptr);
+  auto data = reinterpret_cast<IndirectComputeCommandData *>(arguments.mapped);
 
   data->cmd_buf = info.gpu_resource_id;
   data->max_count = MaxCount;
@@ -229,8 +244,8 @@ MTLD3D12CommandAllocatorImpl::EncodeIndirectComputeCommand(MTLD3D12CommandSignat
 
     auto &cmd_argbuf_res = EncodeComputeCommand<wmtcmd_compute_setbuffer>();
     cmd_argbuf_res.type = WMTComputeCommandSetBuffer;
-    cmd_argbuf_res.buffer = gpu_heap_buffer_;
-    cmd_argbuf_res.offset = Offset;
+    cmd_argbuf_res.buffer = arguments.buffer;
+    cmd_argbuf_res.offset = arguments.offset;
     cmd_argbuf_res.index = 30;
 
     auto &cmd_dispatch_res = EncodeComputeCommand<wmtcmd_compute_dispatch>();
@@ -263,9 +278,9 @@ MTLD3D12CommandAllocatorImpl::EncodeIndirectRenderCommand(
   bool encode_binding =
       use_emulated_mesh || pCmdSig->UpdateVertexBuffers || pCmdSig->UpdateIndexBuffer || pCmdSig->UpdateRootArguments;
 
-  auto [Ptr, Offset] = AllocateGPUHeap(sizeof(IndirectRenderCommandData), 16);
+  auto arguments = AllocateGPUHeap(sizeof(IndirectRenderCommandData), 16);
 
-  auto data = reinterpret_cast<IndirectRenderCommandData *>(Ptr);
+  auto data = reinterpret_cast<IndirectRenderCommandData *>(arguments.mapped);
 
   uint32_t cmd_flags = 0;
   if (pPSO->is_geometry)
@@ -342,8 +357,8 @@ MTLD3D12CommandAllocatorImpl::EncodeIndirectRenderCommand(
 
   auto &cmd_argbuf_res = EncodeRenderPrepassCommand<wmtcmd_compute_setbuffer>();
   cmd_argbuf_res.type = WMTComputeCommandSetBuffer;
-  cmd_argbuf_res.buffer = gpu_heap_buffer_;
-  cmd_argbuf_res.offset = Offset;
+  cmd_argbuf_res.buffer = arguments.buffer;
+  cmd_argbuf_res.offset = arguments.offset;
   cmd_argbuf_res.index = 30;
 
   auto &cmd_draw_res = EncodeRenderPrepassCommand<wmtcmd_compute_dispatch>();
