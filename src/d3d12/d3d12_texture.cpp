@@ -394,6 +394,16 @@ public:
     return 0;
   };
 
+  // A block compressed box covers whole 4x4 blocks, the last of which may end at
+  // the mip's edge.
+  static bool
+  IsBoxOnBlocks(const D3D12_BOX &box, const D3D12_BOX &mip, const MTL_DXGI_FORMAT_DESC &Format) {
+    if (!(Format.Flag & MTL_DXGI_FORMAT_BC))
+      return true;
+    return !((box.left | box.top) & 3) && (!(box.right & 3) || box.right == mip.right) &&
+           (!(box.bottom & 3) || box.bottom == mip.bottom);
+  }
+
   virtual HRESULT STDMETHODCALLTYPE
   WriteToSubresource(
       UINT DstSubresource, const D3D12_BOX *pDstBox, const void *pSrcData, UINT SrcRowPitch, UINT SrcSlicePitch
@@ -421,10 +431,8 @@ public:
     if (FAILED(MTLQueryDXGIFormat(device_->GetMTLDevice(), desc_.Format, Format)))
       return E_INVALIDARG;
 
-    if (Format.Flag & MTL_DXGI_FORMAT_BC) {
-      if ((box.left | box.right | box.top | box.bottom) & (Format.BlockSize - 1))
-        return E_INVALIDARG;
-    }
+    if (!IsBoxOnBlocks(box, full_box, Format))
+      return E_INVALIDARG;
 
     texture->current()->texture().replaceRegion(
         {box.left, box.top, box.front}, {box.right - box.left, box.bottom - box.top, box.back - box.front}, Level,
@@ -460,10 +468,8 @@ public:
     if (FAILED(MTLQueryDXGIFormat(device_->GetMTLDevice(), desc_.Format, Format)))
       return E_INVALIDARG;
 
-    if (Format.Flag & MTL_DXGI_FORMAT_BC) {
-      if ((box.left | box.right | box.top | box.bottom) & (Format.BlockSize - 1))
-        return E_INVALIDARG;
-    }
+    if (!IsBoxOnBlocks(box, full_box, Format))
+      return E_INVALIDARG;
 
     texture->current()->texture().getBytes(
         {box.left, box.top, box.front}, {box.right - box.left, box.bottom - box.top, box.back - box.front}, Level,
