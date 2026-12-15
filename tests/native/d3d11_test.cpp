@@ -3730,6 +3730,153 @@ test_enter_kept() {
   CHECK(T, !sentinel.device_alive());
 }
 
+/* Staging buffers written, copied and mapped again before the GPU is done, so
+ * each map takes new memory while the encode thread still runs the last one. */
+static void
+test_staging_renames() {
+  const char *T = "staging_renames";
+  Ctx c;
+  if (!create_device(c))
+    return;
+  const uint32_t kBuffers = 64, kMaps = 10;
+  D3D11_BUFFER_DESC bd = {256, D3D11_USAGE_DEFAULT, D3D11_BIND_VERTEX_BUFFER, 0, 0, 0};
+  Com<ID3D11Buffer> to[kBuffers], large[2];
+  for (auto &buffer : to)
+    CHECK_HR(T, c.device->CreateBuffer(&bd, nullptr, &buffer));
+  bd.ByteWidth = 64 << 20;
+  for (auto &buffer : large)
+    CHECK_HR(T, c.device->CreateBuffer(&bd, nullptr, &buffer));
+  bd = {256, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_WRITE, 0, 0};
+  uint32_t bad = 0;
+  for (uint32_t round = 0; round < 300; round++) {
+    Com<ID3D11Buffer> staging[kBuffers];
+    for (auto &buffer : staging)
+      CHECK_HR(T, c.device->CreateBuffer(&bd, nullptr, &buffer));
+    for (int i = 0; i < 4; i++)
+      c.ctx->CopyResource(large[i & 1], large[~i & 1]);
+    for (uint32_t i = 0; i < kMaps; i++) {
+      for (uint32_t b = 0; b < kBuffers; b++) {
+        D3D11_MAPPED_SUBRESOURCE map = {};
+        if (FAILED(c.ctx->Map(staging[b], 0, D3D11_MAP_WRITE, 0, &map))) {
+          bad++;
+          continue;
+        }
+        *(uint32_t *)map.pData = round + i * b;
+        c.ctx->Unmap(staging[b], 0);
+        c.ctx->CopyResource(to[b], staging[b]);
+      }
+      c.ctx->Flush();
+    }
+    if (round % 100 == 99) {
+      for (uint32_t b = 0; b < kBuffers; b++) {
+        auto bytes = readback_buffer(c, to[b]);
+        bad += bytes.size() != 256 || *(uint32_t *)bytes.data() != round + (kMaps - 1) * b;
+      }
+    }
+  }
+  CHECK(T, bad == 0, emit("[INFO] %s: %u wrong", T, bad));
+}
+
+/* A fence wait after a dispatch that had no shader, then one that has. */
+static void
+test_wait_after_empty_dispatch() {
+  const char *T = "wait_after_empty_dispatch";
+  Ctx c;
+  if (!create_device(c))
+    return;
+  Com<ID3D11Device5> dev5;
+  Com<ID3D11DeviceContext4> ctx4;
+  Com<ID3D11Fence> fence;
+  CHECK_HR(T, c.device->QueryInterface(__uuidof(ID3D11Device5), (void **)&dev5));
+  CHECK_HR(T, c.ctx->QueryInterface(__uuidof(ID3D11DeviceContext4), (void **)&ctx4));
+  CHECK_HR(T, dev5->CreateFence(0, D3D11_FENCE_FLAG_NONE, __uuidof(ID3D11Fence), (void **)&fence));
+  for (UINT64 value = 1; value <= 4; value++) {
+    CHECK_HR(T, ctx4->Signal(fence, value));
+    c.ctx->Dispatch(1, 1, 1);
+    CHECK_HR(T, ctx4->Wait(fence, value));
+    check_compute(c, T, dxbc_cs_main, sizeof(dxbc_cs_main), 0, 0);
+  }
+}
+
+/* A dispatch whose shader takes more group memory than Metal has runs nothing,
+ * also right after one that works. */
+static void
+test_failed_compute_pipeline() {
+  const char *T = "failed_compute_pipeline";
+  Ctx c;
+  if (!create_device(c))
+    return;
+  EditedShader big(dxbc_cs_main, sizeof(dxbc_cs_main));
+  big.declare({0x0400009f, 0x0011f000, 0, 32768}).declare({0x0400009f, 0x0011f000, 1, 32768});
+  Com<ID3D11ComputeShader> good, bad;
+  CHECK_HR(T, c.device->CreateComputeShader(dxbc_cs_main, sizeof(dxbc_cs_main), nullptr, &good));
+  if (FAILED(c.device->CreateComputeShader(big.bytes.data(), big.bytes.size(), nullptr, &bad))) {
+    emit("[INFO] %s: refused at creation", T);
+    return;
+  }
+  std::vector<uint32_t> input(256, 1);
+  D3D11_BUFFER_DESC bd = {1024, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS, 0,
+                          D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, 4};
+  D3D11_SUBRESOURCE_DATA init = {input.data(), 0, 0};
+  Com<ID3D11Buffer> from, to, counter;
+  Com<ID3D11ShaderResourceView> srv;
+  Com<ID3D11UnorderedAccessView> uavs[2];
+  CHECK_HR(T, c.device->CreateBuffer(&bd, &init, &from));
+  CHECK_HR(T, c.device->CreateBuffer(&bd, &init, &to));
+  CHECK_HR(T, c.device->CreateShaderResourceView(from, nullptr, &srv));
+  CHECK_HR(T, c.device->CreateUnorderedAccessView(to, nullptr, &uavs[0]));
+  uint32_t zero = 0;
+  init.pSysMem = &zero;
+  bd = {4, D3D11_USAGE_DEFAULT, D3D11_BIND_UNORDERED_ACCESS, 0, D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS, 0};
+  CHECK_HR(T, c.device->CreateBuffer(&bd, &init, &counter));
+  D3D11_UNORDERED_ACCESS_VIEW_DESC ud = {};
+  ud.Format = DXGI_FORMAT_R32_TYPELESS;
+  ud.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
+  ud.Buffer = {0, 1, D3D11_BUFFER_UAV_FLAG_RAW};
+  CHECK_HR(T, c.device->CreateUnorderedAccessView(counter, &ud, &uavs[1]));
+  ID3D11UnorderedAccessView *views[2] = {uavs[0], uavs[1]};
+  c.ctx->CSSetShaderResources(0, 1, &srv);
+  c.ctx->CSSetUnorderedAccessViews(0, 2, views, nullptr);
+  for (ID3D11ComputeShader *cs : {good.p, bad.p, good.p}) {
+    c.ctx->CSSetShader(cs, nullptr, 0);
+    c.ctx->Dispatch(4, 1, 1);
+  }
+  c.ctx->ClearState();
+  auto bytes = readback_buffer(c, counter);
+  const uint32_t sum = bytes.size() == 4 ? *(uint32_t *)bytes.data() : 0;
+  CHECK(T, sum == 2 * (256 * 255 / 2), emit("[INFO] %s: counted %u", T, sum));
+}
+
+/* More passes before one flush than an encoding heap block has pointers for. */
+static void
+test_many_passes() {
+  const char *T = "many_passes";
+  Ctx c;
+  if (!create_device(c))
+    return;
+  D3D11_TEXTURE2D_DESC td = {1, 1, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, {4, 0}, D3D11_USAGE_DEFAULT,
+                             D3D11_BIND_RENDER_TARGET, 0, 0};
+  Com<ID3D11Texture2D> from, to, read;
+  Com<ID3D11RenderTargetView> rtv;
+  CHECK_HR(T, c.device->CreateTexture2D(&td, nullptr, &from));
+  CHECK_HR(T, c.device->CreateRenderTargetView(from, nullptr, &rtv));
+  td.SampleDesc = {1, 0};
+  CHECK_HR(T, c.device->CreateTexture2D(&td, nullptr, &to));
+  const float green[4] = {0, 1, 0, 1};
+  c.ctx->ClearRenderTargetView(rtv, green);
+  for (uint32_t i = 0; i < 140000; i++)
+    c.ctx->ResolveSubresource(to, 0, from, 0, DXGI_FORMAT_R8G8B8A8_UNORM);
+  td.Usage = D3D11_USAGE_STAGING;
+  td.BindFlags = 0;
+  td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+  CHECK_HR(T, c.device->CreateTexture2D(&td, nullptr, &read));
+  c.ctx->CopyResource(read, to);
+  D3D11_MAPPED_SUBRESOURCE map = {};
+  CHECK_HR(T, c.ctx->Map(read, 0, D3D11_MAP_READ, 0, &map));
+  CHECK(T, *(uint32_t *)map.pData == 0xff00ff00);
+  c.ctx->Unmap(read, 0);
+}
+
 /* What CopySubresourceRegion changes of a zeroed texture, if anything. */
 static bool
 copy_changes(
@@ -3884,6 +4031,10 @@ static const IsolatedTest kIsolatedTests[] = {
     {"variant_threads", test_variant_threads},
     {"command_list_open_queries", test_command_list_open_queries},
     {"enter_kept", test_enter_kept},
+    {"staging_renames", test_staging_renames},
+    {"wait_after_empty_dispatch", test_wait_after_empty_dispatch},
+    {"failed_compute_pipeline", test_failed_compute_pipeline},
+    {"many_passes", test_many_passes},
     {"child_keeps_device", test_child_keeps_device},
     {"bound_frees_device", test_bound_frees_device},
     {"release_with_pending_work", test_release_with_pending_work},

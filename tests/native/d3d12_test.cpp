@@ -368,6 +368,49 @@ dxil_program_alone(const unsigned char *container) {
   return {};
 }
 
+// A pipeline with no root signature takes its shader's own; without either there is no pipeline.
+static void test_no_root_signature(ID3D12Device *device) {
+  const char *T = "no_root_signature";
+  D3D12_GRAPHICS_PIPELINE_STATE_DESC gd = {};
+  gd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+  gd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+  gd.SampleMask = UINT_MAX;
+  gd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+  gd.SampleDesc.Count = 1;
+  D3D12_COMPUTE_PIPELINE_STATE_DESC cd = {};
+  auto vs = dxil_program_alone(dxil_vs_vertex_id), cs = dxil_program_alone(dxil_cs_bounds_raw_sm62);
+  for (bool alone : {false, true}) {
+    ID3D12PipelineState *pso = nullptr;
+    cd.CS = {dxil_cs_bounds_raw_sm62, dxil_cs_bounds_raw_sm62_len};
+    if (alone)
+      cd.CS = {cs.data(), cs.size()};
+    CHECK(T, SUCCEEDED(device->CreateComputePipelineState(&cd, __uuidof(ID3D12PipelineState), (void **)&pso)) == !alone &&
+                 !!pso == !alone);
+    if (pso)
+      pso->Release();
+  }
+  ID3D12PipelineState *pso = nullptr;
+  gd.VS = {vs.data(), vs.size()};
+  CHECK(T, FAILED(device->CreateGraphicsPipelineState(&gd, __uuidof(ID3D12PipelineState), (void **)&pso)) && !pso);
+
+  for (UINT values : {64u, 65u, ~0u}) {
+    D3D12_ROOT_PARAMETER param = {};
+    param.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    param.Constants.Num32BitValues = values;
+    D3D12_ROOT_SIGNATURE_DESC rsd = {1, &param};
+    ID3DBlob *blob = nullptr;
+    ID3D12RootSignature *rs = nullptr;
+    if (SUCCEEDED(D3D12SerializeRootSignature(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &blob, nullptr))) {
+      device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), __uuidof(ID3D12RootSignature),
+                                  (void **)&rs);
+      blob->Release();
+    }
+    CHECK(T, !!rs == (values == 64));
+    if (rs)
+      rs->Release();
+  }
+}
+
 static void test_dxil_program_alone(ID3D12Device *device) {
   const char *T = "dxil_program_alone";
   D3D12_ROOT_SIGNATURE_DESC rsd = {};
@@ -5913,6 +5956,7 @@ static const IsolatedTest kIsolatedTests[] = {
     {"descriptor_handle_whole_heap", test_handle_whole_heap},
     {"descriptor_handle_32bit_guest", test_handle_32bit_guest},
     {"root_signature_blob", test_root_signature_blob},
+    {"no_root_signature", test_no_root_signature},
     {"list_after_allocator_reset", test_list_after_allocator_reset},
     {"write_inverted_box", test_write_inverted_box},
     {"write_buffer_immediate_bounds", test_write_buffer_immediate_bounds},

@@ -94,6 +94,11 @@ listed in `kIsolatedTests`; `./d3d11_test --only <name>` runs one.  They cover:
   a geometry shader and behind a hull shader
 - a command list finished with sixteen queries begun and not ended
 - a device released after a thread ended inside `ID3D11Multithread::Enter`
+- staging buffers written, copied and mapped again before the GPU is done
+- a fence wait after a dispatch that had no shader
+- a dispatch whose shader takes more group memory than Metal has, between two
+  that work
+- 140000 passes before one flush
 
 Shaders are compiled offline with fxc (SM 5.0), or with `D3DCompile` of
 Windows' `d3dcompiler_47.dll`, which fxc uses, and embedded as DXBC
@@ -377,6 +382,8 @@ hands it to one:
   byte of a buffer, footprint or subresource are made, and past it, with
   offsets and pitches up to 2^64 and 2^32, change nothing. Occlusion queries
   on a heap of timestamps stay inside it;
+- a pipeline without a root signature uses its shader's own, and one whose
+  shader has none either isn't made; a root signature over 64 DWORDs is refused;
 - a descriptor never written in a CPU-only heap, copied to a shader-visible
   one, reads as zero. Freed memory holds another buffer's address first, and
   the heaps have 65536 descriptors, as macOS zeroes smaller blocks itself.
