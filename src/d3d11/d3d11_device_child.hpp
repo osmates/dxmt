@@ -43,7 +43,7 @@ protected:
   MTLD3D11Device *const m_parent;
 
 private:
-  ComPrivateData m_privateData;
+  ConcurrentComPrivateData m_privateData;
 };
 
 /**

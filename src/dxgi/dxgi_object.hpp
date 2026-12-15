@@ -24,7 +24,7 @@ public:
   }
 
 private:
-  ComPrivateData private_data_;
+  ConcurrentComPrivateData private_data_;
 };
 
 template <typename Base, typename Device = IUnknown> class MTLDXGISubObject : public MTLDXGIObject<Base> {
