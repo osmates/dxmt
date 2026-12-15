@@ -1365,6 +1365,21 @@ static void test_dxil_operations(ID3D12Device *device) {
   }
 }
 
+// A structure of minimum precision values, each in 32 bits of its buffer.
+static void test_min_precision_store(ID3D12Device *device) {
+  const char *T = "min_precision_store";
+  // 1.5, 2.5, -7 and 9, and what the program makes of them
+  std::vector<UINT> words = {0x3fc00000, 0x40200000, (UINT)-7, 9, 0, 0, 0, 0};
+  const UINT expected[4] = {0x40400000, 0x40200000, (UINT)-21, 45};
+  CHECK(T, run_raw_buffer_cs(device, T, dxil_cs_min_precision_sm60,
+                             dxil_cs_min_precision_sm60_len, words, 1));
+  for (int i = 0; i < 4; i++) {
+    if (words[4 + i] != expected[i])
+      printf("[INFO] %s: member %d is 0x%x\n", T, i, words[4 + i]);
+    CHECK(T, words[4 + i] == expected[i]);
+  }
+}
+
 // Shader model 6.2's 32-bit denormal modes, the smallest normal float halved.
 // Each makes a pipeline, as 6.2 has no capability bit for them, and each runs
 // with the GPU's own handling: Metal may flush denormals and has no control
@@ -7223,6 +7238,7 @@ static const IsolatedTest kIsolatedTests[] = {
     {"signature_usage_masks", test_signature_usage_masks},
     {"dxil_operations", test_dxil_operations},
     {"dxil_clip", test_dxil_clip},
+    {"min_precision_store", test_min_precision_store},
     {"resolve_refused", test_resolve_refused},
     {"unsupported_calls", test_unsupported_calls},
     {"bundle", test_bundle},

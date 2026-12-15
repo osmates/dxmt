@@ -218,6 +218,8 @@ hands it to one:
 - the value of each arithmetic operation the converter takes
   (`cs_crafted_operations.ll`), where D3D defines one LLVM or Metal does not
   too: a division by 0, bits of 0, fields past bit 31, NaN and infinity;
+- a structured buffer of minimum precision values, stored by shader model 6.0
+  (`cs_min_precision_sm60.hlsl`);
 - `clip` followed by the rest of its block, derivatives and 16-bit integer
   inputs (`ps_clip_sm60.hlsl`): the pixel it keeps and the one it drops;
 - the programs of `views.hlsl`, from DXC's DXIL and fxc's DXBC, over views of
