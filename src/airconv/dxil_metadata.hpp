@@ -135,7 +135,6 @@ struct SignatureElement {
   uint32_t cols = 0;
   int32_t start_row = 0;
   int32_t start_col = 0;
-  uint32_t usage_mask = 0;
 };
 
 enum class EntryPropertyTag : uint32_t {

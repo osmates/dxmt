@@ -209,14 +209,11 @@ to_signature_msl_type_with_format(ComponentType type, air::MTLPixelFormat format
   }
 }
 
-uint32_t
-element_usage_mask(const SignatureElement &element) {
-  return element.usage_mask != 0 ? element.usage_mask : ((1u << element.cols) - 1u);
-}
-
+// From the columns the element declares, not its usage mask, which Mesa's compiler gives as x alone for inputs whose
+// other components the program reads.
 uint32_t
 element_register_mask(const SignatureElement &element) {
-  return element_usage_mask(element) << element.start_col;
+  return ((1u << element.cols) - 1u) << element.start_col;
 }
 
 llvm::Expected<std::string>

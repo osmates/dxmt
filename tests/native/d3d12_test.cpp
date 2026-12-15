@@ -1795,7 +1795,9 @@ static void test_gather_compare(ID3D12Device *device) {
 static bool draw_with_ps(ID3D12Device *device, const char *T,
                          const unsigned char *ps, unsigned length,
                          UINT *pixel, const unsigned char *vs = nullptr,
-                         unsigned vs_length = 0) {
+                         unsigned vs_length = 0,
+                         const float (*vertices)[8] = nullptr,
+                         D3D12_SHADER_BYTECODE gs = {}) {
   D3D12_ROOT_SIGNATURE_DESC rsd = {};
   ID3DBlob *blob = nullptr;
   ID3D12RootSignature *rs = nullptr;
@@ -1806,10 +1808,17 @@ static bool draw_with_ps(ID3D12Device *device, const char *T,
                               blob->GetBufferSize(),
                               __uuidof(ID3D12RootSignature), (void **)&rs);
   blob->Release();
+  const D3D12_INPUT_ELEMENT_DESC layout[] = {
+      {"TEXCOORD", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 0},
+      {"TEXCOORD", 1, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 16},
+  };
   D3D12_GRAPHICS_PIPELINE_STATE_DESC desc = {};
   desc.pRootSignature = rs;
+  if (vertices)
+    desc.InputLayout = {layout, 2};
   desc.VS = vs ? D3D12_SHADER_BYTECODE{vs, vs_length}
               : D3D12_SHADER_BYTECODE{dxil_vs_vertex_id, dxil_vs_vertex_id_len};
+  desc.GS = gs;
   desc.PS = {ps, length};
   desc.BlendState.RenderTarget[0].RenderTargetWriteMask =
       D3D12_COLOR_WRITE_ENABLE_ALL;
@@ -1846,14 +1855,23 @@ static bool draw_with_ps(ID3D12Device *device, const char *T,
   bd.SampleDesc.Count = 1;
   bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
   D3D12_HEAP_PROPERTIES defaults = {D3D12_HEAP_TYPE_DEFAULT},
-                        readback = {D3D12_HEAP_TYPE_READBACK};
-  ID3D12Resource *target = nullptr, *dst = nullptr;
+                        readback = {D3D12_HEAP_TYPE_READBACK},
+                        upload = {D3D12_HEAP_TYPE_UPLOAD};
+  ID3D12Resource *target = nullptr, *dst = nullptr, *vertex_buffer = nullptr;
   device->CreateCommittedResource(&defaults, D3D12_HEAP_FLAG_NONE, &td,
                                   D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr,
                                   __uuidof(ID3D12Resource), (void **)&target);
   device->CreateCommittedResource(&readback, D3D12_HEAP_FLAG_NONE, &bd,
                                   D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
                                   __uuidof(ID3D12Resource), (void **)&dst);
+  if (vertices) {
+    device->CreateCommittedResource(
+        &upload, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_GENERIC_READ,
+        nullptr, __uuidof(ID3D12Resource), (void **)&vertex_buffer);
+    void *mapped = nullptr;
+    if (vertex_buffer && SUCCEEDED(vertex_buffer->Map(0, nullptr, &mapped)))
+      memcpy(mapped, vertices, 4 * sizeof(*vertices));
+  }
   ID3D12DescriptorHeap *heap = nullptr;
   D3D12_DESCRIPTOR_HEAP_DESC hd = {D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1};
   device->CreateDescriptorHeap(&hd, __uuidof(ID3D12DescriptorHeap),
@@ -1887,6 +1905,12 @@ static bool draw_with_ps(ID3D12Device *device, const char *T,
     list->SetGraphicsRootSignature(rs);
     list->SetPipelineState(pso);
     list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+    if (vertex_buffer) {
+      D3D12_VERTEX_BUFFER_VIEW view = {vertex_buffer->GetGPUVirtualAddress(),
+                                       4 * sizeof(*vertices),
+                                       sizeof(*vertices)};
+      list->IASetVertexBuffers(0, 1, &view);
+    }
     list->DrawInstanced(4, 1, 0, 0);
     D3D12_RESOURCE_BARRIER barrier = {};
     barrier.Transition.pResource = target;
@@ -1916,7 +1940,8 @@ static bool draw_with_ps(ID3D12Device *device, const char *T,
   for (IUnknown *object :
        {(IUnknown *)fence, (IUnknown *)list, (IUnknown *)allocator,
         (IUnknown *)queue, (IUnknown *)heap, (IUnknown *)dst,
-        (IUnknown *)target, (IUnknown *)pso, (IUnknown *)rs})
+        (IUnknown *)vertex_buffer, (IUnknown *)target, (IUnknown *)pso,
+        (IUnknown *)rs})
     if (object)
       object->Release();
   return true;
@@ -2218,6 +2243,56 @@ static void test_unread_ps_input(ID3D12Device *device) {
   CHECK(T, pixel == 0xff669933);
 }
 
+// `container` with an input signature of TEXCOORD0 and TEXCOORD1, four floats
+// each, after its program, as a guest's driver makes a vertex shader's.
+static std::vector<unsigned char>
+with_texcoord_inputs(const unsigned char *container, unsigned length) {
+  uint32_t dxil;
+  memcpy(&dxil, container + 32, 4);
+  const uint32_t signature[] = {
+      0x4e475349u, 68, 2,   8, // ISGN, its size, its elements and where
+      56, 0, 0, 3, 0, 0xf0f,   // TEXCOORD0: name, index, value, float, row
+      56, 1, 0, 3, 1, 0xf0f,   // TEXCOORD1
+      0x43584554u, 0x44524f4fu, 0}; // "TEXCOORD"
+  const uint32_t program = length - dxil;
+  const uint32_t total = 40 + program + sizeof(signature);
+  const uint32_t header[] = {0x43425844u, 0, 0, 0, 0, 1, total, 2, 40,
+                             40 + program};
+  std::vector<unsigned char> out(total);
+  memcpy(out.data(), header, sizeof(header));
+  memcpy(out.data() + 40, container + dxil, program);
+  memcpy(out.data() + 40 + program, signature, sizeof(signature));
+  return out;
+}
+
+// Inputs and outputs whose usage masks name x alone while the programs read
+// and write all four components, as Mesa's compiler gives its inputs': from a
+// vertex buffer, between the shaders, with a geometry shader too, SV_Position
+// and SV_Target.
+static void test_signature_usage_masks(ID3D12Device *device) {
+  const char *T = "signature_usage_masks";
+  const float vertices[4][8] = {{-1, 1, 0, 1, 0.2f, 0.6f, 0.4f, 1},
+                                {1, 1, 0, 1, 0.2f, 0.6f, 0.4f, 1},
+                                {-1, -1, 0, 1, 0.2f, 0.6f, 0.4f, 1},
+                                {1, -1, 0, 1, 0.2f, 0.6f, 0.4f, 1}};
+  auto vs = with_texcoord_inputs(dxil_vs_crafted_usage_mask,
+                                 dxil_vs_crafted_usage_mask_len);
+  UINT pixel = 0;
+  CHECK(T, draw_with_ps(device, T, dxil_ps_crafted_usage_mask,
+                        dxil_ps_crafted_usage_mask_len, &pixel, vs.data(),
+                        vs.size(), vertices));
+  printf("[INFO] %s: pixel 0x%08x\n", T, pixel);
+  CHECK(T, pixel == 0xff669933);
+  pixel = 0;
+  CHECK(T, draw_with_ps(device, T, dxil_ps_crafted_usage_mask,
+                        dxil_ps_crafted_usage_mask_len, &pixel, vs.data(),
+                        vs.size(), vertices,
+                        {dxil_gs_crafted_usage_mask,
+                         dxil_gs_crafted_usage_mask_len}));
+  printf("[INFO] %s: with a geometry shader, pixel 0x%08x\n", T, pixel);
+  CHECK(T, pixel == 0xff669933);
+}
+
 static void test_shader_model_61_inputs(ID3D12Device *device) {
   const char *T = "shader_model_61_inputs";
   UINT pixel = 0;
@@ -2262,6 +2337,7 @@ int main() {
   test_gather_offsets(device);
   test_gather_compare(device);
   test_unread_ps_input(device);
+  test_signature_usage_masks(device);
   test_denorm_modes(device);
   test_shader_model_61_inputs(device);
   test_wave_ops_compute(device);
