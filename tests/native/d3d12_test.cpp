@@ -4963,6 +4963,375 @@ static void test_format_support(ID3D12Device *device) {
                options.TiledResourcesTier == D3D12_TILED_RESOURCES_TIER_NOT_SUPPORTED);
 }
 
+// Every feature the header names gets an answer: what DXMT has no code for is given as not supported, with the other
+// sizes and unknown features refused.
+static void test_feature_support(ID3D12Device *device) {
+  const char *T = "feature_support";
+  struct {
+    D3D12_FEATURE feature;
+    UINT size;
+    UINT inputs; // leading bytes the caller fills, here with 0
+  } unsupported[] = {
+      {D3D12_FEATURE_D3D12_OPTIONS5, sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS5), 0},
+      {D3D12_FEATURE_D3D12_OPTIONS6, sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS6), 0},
+      {D3D12_FEATURE_D3D12_OPTIONS8, sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS8), 0},
+      {D3D12_FEATURE_D3D12_OPTIONS9, sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS9), 0},
+      {D3D12_FEATURE_D3D12_OPTIONS10, sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS10), 0},
+      {D3D12_FEATURE_D3D12_OPTIONS11, sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS11), 0},
+      {D3D12_FEATURE_D3D12_OPTIONS13, sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS13), 0},
+      {D3D12_FEATURE_D3D12_OPTIONS14, sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS14), 0},
+      {D3D12_FEATURE_D3D12_OPTIONS15, sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS15), 0},
+      {D3D12_FEATURE_D3D12_OPTIONS17, sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS17), 0},
+      {D3D12_FEATURE_D3D12_OPTIONS18, sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS18), 0},
+      {D3D12_FEATURE_PROTECTED_RESOURCE_SESSION_SUPPORT, sizeof(D3D12_FEATURE_DATA_PROTECTED_RESOURCE_SESSION_SUPPORT),
+       4},
+      {D3D12_FEATURE_PROTECTED_RESOURCE_SESSION_TYPE_COUNT,
+       sizeof(D3D12_FEATURE_DATA_PROTECTED_RESOURCE_SESSION_TYPE_COUNT), 4},
+      {D3D12_FEATURE_EXISTING_HEAPS, sizeof(D3D12_FEATURE_DATA_EXISTING_HEAPS), 0},
+      {D3D12_FEATURE_SERIALIZATION, sizeof(D3D12_FEATURE_DATA_SERIALIZATION), 4},
+      {D3D12_FEATURE_CROSS_NODE, sizeof(D3D12_FEATURE_DATA_CROSS_NODE), 0},
+      {D3D12_FEATURE_DISPLAYABLE, sizeof(D3D12_FEATURE_DATA_DISPLAYABLE), 0},
+  };
+  for (const auto &u : unsupported) {
+    alignas(8) unsigned char data[64];
+    auto reset = [&] {
+      memset(data, 0xff, sizeof data);
+      memset(data, 0, u.inputs);
+    };
+    reset();
+    const HRESULT hr = device->CheckFeatureSupport(u.feature, data, u.size);
+    const bool answered = hr == S_OK && std::all_of(data, data + u.size, [](unsigned char b) { return !b; }) &&
+                          std::all_of(data + u.size, data + sizeof data, [](unsigned char b) { return b == 0xff; });
+    if (!answered)
+      printf("[INFO] %s: feature %u, 0x%08x\n", T, (UINT)u.feature, (UINT)hr);
+    CHECK(T, answered);
+    for (UINT size : {0u, u.size - 1, u.size + 1, u.size + 4}) {
+      reset();
+      CHECK(T, device->CheckFeatureSupport(u.feature, data, size) == E_INVALIDARG);
+      CHECK(T, std::all_of(data + u.inputs, data + sizeof data, [](unsigned char b) { return b == 0xff; }));
+    }
+    CHECK(T, device->CheckFeatureSupport(u.feature, nullptr, u.size) == E_INVALIDARG);
+  }
+
+  struct {
+    D3D12_COMMAND_LIST_TYPE type;
+    UINT priority;
+    BOOL supported;
+  } priorities[] = {
+      {D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_PRIORITY_NORMAL, TRUE},
+      {D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_QUEUE_PRIORITY_NORMAL, TRUE},
+      {D3D12_COMMAND_LIST_TYPE_COPY, D3D12_COMMAND_QUEUE_PRIORITY_NORMAL, TRUE},
+      {D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_PRIORITY_HIGH, FALSE},
+      {D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_PRIORITY_GLOBAL_REALTIME, FALSE},
+      {D3D12_COMMAND_LIST_TYPE_BUNDLE, D3D12_COMMAND_QUEUE_PRIORITY_NORMAL, FALSE},
+      {(D3D12_COMMAND_LIST_TYPE)77, D3D12_COMMAND_QUEUE_PRIORITY_NORMAL, FALSE},
+  };
+  for (const auto &p : priorities) {
+    D3D12_FEATURE_DATA_COMMAND_QUEUE_PRIORITY data = {p.type, p.priority, 2};
+    CHECK(T, device->CheckFeatureSupport(D3D12_FEATURE_COMMAND_QUEUE_PRIORITY, &data, sizeof data) == S_OK &&
+                 data.PriorityForTypeIsSupported == p.supported);
+    CHECK(T, device->CheckFeatureSupport(D3D12_FEATURE_COMMAND_QUEUE_PRIORITY, &data, sizeof data - 4) ==
+                 E_INVALIDARG);
+  }
+
+  GUID untouched = {0x12345678};
+  D3D12_FEATURE_DATA_PROTECTED_RESOURCE_SESSION_TYPES types = {0, 0, &untouched};
+  CHECK(T, device->CheckFeatureSupport(D3D12_FEATURE_PROTECTED_RESOURCE_SESSION_TYPES, &types, sizeof types) == S_OK);
+  types.Count = 1;
+  CHECK(T, device->CheckFeatureSupport(D3D12_FEATURE_PROTECTED_RESOURCE_SESSION_TYPES, &types, sizeof types) ==
+               E_INVALIDARG);
+  CHECK(T, untouched.Data1 == 0x12345678);
+  D3D12_FEATURE_DATA_QUERY_META_COMMAND meta = {};
+  CHECK(T, device->CheckFeatureSupport(D3D12_FEATURE_QUERY_META_COMMAND, &meta, sizeof meta) == E_INVALIDARG);
+  D3D12_FEATURE_DATA_SERIALIZATION node = {1};
+  CHECK(T, device->CheckFeatureSupport(D3D12_FEATURE_SERIALIZATION, &node, sizeof node) == E_INVALIDARG);
+  D3D12_FEATURE_DATA_D3D12_OPTIONS options = {};
+  CHECK(T, device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &options, sizeof options) == S_OK &&
+               !options.StandardSwizzle64KBSupported);
+
+  UINT64 data[8] = {};
+  for (UINT unknown : {9u, 11u, 13u, 17u, 26u, 29u, 35u, 38u, 48u, 1000u, 0xFFFFu, ~0u})
+    CHECK(T, FAILED(device->CheckFeatureSupport((D3D12_FEATURE)unknown, data, sizeof data)));
+}
+
+// A pipeline whose counts or enums DXMT's tables do not hold, or whose formats are no colour target's, makes no
+// pipeline, and one forced to more samples than the device has draws with those it has.
+static void test_pipeline_fields(ID3D12Device *device) {
+  const char *T = "pipeline_fields";
+  D3D12_ROOT_SIGNATURE_DESC rsd = {};
+  ID3DBlob *blob = nullptr;
+  ID3D12RootSignature *rs = nullptr;
+  CHECK(T, SUCCEEDED(D3D12SerializeRootSignature(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &blob, nullptr)));
+  CHECK(T, blob && SUCCEEDED(device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(),
+                                                         __uuidof(ID3D12RootSignature), (void **)&rs)));
+  D3D12_GRAPHICS_PIPELINE_STATE_DESC good = {};
+  good.pRootSignature = rs;
+  good.VS = {dxil_vs_unread_input, dxil_vs_unread_input_len};
+  good.PS = {dxil_ps_unread_input, dxil_ps_unread_input_len};
+  for (auto &target : good.BlendState.RenderTarget)
+    target = {FALSE, FALSE, D3D12_BLEND_ONE, D3D12_BLEND_ZERO, D3D12_BLEND_OP_ADD, D3D12_BLEND_ONE, D3D12_BLEND_ZERO,
+              D3D12_BLEND_OP_ADD, D3D12_LOGIC_OP_NOOP, D3D12_COLOR_WRITE_ENABLE_ALL};
+  good.SampleMask = UINT_MAX;
+  good.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+  good.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+  good.RasterizerState.DepthClipEnable = TRUE;
+  good.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_LESS;
+  good.DepthStencilState.FrontFace = {D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP,
+                                      D3D12_COMPARISON_FUNC_ALWAYS};
+  good.DepthStencilState.BackFace = good.DepthStencilState.FrontFace;
+  good.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+  good.NumRenderTargets = 1;
+  good.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+  good.SampleDesc.Count = 1;
+
+  using Desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC;
+  auto create = [&](const Desc &desc, ID3D12PipelineState **out = nullptr) {
+    ID3D12PipelineState *pso = nullptr;
+    const HRESULT hr = device->CreateGraphicsPipelineState(&desc, __uuidof(ID3D12PipelineState), (void **)&pso);
+    if (out)
+      *out = pso;
+    else if (pso)
+      pso->Release();
+    return hr;
+  };
+  auto blend = [](Desc &d) -> auto & {
+    d.BlendState.RenderTarget[0].BlendEnable = TRUE;
+    return d.BlendState.RenderTarget[0];
+  };
+  auto stencil = [](Desc &d) -> auto & {
+    d.DepthStencilState.StencilEnable = TRUE;
+    return d.DepthStencilState.BackFace;
+  };
+  const struct {
+    const char *name;
+    HRESULT expected;
+    std::function<void(Desc &)> change;
+  } cases[] = {
+      {"as it is", S_OK, [](Desc &) {}},
+      {"9 targets", E_INVALIDARG, [](Desc &d) { d.NumRenderTargets = 9; }},
+      {"33 targets", E_INVALIDARG, [](Desc &d) { d.NumRenderTargets = 33; }},
+      {"2^32 - 1 targets", E_INVALIDARG, [](Desc &d) { d.NumRenderTargets = ~0u; }},
+      {"write mask 255", S_OK, [](Desc &d) { d.BlendState.RenderTarget[0].RenderTargetWriteMask = 0xff; }},
+      {"blending", S_OK, [&](Desc &d) { blend(d); }},
+      {"blend 22", E_INVALIDARG, [&](Desc &d) { blend(d).SrcBlend = (D3D12_BLEND)22; }},
+      {"blend 200", E_INVALIDARG, [&](Desc &d) { blend(d).DestBlend = (D3D12_BLEND)200; }},
+      {"alpha blend 20", E_INVALIDARG, [&](Desc &d) { blend(d).SrcBlendAlpha = (D3D12_BLEND)20; }},
+      {"alpha blend -1", E_INVALIDARG, [&](Desc &d) { blend(d).DestBlendAlpha = (D3D12_BLEND)-1; }},
+      {"blend op 6", E_INVALIDARG, [&](Desc &d) { blend(d).BlendOp = (D3D12_BLEND_OP)6; }},
+      {"alpha blend op 70000", E_INVALIDARG, [&](Desc &d) { blend(d).BlendOpAlpha = (D3D12_BLEND_OP)70000; }},
+      {"blend 200, not blending", S_OK, [](Desc &d) { d.BlendState.RenderTarget[0].SrcBlend = (D3D12_BLEND)200; }},
+      {"depth function 9", E_INVALIDARG,
+       [](Desc &d) {
+         d.DepthStencilState.DepthEnable = TRUE;
+         d.DepthStencilState.DepthFunc = (D3D12_COMPARISON_FUNC)9;
+       }},
+      {"depth function 70000, no depth", S_OK,
+       [](Desc &d) { d.DepthStencilState.DepthFunc = (D3D12_COMPARISON_FUNC)70000; }},
+      {"stencil", S_OK, [&](Desc &d) { stencil(d); }},
+      {"stencil op 9", E_INVALIDARG, [&](Desc &d) { stencil(d).StencilPassOp = (D3D12_STENCIL_OP)9; }},
+      {"stencil fail op 200", E_INVALIDARG, [&](Desc &d) { stencil(d).StencilFailOp = (D3D12_STENCIL_OP)200; }},
+      {"stencil depth fail op 200", E_INVALIDARG,
+       [&](Desc &d) { stencil(d).StencilDepthFailOp = (D3D12_STENCIL_OP)200; }},
+      {"stencil function 70000", E_INVALIDARG,
+       [&](Desc &d) { stencil(d).StencilFunc = (D3D12_COMPARISON_FUNC)70000; }},
+      {"3 forced samples", E_INVALIDARG, [](Desc &d) { d.RasterizerState.ForcedSampleCount = 3; }},
+      {"32 forced samples", E_INVALIDARG, [](Desc &d) { d.RasterizerState.ForcedSampleCount = 32; }},
+  };
+  for (const auto &c : cases) {
+    Desc desc = good;
+    c.change(desc);
+    const HRESULT hr = create(desc);
+    if (hr != c.expected)
+      printf("[INFO] %s: %s, 0x%08x\n", T, c.name, (UINT)hr);
+    CHECK(T, hr == c.expected);
+  }
+
+  UINT made = 0, refused = 0, wrong = 0;
+  for (UINT f = 1; f <= 191; f++) {
+    D3D12_FEATURE_DATA_FORMAT_SUPPORT support = {(DXGI_FORMAT)f};
+    if (FAILED(device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &support, sizeof support)))
+      continue;
+    Desc desc = good;
+    desc.RTVFormats[0] = (DXGI_FORMAT)f;
+    const HRESULT hr = create(desc);
+    made += SUCCEEDED(hr);
+    refused += hr == E_INVALIDARG;
+    if ((hr == E_INVALIDARG) == !!(support.Support1 & D3D12_FORMAT_SUPPORT1_RENDER_TARGET)) {
+      printf("[INFO] %s: target format %u, 0x%08x\n", T, f, (UINT)hr);
+      wrong++;
+    }
+  }
+  printf("[INFO] %s: %u formats drawn to, %u refused\n", T, made, refused);
+  CHECK(T, made > 20 && refused > 20 && wrong == 0);
+
+  for (UINT samples : {1u, 2u, 4u, 8u, 16u}) {
+    Desc desc = good;
+    desc.NumRenderTargets = 0;
+    desc.RTVFormats[0] = DXGI_FORMAT_UNKNOWN;
+    desc.RasterizerState.ForcedSampleCount = samples;
+    ID3D12PipelineState *pso = nullptr;
+    CHECK(T, SUCCEEDED(create(desc, &pso)));
+    OneList one(device);
+    if (pso && one.ok()) {
+      const D3D12_VIEWPORT viewport = {0, 0, 4, 4, 0, 1};
+      const D3D12_RECT scissor = {0, 0, 4, 4};
+      one.list->SetPipelineState(pso);
+      one.list->SetGraphicsRootSignature(rs);
+      one.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+      one.list->RSSetViewports(1, &viewport);
+      one.list->RSSetScissorRects(1, &scissor);
+      one.list->DrawInstanced(3, 1, 0, 0);
+      CHECK(T, one.run());
+    }
+    if (pso)
+      pso->Release();
+  }
+  CHECK(T, device->GetDeviceRemovedReason() == S_OK);
+  for (IUnknown *object : {(IUnknown *)blob, (IUnknown *)rs})
+    if (object)
+      object->Release();
+}
+
+// Copies that leave a buffer, a footprint or a subresource change nothing, and the ones up to the end are made.
+static void test_copy_bounds(ID3D12Device *device) {
+  const char *T = "copy_bounds";
+  constexpr UINT64 kSize = 4096;
+  auto *pattern = make_buffer(device, D3D12_HEAP_TYPE_UPLOAD, kSize);
+  auto *target = make_buffer(device, D3D12_HEAP_TYPE_DEFAULT, kSize);
+  auto *back = make_buffer(device, D3D12_HEAP_TYPE_READBACK, kSize);
+  auto *texture = make_texture(device, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_NONE);
+  auto *blocks = make_texture(device, DXGI_FORMAT_BC1_UNORM, D3D12_RESOURCE_FLAG_NONE);
+  UINT *words = nullptr;
+  CHECK(T, pattern && target && back && texture && blocks && SUCCEEDED(pattern->Map(0, nullptr, (void **)&words)));
+  if (!words)
+    return;
+  for (UINT i = 0; i < kSize / 4; i++)
+    words[i] = 0x01010101 * (i % 251 + 1);
+  const UINT extent = (UINT)texture->GetDesc().Width;
+
+  auto at = [](ID3D12Resource *buffer, UINT64 offset, UINT width, UINT height, UINT pitch,
+               DXGI_FORMAT format = DXGI_FORMAT_R8G8B8A8_UNORM) {
+    D3D12_TEXTURE_COPY_LOCATION location = {buffer, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
+    location.PlacedFootprint = {offset, {format, width, height, 1, pitch}};
+    return location;
+  };
+  auto whole = [](ID3D12Resource *resource) {
+    D3D12_TEXTURE_COPY_LOCATION location = {resource, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+    return location;
+  };
+  // The words of `target` that `record` leaves changed, from zeros.
+  auto changed = [&](auto record) {
+    OneList one(device);
+    if (!one.ok())
+      return ~0u;
+    auto *zeros = make_buffer(device, D3D12_HEAP_TYPE_UPLOAD, kSize);
+    one.list->CopyBufferRegion(target, 0, zeros, 0, kSize);
+    record(one.list);
+    one.list->CopyBufferRegion(back, 0, target, 0, kSize);
+    const bool ran = one.run();
+    zeros->Release();
+    UINT *read = nullptr, count = 0;
+    if (!ran || FAILED(back->Map(0, nullptr, (void **)&read)))
+      return ~0u;
+    for (UINT i = 0; i < kSize / 4; i++)
+      count += !!read[i];
+    back->Unmap(0, nullptr);
+    return count;
+  };
+
+  struct {
+    UINT64 dst, src, size;
+    UINT words;
+  } buffers[] = {
+      {0, 0, kSize, kSize / 4},      {kSize - 16, 0, 16, 4},   {kSize - 16, 0, 20, 0}, {0, kSize - 16, 20, 0},
+      {kSize, 0, 4, 0},              {1ull << 40, 0, 16, 0},   {0, 1ull << 40, 16, 0}, {0, 0, ~0ull, 0},
+      {~0ull - 3, 0, 16, 0},         {0, ~0ull - 3, 16, 0},    {0, 0, 0, 0},
+  };
+  for (const auto &b : buffers) {
+    const UINT count = changed([&](auto *list) { list->CopyBufferRegion(target, b.dst, pattern, b.src, b.size); });
+    if (count != b.words)
+      printf("[INFO] %s: buffer %llx, %llx, %llx: %u words\n", T, (unsigned long long)b.dst, (unsigned long long)b.src,
+             (unsigned long long)b.size, count);
+    CHECK(T, count == b.words);
+  }
+
+  // A 4x4 box through the texture and back, so a refused copy leaves the zeros the texture was cleared with.
+  const D3D12_BOX box = {0, 0, 0, 4, 4, 1};
+  struct {
+    const char *name;
+    D3D12_TEXTURE_COPY_LOCATION upload, readback;
+    UINT x, y, z, read_x;
+    D3D12_BOX box;
+    UINT words;
+  } textures[] = {
+      {"4x4", at(pattern, 0, 4, 4, 256), at(target, 0, 4, 4, 256), 0, 0, 0, 0, box, 16},
+      {"the last bytes", at(pattern, kSize - 784, 4, 4, 256), at(target, kSize - 784, 4, 4, 256), 0, 0, 0, 0, box, 16},
+      {"upload 4 bytes past", at(pattern, kSize - 780, 4, 4, 256), at(target, 0, 4, 4, 256), 0, 0, 0, 0, box, 0},
+      {"upload 2^40 past", at(pattern, 1ull << 40, 4, 4, 256), at(target, 0, 4, 4, 256), 0, 0, 0, 0, box, 0},
+      {"upload offset 2^64 - 256", at(pattern, ~0ull - 255, 4, 4, 256), at(target, 0, 4, 4, 256), 0, 0, 0, 0, box, 0},
+      {"upload pitch 2^32 - 256", at(pattern, 0, 4, 4, ~0u - 255), at(target, 0, 4, 4, 256), 0, 0, 0, 0, box, 0},
+      {"upload of 2^20 texels", at(pattern, 0, 1 << 20, 1 << 20, 256), at(target, 0, 4, 4, 256), 0, 0, 0, 0,
+       {0, 0, 0, 1 << 20, 1 << 20, 1}, 0},
+      {"upload past the width", at(pattern, 0, 4, 4, 256), at(target, 0, 4, 4, 256), extent - 2, 0, 0, 0, box, 0},
+      {"upload at 2^32 - 4", at(pattern, 0, 4, 4, 256), at(target, 0, 4, 4, 256), ~0u - 3, 0, 0, 0, box, 0},
+      {"upload at depth 1", at(pattern, 0, 4, 4, 256), at(target, 0, 4, 4, 256), 0, 0, 1, 0, box, 0},
+      {"readback 4 bytes past", at(pattern, 0, 4, 4, 256), at(target, kSize - 780, 4, 4, 256), 0, 0, 0, 0, box, 0},
+      {"readback at x 2^32 - 4", at(pattern, 0, 4, 4, 256), at(target, 0, 4, 4, 256), 0, 0, 0, ~0u - 3, box, 0},
+  };
+  for (const auto &t : textures) {
+    const UINT count = changed([&](auto *list) {
+      auto clear = at(target, 0, extent, extent, 256);
+      const auto subresource = whole(texture);
+      const D3D12_BOX all = {0, 0, 0, std::min(extent, 64u), std::min(extent, 4u), 1};
+      list->CopyTextureRegion(&subresource, 0, 0, 0, &clear, &all);
+      list->CopyTextureRegion(&subresource, t.x, t.y, t.z, &t.upload, &t.box);
+      list->CopyTextureRegion(&t.readback, t.read_x, 0, 0, &subresource, &box);
+    });
+    if (count != t.words)
+      printf("[INFO] %s: %s, %u words\n", T, t.name, count);
+    CHECK(T, count == t.words);
+  }
+  // A texture's box past its width, and one to a buffer with as little room as its blocks take.
+  CHECK(T, changed([&](auto *list) {
+             const auto out = at(target, 0, 64, 4, 256);
+             const auto subresource = whole(texture);
+             const D3D12_BOX past = {extent, 0, 0, extent + 4, 4, 1};
+             list->CopyTextureRegion(&out, 0, 0, 0, &subresource, &past);
+           }) == 0);
+  CHECK(T, changed([&](auto *list) {
+             const auto in = at(pattern, kSize - 8, 4, 4, 256, DXGI_FORMAT_BC1_UNORM);
+             const auto out = at(target, kSize - 8, 4, 4, 256, DXGI_FORMAT_BC1_UNORM);
+             const auto subresource = whole(blocks);
+             list->CopyTextureRegion(&subresource, 0, 0, 0, &in, nullptr);
+             list->CopyTextureRegion(&out, 0, 0, 0, &subresource, &box);
+           }) == 2);
+
+  // A resolve to the end of the buffer, then past it, and an occlusion query on a heap of timestamps.
+  D3D12_QUERY_HEAP_DESC qd = {D3D12_QUERY_HEAP_TYPE_TIMESTAMP, 64};
+  ID3D12QueryHeap *heap = nullptr;
+  CHECK(T, SUCCEEDED(device->CreateQueryHeap(&qd, __uuidof(ID3D12QueryHeap), (void **)&heap)));
+  if (heap) {
+    CHECK(T, changed([&](auto *list) {
+               list->CopyBufferRegion(target, 0, pattern, 0, kSize);
+               for (UINT i = 0; i < 64; i++) {
+                 list->BeginQuery(heap, D3D12_QUERY_TYPE_OCCLUSION, i);
+                 list->EndQuery(heap, D3D12_QUERY_TYPE_OCCLUSION, i);
+               }
+               list->ResolveQueryData(heap, D3D12_QUERY_TYPE_OCCLUSION, 0, 64, target, kSize - 64 * 8);
+             }) == kSize / 4 - 128);
+    for (UINT64 offset : {kSize - 64 * 8 + 8, kSize, 1ull << 50, ~0ull - 7})
+      CHECK(T, changed([&](auto *list) {
+                 list->CopyBufferRegion(target, 0, pattern, 0, kSize);
+                 list->ResolveQueryData(heap, D3D12_QUERY_TYPE_OCCLUSION, 0, 64, target, offset);
+               }) == kSize / 4);
+    heap->Release();
+  }
+  CHECK(T, device->GetDeviceRemovedReason() == S_OK);
+  for (auto *object : {pattern, target, back, texture, blocks})
+    if (object)
+      object->Release();
+}
+
 struct IsolatedTest {
   const char *name;
   void (*run)(ID3D12Device *);
@@ -4996,6 +5365,9 @@ static const IsolatedTest kIsolatedTests[] = {
     {"every_view_format", test_every_view_format},
     {"large_buffer_views", test_large_buffer_views},
     {"format_support", test_format_support},
+    {"feature_support", test_feature_support},
+    {"pipeline_fields", test_pipeline_fields},
+    {"copy_bounds", test_copy_bounds},
 };
 
 // Runs `test` in a copy of this program, `--only <name>`, and takes its counts

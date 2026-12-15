@@ -2344,6 +2344,122 @@ test_clear_view_uav(Ctx &c) {
   }
 }
 
+/* A state whose enums DXMT's tables do not hold makes no state, and a pass
+ * with no target takes a viewport and a sample count past the device's. */
+static void
+test_state_fields(Ctx &c) {
+  const char *T = "state_fields";
+  Com<ID3D11Device1> device1;
+  CHECK_HR(T, c.device->QueryInterface(__uuidof(ID3D11Device1), (void **)&device1));
+
+  auto blend = [&](auto change) {
+    D3D11_BLEND_DESC bd = {};
+    for (auto &target : bd.RenderTarget)
+      target = {FALSE, D3D11_BLEND_ONE, D3D11_BLEND_ZERO, D3D11_BLEND_OP_ADD, D3D11_BLEND_ONE, D3D11_BLEND_ZERO,
+                D3D11_BLEND_OP_ADD, D3D11_COLOR_WRITE_ENABLE_ALL};
+    bd.RenderTarget[0].BlendEnable = TRUE;
+    change(bd);
+    Com<ID3D11BlendState> state;
+    return c.device->CreateBlendState(&bd, &state);
+  };
+  CHECK_HR(T, blend([](D3D11_BLEND_DESC &) {}));
+  CHECK_HR(T, blend([](D3D11_BLEND_DESC &d) { d.RenderTarget[0].RenderTargetWriteMask = 0xff; }));
+  CHECK_HR(T, blend([](D3D11_BLEND_DESC &d) { d.RenderTarget[1].SrcBlend = (D3D11_BLEND)200; }));
+  CHECK(T, blend([](D3D11_BLEND_DESC &d) { d.RenderTarget[0].SrcBlend = (D3D11_BLEND)200; }) == E_INVALIDARG);
+  CHECK(T, blend([](D3D11_BLEND_DESC &d) { d.RenderTarget[0].DestBlendAlpha = (D3D11_BLEND)20; }) == E_INVALIDARG);
+  CHECK(T, blend([](D3D11_BLEND_DESC &d) { d.RenderTarget[0].BlendOp = (D3D11_BLEND_OP)6; }) == E_INVALIDARG);
+  CHECK(T, blend([](D3D11_BLEND_DESC &d) {
+          d.IndependentBlendEnable = TRUE;
+          d.RenderTarget[7].BlendEnable = TRUE;
+          d.RenderTarget[7].BlendOpAlpha = (D3D11_BLEND_OP)-1;
+        }) == E_INVALIDARG);
+
+  auto depth = [&](auto change) {
+    const D3D11_DEPTH_STENCILOP_DESC keep = {D3D11_STENCIL_OP_KEEP, D3D11_STENCIL_OP_KEEP, D3D11_STENCIL_OP_KEEP,
+                                             D3D11_COMPARISON_ALWAYS};
+    D3D11_DEPTH_STENCIL_DESC dd = {TRUE, D3D11_DEPTH_WRITE_MASK_ALL, D3D11_COMPARISON_LESS, TRUE, 0xff, 0xff, keep,
+                                   keep};
+    change(dd);
+    Com<ID3D11DepthStencilState> state;
+    return c.device->CreateDepthStencilState(&dd, &state);
+  };
+  CHECK_HR(T, depth([](D3D11_DEPTH_STENCIL_DESC &) {}));
+  CHECK(T, depth([](D3D11_DEPTH_STENCIL_DESC &d) { d.DepthFunc = (D3D11_COMPARISON_FUNC)70000; }) == E_INVALIDARG);
+  CHECK(T, depth([](D3D11_DEPTH_STENCIL_DESC &d) { d.FrontFace.StencilPassOp = (D3D11_STENCIL_OP)200; }) ==
+               E_INVALIDARG);
+  CHECK(T, depth([](D3D11_DEPTH_STENCIL_DESC &d) { d.BackFace.StencilFunc = (D3D11_COMPARISON_FUNC)9; }) ==
+               E_INVALIDARG);
+
+  auto sampler = [&](UINT mode) {
+    D3D11_SAMPLER_DESC sd = {};
+    sd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+    sd.AddressU = sd.AddressV = D3D11_TEXTURE_ADDRESS_WRAP;
+    sd.AddressW = (D3D11_TEXTURE_ADDRESS_MODE)mode;
+    sd.MaxLOD = D3D11_FLOAT32_MAX;
+    Com<ID3D11SamplerState> state;
+    return c.device->CreateSamplerState(&sd, &state);
+  };
+  CHECK_HR(T, sampler(D3D11_TEXTURE_ADDRESS_MIRROR_ONCE));
+  CHECK(T, sampler(0) == E_INVALIDARG && sampler(6) == E_INVALIDARG && sampler(~0u) == E_INVALIDARG);
+
+  auto rasterizer = [&](UINT samples, ID3D11RasterizerState1 **state) {
+    D3D11_RASTERIZER_DESC1 rd = {D3D11_FILL_SOLID, D3D11_CULL_NONE};
+    rd.DepthClipEnable = TRUE;
+    rd.ForcedSampleCount = samples;
+    return device1->CreateRasterizerState1(&rd, state);
+  };
+  Com<ID3D11RasterizerState1> refused;
+  CHECK(T, rasterizer(3, &refused) == E_INVALIDARG && rasterizer(32, &refused) == E_INVALIDARG);
+
+  D3D11_BUFFER_DESC bd = {256, D3D11_USAGE_DEFAULT, D3D11_BIND_UNORDERED_ACCESS, 0,
+                          D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS, 0};
+  Com<ID3D11Buffer> buffer, vertices;
+  Com<ID3D11UnorderedAccessView> uav;
+  CHECK_HR(T, c.device->CreateBuffer(&bd, nullptr, &buffer));
+  D3D11_UNORDERED_ACCESS_VIEW_DESC ud = {DXGI_FORMAT_R32_TYPELESS, D3D11_UAV_DIMENSION_BUFFER};
+  ud.Buffer = {0, 64, D3D11_BUFFER_UAV_FLAG_RAW};
+  CHECK_HR(T, c.device->CreateUnorderedAccessView(buffer, &ud, &uav));
+  bd = {sizeof(kQuadLeft), D3D11_USAGE_DEFAULT, D3D11_BIND_VERTEX_BUFFER};
+  D3D11_SUBRESOURCE_DATA init = {kQuadLeft, 0, 0};
+  CHECK_HR(T, c.device->CreateBuffer(&bd, &init, &vertices));
+  Com<ID3D11VertexShader> vs;
+  Com<ID3D11PixelShader> ps;
+  Com<ID3D11InputLayout> layout;
+  CHECK_HR(T, c.device->CreateVertexShader(dxbc_vs_pass, sizeof(dxbc_vs_pass), nullptr, &vs));
+  CHECK_HR(T, c.device->CreatePixelShader(dxbc_ps_color, sizeof(dxbc_ps_color), nullptr, &ps));
+  CHECK_HR(T, c.device->CreateInputLayout(kLayout, 3, dxbc_vs_pass, sizeof(dxbc_vs_pass), &layout));
+  const struct {
+    UINT samples;
+    float width, height;
+  } passes[] = {{0, 4, 4},      {1, 4, 4},     {4, 4, 4},      {8, 4, 4},    {16, 4, 4},
+                {0, 70000, 4},  {0, 4, 70000}, {0, 1e30f, 4},  {0, -4, 4},   {0, NAN, 4}};
+  for (auto &p : passes) {
+    Com<ID3D11RasterizerState1> state;
+    CHECK_HR(T, rasterizer(p.samples, &state));
+    const UINT stride = sizeof(Vertex), offset = 0;
+    const D3D11_VIEWPORT viewport = {0, 0, p.width, p.height, 0, 1};
+    c.ctx->OMSetRenderTargetsAndUnorderedAccessViews(0, nullptr, nullptr, 0, 1, &uav, nullptr);
+    c.ctx->RSSetState(state);
+    c.ctx->RSSetViewports(1, &viewport);
+    c.ctx->IASetVertexBuffers(0, 1, &vertices, &stride, &offset);
+    c.ctx->IASetInputLayout(layout);
+    c.ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    c.ctx->VSSetShader(vs, nullptr, 0);
+    c.ctx->PSSetShader(ps, nullptr, 0);
+    c.ctx->Draw(6, 0);
+    D3D11_QUERY_DESC qd = {D3D11_QUERY_EVENT, 0};
+    Com<ID3D11Query> query;
+    CHECK_HR(T, c.device->CreateQuery(&qd, &query));
+    c.ctx->End(query);
+    c.ctx->Flush();
+    BOOL done = FALSE;
+    for (int i = 0; i < 300 && c.ctx->GetData(query, &done, sizeof(done), 0) != S_OK; i++)
+      usleep(10000);
+    CHECK(T, done && c.device->GetDeviceRemovedReason() == S_OK);
+    c.ctx->ClearState();
+  }
+}
+
 int
 main(int argc, char **argv) {
   g_out = stdout;
@@ -2415,6 +2531,7 @@ main(int argc, char **argv) {
   test_unsupported_calls(c);
   test_view_limits(c);
   test_clear_view_uav(c);
+  test_state_fields(c);
 
   emit("[SUMMARY] passed=%d failed=%d", g_passes, g_fails);
   if (g_out != stdout)

@@ -43,7 +43,10 @@ Covers:
   kind of view of a colour and of a depth texture is made and cleared, or
   refused. Metal ends the process on a view it cannot make;
 - `ClearView` on typed, raw and structured buffer UAVs clears the view's 16
-  words, or the 4 a rect names from the view's start.
+  words, or the 4 a rect names from the view's start;
+- a blend, depth or stencil state past D3D's enums, a sampler with no address
+  mode and a rasterizer state with no sample count are refused, and draws with
+  no target take 1 to 16 forced samples and viewports of any width.
 
 R8G8_B8G8 and G8R8_G8B8 are checked in D3D's layout, two bytes a texel in
 pairs of four bytes: UpdateSubresource of the whole texture, of a box and
@@ -313,11 +316,22 @@ hands it to one:
   window. Each counts in `dxmt_unsupported_calls` under its kind;
 - `CheckFeatureSupport` claims no tiled, video, overlay or logic-op format
   support, each of the formats it gives as render targets makes one, BC7 is
-  sampled only, and integers do not resolve.
+  sampled only, and integers do not resolve;
+- every feature `d3d12.h` names gets an answer, not supported where DXMT has
+  nothing, such as queue priorities past normal, with a size of its own only;
+  unknown features fail;
+- a pipeline with more than 8 targets, a blend, depth or stencil enum past
+  D3D's, or a sample count that is none is refused, and so is one for each
+  DXGI format that is no colour target. One forced to 8 or 16 samples draws
+  with the most the device has;
+- `CopyBufferRegion`, `CopyTextureRegion` and `ResolveQueryData` up to the last
+  byte of a buffer, footprint or subresource are made, and past it, with
+  offsets and pitches up to 2^64 and 2^32, change nothing. Occlusion queries
+  on a heap of timestamps stay inside it.
 
 The handle, heap, root signature, allocator, box, `WriteBufferImmediate`,
-clear, queue, fence, view, resolve, bundle and unsupported call cases run
-each in a process of their own (`d3d12_test --only <name>`), so one that
+clear, queue, fence, view, resolve, bundle, unsupported call, feature,
+pipeline field and copy cases run each in a process of their own (`d3d12_test --only <name>`), so one that
 crashes the library counts as a failure and the rest still run.
 
 Its DXIL shaders are compiled offline with dxc and embedded (`shaders_dxil.h`,
