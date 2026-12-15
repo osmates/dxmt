@@ -443,6 +443,8 @@ initialize_pixel_signature(dxmt::dxbc::SM50ShaderInternal *shader) {
       continue;
     }
 
+    if (element.semantic_kind == SemanticKind::Barycentrics)
+      return unsupported("dxil: SV_Barycentrics, which the device does not offer");
     if (element.start_row < 0 || element.start_col < 0)
       return unsupported("dxil: unsupported pixel shader input layout");
     uint32_t reg = (uint32_t)element.start_row;
@@ -549,8 +551,6 @@ initialize_pixel_signature(dxmt::dxbc::SM50ShaderInternal *shader) {
       });
       break;
     }
-    case SemanticKind::Barycentrics:
-      return unsupported("dxil: SV_Barycentrics, which the device does not offer");
     default:
       return unsupported(
           "dxil: unsupported pixel shader input semantic " + std::to_string((uint32_t)element.semantic_kind)
@@ -1100,11 +1100,20 @@ initialize_shader(dxmt::dxbc::SM50ShaderInternal *shader, const Info &info) {
       auto *callee = ci->getCalledFunction();
       if (!callee || !callee->getName().startswith("dx.op."))
         continue;
+      if (ci->arg_size() < 1)
+        continue;
       auto opcode = asU32(ci->getArgOperand(0));
       if (!opcode)
         continue;
+      // The emitters read operands at fixed places, which the op's declaration may not have.
+      if (ci->arg_size() < DxilOpOperandCount(*opcode))
+        return llvm::make_error<UnsupportedFeature>(
+            "dxil: dxil op " + std::to_string(*opcode) + " with " + std::to_string(ci->arg_size()) + " operands"
+        );
 
       auto record_usage = [&](bool read, bool written, bool sampled, bool compared) -> llvm::Error {
+        if (ci->arg_size() < 2)
+          return llvm::make_error<UnsupportedFeature>("dxil: resource op " + std::to_string(*opcode) + " without a handle");
         auto key = resolve_handle(ci->getArgOperand(1));
         if (!key)
           return key.takeError();
@@ -1141,11 +1150,13 @@ initialize_shader(dxmt::dxbc::SM50ShaderInternal *shader, const Info &info) {
       }
       case kOpTextureLoad:
       case kOpBufferLoad:
+      case kOpRawBufferLoad:
         if (auto err = record_usage(true, false, false, false))
           return err;
         break;
       case kOpTextureStore:
       case kOpBufferStore:
+      case kOpRawBufferStore:
         if (auto err = record_usage(false, true, false, false))
           return err;
         break;
