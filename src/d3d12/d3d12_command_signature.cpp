@@ -110,7 +110,13 @@ public:
 
   HRESULT
   Initialize(const D3D12_COMMAND_SIGNATURE_DESC *pDesc, ID3D12RootSignature *pRootSignature) {
+    // Every root argument and vertex buffer slot once, an index buffer and the draw or dispatch.
+    constexpr UINT kMaxArguments = D3D12_MAX_ROOT_COST + D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT + 2;
+    if (!pDesc || !pDesc->pArgumentDescs || pDesc->NumArgumentDescs > kMaxArguments)
+      return E_INVALIDARG;
+
     std::stringstream source;
+    uint32_t root_dwords = 0;
     D3D12_INDIRECT_ARGUMENT_TYPE side_effect = ~(D3D12_INDIRECT_ARGUMENT_TYPE){};
     UpdateRootArguments = false;
     UpdateVertexBuffers = false;
@@ -143,6 +149,8 @@ public:
         break;
       }
       case D3D12_INDIRECT_ARGUMENT_TYPE_VERTEX_BUFFER_VIEW: {
+        if (arg.VertexBuffer.Slot >= D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT)
+          return E_INVALIDARG;
         UpdateVertexBuffers = true;
         source << "d3d12_vertex_buffer_view vb_" << i << ";\n";
         break;
@@ -164,6 +172,7 @@ public:
         if (arg.Constant.DestOffsetIn32BitValues > slot_dwords ||
             arg.Constant.Num32BitValuesToSet > slot_dwords - arg.Constant.DestOffsetIn32BitValues)
           return E_INVALIDARG;
+        root_dwords += arg.Constant.Num32BitValuesToSet;
         for (unsigned j = 0; j < arg.Constant.Num32BitValuesToSet; j++) {
           source << "uint constant_" << i << "_" << j << ";\n";
         }
@@ -171,16 +180,19 @@ public:
       }
       case D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT_BUFFER_VIEW: {
         UpdateRootArguments = true;
+        root_dwords += 2;
         source << "ulong cb_" << i << ";\n";
         break;
       }
       case D3D12_INDIRECT_ARGUMENT_TYPE_SHADER_RESOURCE_VIEW: {
         UpdateRootArguments = true;
+        root_dwords += 2;
         source << "ulong srv_" << i << ";\n";
         break;
       }
       case D3D12_INDIRECT_ARGUMENT_TYPE_UNORDERED_ACCESS_VIEW: {
         UpdateRootArguments = true;
+        root_dwords += 2;
         source << "ulong uav_" << i << ";\n";
         break;
       }
@@ -191,6 +203,8 @@ public:
       default:
         return E_INVALIDARG;
       }
+      if (root_dwords > D3D12_MAX_ROOT_COST)
+        return E_INVALIDARG;
     }
     source << "};\n\n";
 
