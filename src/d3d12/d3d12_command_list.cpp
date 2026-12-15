@@ -236,7 +236,11 @@ CopyInFootprint(
 // `Graphics`CommandList is a really confusing name
 class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12GraphicsCommandList> {
 
+  const D3D12_COMMAND_LIST_TYPE type_;
+
   Com<MTLD3D12CommandAllocatorImpl, false> allocator_;
+  // The allocator's number for this recording, zero once closed.
+  uint64_t recording_ = 0;
 
   EncoderType list_current_encoder_type_ = EncoderType::Null;
 
@@ -287,7 +291,9 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
   CommandListOcclusionQueryState occlusion_query_state_;
 
 public:
-  MTLD3D12GraphicsCommandListImpl(MTLD3D12Device *pDevice) : MTLD3D12DeviceChild<MTLD3D12GraphicsCommandList>(pDevice) {}
+  MTLD3D12GraphicsCommandListImpl(MTLD3D12Device *pDevice, D3D12_COMMAND_LIST_TYPE Type) :
+      MTLD3D12DeviceChild<MTLD3D12GraphicsCommandList>(pDevice),
+      type_(Type) {}
 
   ~MTLD3D12GraphicsCommandListImpl() {}
 
@@ -340,26 +346,33 @@ public:
     dirty_state_.clrAll();
   }
 
+  // On failure the list stays as it was: closed, with what it recorded last.
   HRESULT
   Initialize(ID3D12CommandAllocator *pAllocator, ID3D12PipelineState *pInitialPipelineState) {
     auto allocator = static_cast<MTLD3D12CommandAllocatorImpl *>(pAllocator);
+    if (allocator->Type() != type_)
+      return E_INVALIDARG;
+    HRESULT hr = allocator->StartRecord(&entry, &recording_, &allocator_generation_);
+    if (FAILED(hr))
+      return hr;
 
     if (allocator_ != allocator)
       allocator_ = allocator;
-
     ResetState(pInitialPipelineState);
-
-    encoder_count = std::numeric_limits<size_t>::max();
+    encoder_count = 0;
     visibility_result_count = 0;
-    // Stays unexecutable if the allocator is already recording another list.
-    allocator_generation_ = ~0ull;
-    return allocator_->StartRecord(&entry, &allocator_generation_);
+    return S_OK;
+  }
+
+  // Every call that records starts with this: another list may be recording into the allocator by now.
+  bool
+  Recording() const {
+    return recording_ && allocator_->Records(recording_);
   }
 
   bool
   IsExecutable() final {
-    return encoder_count != std::numeric_limits<size_t>::max() && cmdlist_valid_ &&
-           allocator_->Generation() == allocator_generation_;
+    return !recording_ && entry && cmdlist_valid_ && allocator_->Generation() == allocator_generation_;
   }
 
   HRESULT
@@ -386,12 +399,12 @@ public:
 
   D3D12_COMMAND_LIST_TYPE STDMETHODCALLTYPE
   GetType() {
-    return D3D12_COMMAND_LIST_TYPE_DIRECT;
+    return type_;
   }
 
   HRESULT STDMETHODCALLTYPE
   Close() {
-    if (encoder_count < std::numeric_limits<size_t>::max())
+    if (!recording_)
       return E_FAIL; // the command list has already been closed
 
     if (!occlusion_query_state_.Flush([this](auto info) { ResolveOcclusionQueryData(info); })) {
@@ -402,6 +415,7 @@ public:
     EndCommandListPass();
     visibility_result_count = vro_state_.reset();
     HRESULT hr = allocator_->EndRecord(&encoder_count);
+    recording_ = 0;
     if (FAILED(hr))
       cmdlist_valid_ = false;
     if (!cmdlist_valid_)
@@ -413,7 +427,7 @@ public:
   Reset(ID3D12CommandAllocator *pAllocator, ID3D12PipelineState *pInitialState) {
     if (!pAllocator)
       return E_INVALIDARG;
-    if (encoder_count == std::numeric_limits<size_t>::max())
+    if (recording_)
       return E_FAIL; // still recording
     if (!cmdlist_valid_)
       return E_FAIL;
@@ -422,6 +436,8 @@ public:
 
   void STDMETHODCALLTYPE
   ClearState(ID3D12PipelineState *pPipelineState) {
+    if (!Recording())
+      return;
     EndCommandListPass();
     ResetState(pPipelineState);
   };
@@ -556,7 +572,8 @@ public:
     }
 
     // Without a root signature the pipeline reads root arguments nobody bound.
-    if (!pso_graphics_ || !rootsig_graphics_)
+    auto pass = allocator_->CurrentPass<RenderEncoderData, EncoderType::Render>();
+    if (!pass || !pso_graphics_ || !rootsig_graphics_)
       return DrawCallStatus::Invalid;
 
     if (pso_graphics_->is_geometry && dirty_state_.test(DirtyState::Topology)) {
@@ -572,10 +589,8 @@ public:
 
       auto &cmd_setdsso = allocator_->EncodeRenderCommand<wmtcmd_render_setdepthstencilstate>();
       cmd_setdsso.type = WMTRenderCommandSetDepthStencilState;
-      cmd_setdsso.depth_stencil_state = pso_graphics_->GetDepthStencilState(
-        static_cast<RenderEncoderData *>(allocator_->encoder_current)->dsv_planar_flags,
-        static_cast<RenderEncoderData *>(allocator_->encoder_current)->dsv_readonly_flags
-      );
+      cmd_setdsso.depth_stencil_state =
+          pso_graphics_->GetDepthStencilState(pass->dsv_planar_flags, pass->dsv_readonly_flags);
       allocator_->Retain(cmd_setdsso.depth_stencil_state);
 
       auto &cmd_setrs = allocator_->EncodeRenderCommand<wmtcmd_render_setrasterizerstate>();
@@ -733,6 +748,8 @@ public:
 
   void STDMETHODCALLTYPE
   DrawInstanced(UINT VertexCountPerInstance, UINT InstanceCount, UINT StartVertexLocation, UINT StartInstanceLocation) {
+    if (!Recording())
+      return;
     if(!VertexCountPerInstance || !InstanceCount)
       return;
     WMTPrimitiveType primitive_type;
@@ -816,6 +833,8 @@ public:
       UINT IndexCountPerInstance, UINT InstanceCount, UINT StartVertexLocation, INT BaseVertexLocation,
       UINT StartInstanceLocation
   ) {
+    if (!Recording())
+      return;
     if(!IndexCountPerInstance || !InstanceCount)
       return;
     WMTPrimitiveType primitive_type;
@@ -965,6 +984,8 @@ public:
 
   void STDMETHODCALLTYPE
   Dispatch(UINT X, UINT Y, UINT Z) {
+    if (!Recording())
+      return;
     if (!PreDispatch())
       return;
 
@@ -985,6 +1006,8 @@ public:
   CopyBufferRegion(
       ID3D12Resource *pDstBuffer, UINT64 DstOffset, ID3D12Resource *pSrcBuffer, UINT64 SrcOffset, UINT64 ByteCount
   ) {
+    if (!Recording())
+      return;
     if (!pDstBuffer || !pSrcBuffer)
       return;
     auto &src = static_cast<MTLD3D12Resource *>(pSrcBuffer)->buffer;
@@ -1011,6 +1034,8 @@ public:
       const D3D12_TEXTURE_COPY_LOCATION *pDst, UINT DstX, UINT DstY, UINT DstZ, const D3D12_TEXTURE_COPY_LOCATION *pSrc,
       const D3D12_BOX *pSrcBox
   ) {
+    if (!Recording())
+      return;
     if (!pDst || !pSrc || !pDst->pResource || !pSrc->pResource)
       return;
 
@@ -1139,6 +1164,8 @@ public:
           auto bytes_per_image = bytes_per_row * height;
 
           auto [temp_buffer, temp_buffer_offset] = allocator_->AllocateTempBuffer(bytes_per_image, 256);
+          if (!temp_buffer)
+            return;
 
           auto &cmd_to_tmp = allocator_->EncodeBlitCommand<wmtcmd_blit_copy_from_texture_to_buffer_withblitoption>();
           cmd_to_tmp.type = WMTBlitCommandCopyFromTextureToBufferWithBlitOption;
@@ -1244,6 +1271,8 @@ public:
 
   void STDMETHODCALLTYPE
   CopyResource(ID3D12Resource *pDstResource, ID3D12Resource *pSrcResource) {
+    if (!Recording())
+      return;
     auto *pDst = static_cast<MTLD3D12Resource *>(pDstResource);
     auto *pSrc = static_cast<MTLD3D12Resource *>(pSrcResource);
     if (!pDst || !pSrc || (pDst == pSrc))
@@ -1293,6 +1322,8 @@ public:
       const D3D12_TILE_REGION_SIZE *tile_region_size, ID3D12Resource *buffer, UINT64 buffer_offset,
       D3D12_TILE_COPY_FLAGS flags
   ) {
+    if (!Recording())
+      return;
     RefuseUnsupported(UnsupportedCall::Tiles, "CopyTiles");
   };
 
@@ -1409,12 +1440,16 @@ public:
       ID3D12Resource *pDstResource, UINT DstSubresource, ID3D12Resource *pSrcResource, UINT SrcSubresource,
       DXGI_FORMAT Format
   ) {
+    if (!Recording())
+      return;
     if (!EncodeResolve(pDstResource, DstSubresource, 0, 0, pSrcResource, SrcSubresource, nullptr, Format))
       RefuseUnsupported(UnsupportedCall::Resolve, "ResolveSubresource");
   };
 
   void STDMETHODCALLTYPE
   IASetPrimitiveTopology(D3D12_PRIMITIVE_TOPOLOGY Topology) {
+    if (!Recording())
+      return;
     if (topology_ != Topology) {
       topology_ = Topology;
       dirty_state_.set(DirtyState::Topology);
@@ -1423,6 +1458,8 @@ public:
 
   void STDMETHODCALLTYPE
   RSSetViewports(UINT NumViewports, const D3D12_VIEWPORT *pViewports) {
+    if (!Recording())
+      return;
     if (NumViewports > D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE)
       return;
     num_viewports = NumViewports;
@@ -1434,6 +1471,8 @@ public:
 
   void STDMETHODCALLTYPE
   RSSetScissorRects(UINT NumRects, const D3D12_RECT *rects) {
+    if (!Recording())
+      return;
     if (NumRects > D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE)
       return;
     num_scissors = NumRects;
@@ -1445,6 +1484,8 @@ public:
 
   void STDMETHODCALLTYPE
   OMSetBlendFactor(const FLOAT BlendFactors[4]) {
+    if (!Recording())
+      return;
     if (BlendFactors) {
       memcpy(blend_factor_, BlendFactors, std::size(blend_factor_) * sizeof(blend_factor_[0]));
     } else {
@@ -1458,6 +1499,8 @@ public:
 
   void STDMETHODCALLTYPE
   OMSetStencilRef(UINT StencilRef) {
+    if (!Recording())
+      return;
     if (stencil_ref_ == (UINT8)StencilRef)
       return;
     stencil_ref_ = (UINT8)StencilRef;
@@ -1466,6 +1509,8 @@ public:
 
   void STDMETHODCALLTYPE
   SetPipelineState(ID3D12PipelineState *pPSO) {
+    if (!Recording())
+      return;
     if (!pPSO) {
       pso_graphics_ = nullptr;
       pso_compute_ = nullptr;
@@ -1498,13 +1543,17 @@ public:
   };
 
   void STDMETHODCALLTYPE ExecuteBundle(ID3D12GraphicsCommandList *CommandList) {
+    if (!Recording())
+      return;
     if (!CommandList || !static_cast<MTLD3D12GraphicsCommandList *>(CommandList)->ExecuteOn(*this))
       RefuseUnsupported(UnsupportedCall::Bundle, "ExecuteBundle of a list that is not a closed bundle");
   };
 
   void STDMETHODCALLTYPE SetDescriptorHeaps(UINT HeapCount, ID3D12DescriptorHeap *const *Heaps) {
+    if (!Recording())
+      return;
     // At most one CBV/SRV/UAV heap and one sampler heap.
-    if (!Heaps || HeapCount > 2 || !allocator_)
+    if (!Heaps || HeapCount > 2)
       return;
     for (UINT i = 0; i < HeapCount; i++)
       allocator_->RetainHeap(Heaps[i]);
@@ -1512,6 +1561,8 @@ public:
 
   void STDMETHODCALLTYPE
   SetComputeRootSignature(ID3D12RootSignature *pRootSignature) {
+    if (!Recording())
+      return;
     if (rootsig_compute_.ptr() == pRootSignature)
       return;
     if (pRootSignature) {
@@ -1526,6 +1577,8 @@ public:
 
   void STDMETHODCALLTYPE
   SetGraphicsRootSignature(ID3D12RootSignature *pRootSignature) {
+    if (!Recording())
+      return;
     if (rootsig_graphics_.ptr() == pRootSignature)
       return;
     if (pRootSignature) {
@@ -1539,6 +1592,8 @@ public:
   };
 
   void STDMETHODCALLTYPE SetComputeRootDescriptorTable(UINT Index, D3D12_GPU_DESCRIPTOR_HANDLE BaseDescriptor) {
+    if (!Recording())
+      return;
     if (!rootsig_compute_)
       return;
     if (Index >= rootsig_compute_->ParameterSlots)
@@ -1549,6 +1604,8 @@ public:
 
   void STDMETHODCALLTYPE
   SetGraphicsRootDescriptorTable(UINT Index, D3D12_GPU_DESCRIPTOR_HANDLE BaseDescriptor) {
+    if (!Recording())
+      return;
     if (!rootsig_graphics_)
       return;
     if (Index >= rootsig_graphics_->ParameterSlots)
@@ -1558,6 +1615,8 @@ public:
   };
 
   void STDMETHODCALLTYPE SetComputeRoot32BitConstant(UINT Index, UINT Data, UINT DstOffset) {
+    if (!Recording())
+      return;
     if (!rootsig_compute_)
       return;
     if (Index >= rootsig_compute_->ParameterSlots)
@@ -1571,6 +1630,8 @@ public:
 
   void STDMETHODCALLTYPE
   SetGraphicsRoot32BitConstant(UINT Index, UINT Data, UINT DstOffset) {
+    if (!Recording())
+      return;
     if (!rootsig_graphics_)
       return;
     if (Index >= rootsig_graphics_->ParameterSlots)
@@ -1584,6 +1645,8 @@ public:
 
   void STDMETHODCALLTYPE
   SetComputeRoot32BitConstants(UINT Index, UINT ConstantCount, const void *pData, UINT DstOffset) {
+    if (!Recording())
+      return;
     if (!rootsig_compute_)
       return;
     if (Index >= rootsig_compute_->ParameterSlots)
@@ -1601,6 +1664,8 @@ public:
 
   void STDMETHODCALLTYPE
   SetGraphicsRoot32BitConstants(UINT Index, UINT ConstantCount, const void *pData, UINT DstOffset) {
+    if (!Recording())
+      return;
     if (!rootsig_graphics_)
       return;
     if (Index >= rootsig_graphics_->ParameterSlots)
@@ -1617,6 +1682,8 @@ public:
   };
 
   void STDMETHODCALLTYPE SetComputeRootConstantBufferView(UINT Index, D3D12_GPU_VIRTUAL_ADDRESS VA) {
+    if (!Recording())
+      return;
     if (!rootsig_compute_)
       return;
     if (Index >= rootsig_compute_->ParameterSlots)
@@ -1627,6 +1694,8 @@ public:
 
   void STDMETHODCALLTYPE
   SetGraphicsRootConstantBufferView(UINT Index, D3D12_GPU_VIRTUAL_ADDRESS VA) {
+    if (!Recording())
+      return;
     if (!rootsig_graphics_)
       return;
     if (Index >= rootsig_graphics_->ParameterSlots)
@@ -1636,6 +1705,8 @@ public:
   };
 
   void STDMETHODCALLTYPE SetComputeRootShaderResourceView(UINT Index, D3D12_GPU_VIRTUAL_ADDRESS VA) {
+    if (!Recording())
+      return;
     if (!rootsig_compute_)
       return;
     if (Index >= rootsig_compute_->ParameterSlots)
@@ -1646,6 +1717,8 @@ public:
 
   void STDMETHODCALLTYPE
   SetGraphicsRootShaderResourceView(UINT Index, D3D12_GPU_VIRTUAL_ADDRESS VA) {
+    if (!Recording())
+      return;
     if (!rootsig_graphics_)
       return;
     if (Index >= rootsig_graphics_->ParameterSlots)
@@ -1655,6 +1728,8 @@ public:
   };
 
   void STDMETHODCALLTYPE SetComputeRootUnorderedAccessView(UINT Index, D3D12_GPU_VIRTUAL_ADDRESS VA) {
+    if (!Recording())
+      return;
     if (!rootsig_compute_)
       return;
     if (Index >= rootsig_compute_->ParameterSlots)
@@ -1665,6 +1740,8 @@ public:
 
   void STDMETHODCALLTYPE
   SetGraphicsRootUnorderedAccessView(UINT Index, D3D12_GPU_VIRTUAL_ADDRESS VA) {
+    if (!Recording())
+      return;
     if (!rootsig_graphics_)
       return;
     if (Index >= rootsig_graphics_->ParameterSlots)
@@ -1675,6 +1752,8 @@ public:
 
   void STDMETHODCALLTYPE
   IASetIndexBuffer(const D3D12_INDEX_BUFFER_VIEW *pView) {
+    if (!Recording())
+      return;
     WMT::Reference<WMT::Buffer> buffer;
     if (pView)
       buffer = device_->LookupBufferByVA(pView->BufferLocation, 1, &index_offset);
@@ -1693,6 +1772,8 @@ public:
 
   void STDMETHODCALLTYPE
   IASetVertexBuffers(UINT StartSlot, UINT Count, const D3D12_VERTEX_BUFFER_VIEW *Views) {
+    if (!Recording())
+      return;
     if (!Views || StartSlot >= vertex_buffers_.size() || Count > vertex_buffers_.size() - StartSlot)
       return;
 
@@ -1711,6 +1792,8 @@ public:
       UINT NumRTV, const D3D12_CPU_DESCRIPTOR_HANDLE *RTVs, WINBOOL SingleDescriptor,
       const D3D12_CPU_DESCRIPTOR_HANDLE *DSV
   ) {
+    if (!Recording())
+      return;
     if (NumRTV > D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT || (NumRTV && !RTVs)) {
       ERR("OMSetRenderTargets: ", NumRTV, " render targets, refused");
       return;
@@ -1759,6 +1842,8 @@ public:
       D3D12_CPU_DESCRIPTOR_HANDLE DSV, D3D12_CLEAR_FLAGS Flags, FLOAT Depth, UINT8 Stencil, UINT RectCount,
       const D3D12_RECT *Rects
   ) {
+    if (!Recording())
+      return;
     MTL_RENDER_TARGET_DESC AttachmentDesc;
     {
       auto [lock, Heap, Index] = LockRenderTargetDescriptor(device_, DSV, "ClearDepthStencilView");
@@ -1804,6 +1889,8 @@ public:
   ClearRenderTargetView(
       D3D12_CPU_DESCRIPTOR_HANDLE RTV, const FLOAT Color[4], UINT RectCount, const D3D12_RECT *Rects
   ) {
+    if (!Recording())
+      return;
     MTL_RENDER_TARGET_DESC AttachmentDesc;
     {
       auto [lock, Heap, Index] = LockRenderTargetDescriptor(device_, RTV, "ClearRenderTargetView");
@@ -1899,6 +1986,8 @@ public:
       D3D12_GPU_DESCRIPTOR_HANDLE GpuHandle, D3D12_CPU_DESCRIPTOR_HANDLE CpuHandle, ID3D12Resource *pResource,
       const UINT Values[4], UINT RectCount, const D3D12_RECT *pRects
   ) {
+    if (!Recording())
+      return;
     ClearUnorderedAccessView(CpuHandle, Values, RectCount, pRects, "ClearUnorderedAccessViewUint");
   };
 
@@ -1907,6 +1996,8 @@ public:
       D3D12_GPU_DESCRIPTOR_HANDLE GpuHandle, D3D12_CPU_DESCRIPTOR_HANDLE CpuHandle, ID3D12Resource *pResource,
       const float Values[4], UINT RectCount, const D3D12_RECT *pRects
   ) {
+    if (!Recording())
+      return;
     ClearUnorderedAccessView(CpuHandle, Values, RectCount, pRects, "ClearUnorderedAccessViewFloat");
   };
 
@@ -1916,11 +2007,14 @@ public:
 
   void STDMETHODCALLTYPE
   BeginQuery(ID3D12QueryHeap *pHeap, D3D12_QUERY_TYPE Type, UINT Index) {
+    if (!Recording())
+      return;
     if (!pHeap || Index >= static_cast<MTLD3D12QueryHeap *>(pHeap)->query_count)
       return;
     switch (Type) {
     case D3D12_QUERY_TYPE_OCCLUSION:
     case D3D12_QUERY_TYPE_BINARY_OCCLUSION: {
+      allocator_->RetainHeap(pHeap);
       if (!occlusion_query_state_.Begin(
               static_cast<MTLD3D12QueryHeap *>(pHeap), Index, vro_state_.getNextReadOffset()
           )) {
@@ -1938,6 +2032,8 @@ public:
 
   void STDMETHODCALLTYPE
   EndQuery(ID3D12QueryHeap *pHeap, D3D12_QUERY_TYPE Type, UINT Index) {
+    if (!Recording())
+      return;
     if (!pHeap || Index >= static_cast<MTLD3D12QueryHeap *>(pHeap)->query_count)
       return;
     switch (Type) {
@@ -1961,6 +2057,8 @@ public:
       ID3D12QueryHeap *pHeap, D3D12_QUERY_TYPE Type, UINT StartIndex, UINT QueryCount, ID3D12Resource *pDstBuffer,
       UINT64 AlignedDstBufferOffset
   ) {
+    if (!Recording())
+      return;
     if (Type == D3D12_QUERY_TYPE_OCCLUSION || Type == D3D12_QUERY_TYPE_BINARY_OCCLUSION) {
       auto heap = static_cast<MTLD3D12QueryHeap *>(pHeap);
       auto Dst = static_cast<MTLD3D12Resource *>(pDstBuffer);
@@ -1970,10 +2068,10 @@ public:
       const uint64_t length = Dst->buffer->length(), size = QueryCount * sizeof(uint64_t);
       if (AlignedDstBufferOffset > length || size > length - AlignedDstBufferOffset)
         return;
-      allocator_->Retain(heap->query_heap);
+      allocator_->RetainHeap(heap);
       allocator_->Retain(Dst->buffer);
       OcclusionQueryResolveInfo info;
-      for (unsigned i = 0; i < QueryCount; i++) {
+      for (unsigned i = 0; i < QueryCount && Recording(); i++) {
         if (occlusion_query_state_.GetResolveInfo(heap, StartIndex + i, info)) {
           if (~info.visibility_offset_start)
             ResolveOcclusionQueryData(info);
@@ -1986,7 +2084,7 @@ public:
       if (!PreBlit())
         return;
 
-      for (unsigned i = 0; i < QueryCount; i++) {
+      for (unsigned i = 0; i < QueryCount && Recording(); i++) {
         auto &cmd_cp = allocator_->EncodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_buffer>();
         cmd_cp.type = WMTBlitCommandCopyFromBufferToBuffer;
         cmd_cp.src = heap->query_heap;
@@ -2003,8 +2101,9 @@ public:
 
   void
   BumpVisibilityResultOffset() {
-    assert(allocator_->encoder_current->type == EncoderType::Render);
-    auto encoder = static_cast<RenderEncoderData *>(allocator_->encoder_current);
+    auto encoder = allocator_->CurrentPass<RenderEncoderData, EncoderType::Render>();
+    if (!encoder)
+      return;
     bool has_outstanding_query = occlusion_query_state_.HasOutstandingQuery();
     encoder->use_visibility_result = encoder->use_visibility_result || has_outstanding_query;
 
@@ -2026,11 +2125,16 @@ public:
   ResolveOcclusionQueryData(OcclusionQueryResolveInfo const &info) {
     if (list_current_encoder_type_ != EncoderType::OcclusionQueryResolve)
       StartCommandListPass<OcclusionQueryResolveEncoderData>();
-    auto encoder = static_cast<OcclusionQueryResolveEncoderData *>(allocator_->encoder_current);
+    auto encoder = allocator_->CurrentPass<OcclusionQueryResolveEncoderData, EncoderType::OcclusionQueryResolve>();
+    if (!encoder)
+      return;
+    allocator_->Count(sizeof(info));
     encoder->info.push_back(info);
   }
 
   void STDMETHODCALLTYPE SetPredication(ID3D12Resource *pBuffer, UINT64 AlignedBufferOffset, D3D12_PREDICATION_OP Op) {
+    if (!Recording())
+      return;
     // No buffer turns predication off, the state every list starts in.
     if (pBuffer)
       RefuseUnsupported(UnsupportedCall::Predication, "SetPredication with a buffer");
@@ -2052,6 +2156,8 @@ public:
       ID3D12CommandSignature *pCommandSignature, UINT MaxCommandCount, ID3D12Resource *pArgBuffer,
       UINT64 ArgBufferOffset, ID3D12Resource *pCountBuffer, UINT64 CountBufferOffset
   ) {
+    if (!Recording())
+      return;
     auto sig = static_cast<MTLD3D12CommandSignature *>(pCommandSignature);
     auto arg_buffer = static_cast<MTLD3D12Resource *>(pArgBuffer);
     if (!sig || !arg_buffer || !arg_buffer->buffer || !MaxCommandCount)
@@ -2247,6 +2353,8 @@ public:
       ID3D12Resource *pDstBuffer, UINT64 DstOffset, ID3D12Resource *pSrcBuffer, UINT64 SrcOffset, UINT Dependencies,
       ID3D12Resource *const *ppDependentResources, const D3D12_SUBRESOURCE_RANGE_UINT64 *pDependentSubresourceRanges
   ) {
+    if (!Recording())
+      return;
     RefuseUnsupported(UnsupportedCall::AtomicCopy, "AtomicCopyBufferUINT");
   }
 
@@ -2255,16 +2363,22 @@ public:
       ID3D12Resource *pDstBuffer, UINT64 DstOffset, ID3D12Resource *pSrcBuffer, UINT64 SrcOffset, UINT Dependencies,
       ID3D12Resource *const *ppDependentResources, const D3D12_SUBRESOURCE_RANGE_UINT64 *pDependentSubresourceRanges
   ) {
+    if (!Recording())
+      return;
     RefuseUnsupported(UnsupportedCall::AtomicCopy, "AtomicCopyBufferUINT64");
   }
 
   void STDMETHODCALLTYPE
   OMSetDepthBounds(FLOAT Min, FLOAT Max) {
+    if (!Recording())
+      return;
     WARN("OMSetDepthBounds: ignoring (", Min, ", ", Max, ")");
   }
 
   void STDMETHODCALLTYPE
   SetSamplePositions(UINT NumSamplesPerPixel, UINT NumPixels, D3D12_SAMPLE_POSITION *pSamplePositions) {
+    if (!Recording())
+      return;
     // No samples restores the standard positions, the ones every pass uses.
     if (NumSamplesPerPixel)
       RefuseUnsupported(UnsupportedCall::SamplePositions, "SetSamplePositions");
@@ -2275,6 +2389,8 @@ public:
       ID3D12Resource *pDstResource, UINT DstSubresource, UINT DstX, UINT DstY, ID3D12Resource *pSrcResource,
       UINT SrcSubresource, D3D12_RECT *pSrcRect, DXGI_FORMAT Format, D3D12_RESOLVE_MODE ResolveMode
   ) {
+    if (!Recording())
+      return;
     // Metal's resolve only averages colour.
     if (ResolveMode != D3D12_RESOLVE_MODE_AVERAGE ||
         !EncodeResolve(pDstResource, DstSubresource, DstX, DstY, pSrcResource, SrcSubresource, pSrcRect, Format))
@@ -2283,6 +2399,8 @@ public:
 
   void STDMETHODCALLTYPE
   SetViewInstanceMask(UINT Mask) {
+    if (!Recording())
+      return;
     RefuseUnsupported(UnsupportedCall::ViewInstancing, "SetViewInstanceMask");
   }
 
@@ -2290,6 +2408,8 @@ public:
   WriteBufferImmediate(
       UINT Count, const D3D12_WRITEBUFFERIMMEDIATE_PARAMETER *pParams, const D3D12_WRITEBUFFERIMMEDIATE_MODE *pModes
   ) {
+    if (!Recording())
+      return;
     /**
     FIXME: mode is deliberately ignored for now
     TODO(fence): needs guarantee of this blit pass waiting all previous commands
@@ -2329,7 +2449,7 @@ MTLD3D12CommandAllocatorImpl::CreateCommandList(
   if (Type == D3D12_COMMAND_LIST_TYPE_BUNDLE)
     return CreateBundle(device_, pInitialPipelineState, riid, ppCommandList);
 
-  auto cmd_list = Com(new MTLD3D12GraphicsCommandListImpl(device_));
+  auto cmd_list = Com(new MTLD3D12GraphicsCommandListImpl(device_, Type));
   HRESULT hr = cmd_list->Initialize(this, pInitialPipelineState);
   if (FAILED(hr))
     return hr;

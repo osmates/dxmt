@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "com/com_pointer.hpp"
+#include "d3d12_command_allocator.hpp"
 #include "d3d12_device_child.hpp"
 #include "thread.hpp"
 
@@ -122,7 +123,8 @@ public:
 
   HRESULT STDMETHODCALLTYPE
   Reset(ID3D12CommandAllocator *pAllocator, ID3D12PipelineState *pInitialState) {
-    if (!pAllocator)
+    if (!pAllocator ||
+        static_cast<MTLD3D12CommandAllocatorImpl *>(pAllocator)->Type() != D3D12_COMMAND_LIST_TYPE_BUNDLE)
       return E_INVALIDARG;
     if (recording_)
       return E_FAIL;
