@@ -330,14 +330,17 @@ public:
         return E_INVALIDARG;
     }
 
-    texture = new Texture(texture_info, device_->GetMTLDevice());
+    Rc<Texture> created = new Texture(texture_info, device_->GetMTLDevice());
     Flags<TextureAllocationFlag> flags = {};
-    if (pHeap) {
-      texture->rename(texture->allocate(flags, pHeap->heap, HeapOffset));
-    } else {
-      texture->rename(texture->allocate(flags));
-      device_->RegisterResidency(ResidentAllocation());
+    auto allocation = pHeap ? created->allocate(flags, pHeap->heap, HeapOffset) : created->allocate(flags);
+    if (!allocation->texture()) {
+      ERR("D3D12Texture: Metal made no texture of ", desc_.Width, "x", desc_.Height, "x", desc_.DepthOrArraySize);
+      return pHeap ? E_INVALIDARG : E_OUTOFMEMORY;
     }
+    created->rename(std::move(allocation));
+    texture = std::move(created);
+    if (!pHeap)
+      device_->RegisterResidency(ResidentAllocation());
 
     return S_OK;
   };
