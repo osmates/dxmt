@@ -148,6 +148,8 @@ struct D3D11ResourceCommon : ID3D11Resource {
 
   Rc<Buffer> buffer_{};
   Rc<Texture> texture_{};
+  // The second plane of an NV12 texture, whose first is texture_.
+  Rc<Texture> chroma_{};
   uint32_t bind_flags_{};
   Rc<KeyedMutex> keyed_mutex_{};
 
@@ -194,6 +196,67 @@ GetStagingResource(ID3D11Resource *pResource, UINT Subresource) {
 inline Rc<Texture>
 GetTexture(ID3D11Resource *pResource) {
   return static_cast<D3D11ResourceCommon *>(pResource)->texture();
+}
+
+// NV12 is a plane of 1-byte luma texels and one of 2-byte chroma pairs at half its width and height. A STAGING
+// subresource keeps the chroma rows after the luma rows, at the same pitch.
+inline bool
+IsPlanarYUV(DXGI_FORMAT Format) {
+  return Format == DXGI_FORMAT_NV12;
+}
+
+constexpr UINT kPlanarYUVPlanes = 2;
+
+// One level of an even size, single-sampled, made to be sampled, drawn to, written by shaders or copied.
+HRESULT CheckPlanarYUVDescription(const D3D11_TEXTURE2D_DESC1 *pDesc);
+
+inline Rc<Texture>
+GetPlaneTexture(ID3D11Resource *pResource, UINT Plane) {
+  auto resource = static_cast<D3D11ResourceCommon *>(pResource);
+  return Plane ? resource->chroma_ : resource->texture_;
+}
+
+inline UINT *
+GetPlaneSlice(D3D11_SHADER_RESOURCE_VIEW_DESC1 &ViewDesc) {
+  if (ViewDesc.ViewDimension == D3D11_SRV_DIMENSION_TEXTURE2D)
+    return &ViewDesc.Texture2D.PlaneSlice;
+  return ViewDesc.ViewDimension == D3D11_SRV_DIMENSION_TEXTURE2DARRAY ? &ViewDesc.Texture2DArray.PlaneSlice : nullptr;
+}
+
+inline UINT *
+GetPlaneSlice(D3D11_RENDER_TARGET_VIEW_DESC1 &ViewDesc) {
+  if (ViewDesc.ViewDimension == D3D11_RTV_DIMENSION_TEXTURE2D)
+    return &ViewDesc.Texture2D.PlaneSlice;
+  return ViewDesc.ViewDimension == D3D11_RTV_DIMENSION_TEXTURE2DARRAY ? &ViewDesc.Texture2DArray.PlaneSlice : nullptr;
+}
+
+inline UINT *
+GetPlaneSlice(D3D11_UNORDERED_ACCESS_VIEW_DESC1 &ViewDesc) {
+  if (ViewDesc.ViewDimension == D3D11_UAV_DIMENSION_TEXTURE2D)
+    return &ViewDesc.Texture2D.PlaneSlice;
+  return ViewDesc.ViewDimension == D3D11_UAV_DIMENSION_TEXTURE2DARRAY ? &ViewDesc.Texture2DArray.PlaneSlice : nullptr;
+}
+
+// The plane a view of an NV12 texture takes: its format picks it, and PlaneSlice may name it.
+template <typename VIEW_DESC>
+HRESULT
+SelectYUVPlane(VIEW_DESC &ViewDesc, UINT &Plane) {
+  UINT *plane_slice = GetPlaneSlice(ViewDesc);
+  if (!plane_slice)
+    return E_INVALIDARG;
+  switch (ViewDesc.Format) {
+  case DXGI_FORMAT_R8_UNORM:
+  case DXGI_FORMAT_R8_UINT:
+    Plane = 0;
+    break;
+  case DXGI_FORMAT_R8G8_UNORM:
+  case DXGI_FORMAT_R8G8_UINT:
+    Plane = 1;
+    break;
+  default:
+    return E_INVALIDARG;
+  }
+  return *plane_slice && *plane_slice != Plane ? E_INVALIDARG : S_OK;
 }
 
 template <typename tag, typename... Base>

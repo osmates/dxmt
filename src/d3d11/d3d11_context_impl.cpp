@@ -376,6 +376,38 @@ CanCopyFormat(
          (from == DXGI_FORMAT_R9G9B9E5_SHAREDEXP && to == DXGI_FORMAT_R32_TYPELESS);
 }
 
+// A box of an NV12 subresource takes whole chroma pairs.
+inline bool
+ClipPlanarBox(D3D11_BOX &Box, const D3D11_TEXTURE2D_DESC1 &Desc) {
+  Box.right = std::min(Box.right, Desc.Width);
+  Box.bottom = std::min(Box.bottom, Desc.Height);
+  return Box.left < Box.right && Box.top < Box.bottom && !Box.front && Box.back &&
+         !((Box.left | Box.top | Box.right | Box.bottom) & 1);
+}
+
+// A region of each plane of NV12, from one in luma texels. A row of either plane has the same bytes.
+struct PlaneRegion {
+  WMTOrigin src;
+  WMTOrigin dst;
+  WMTSize size;
+};
+
+inline std::array<PlaneRegion, kPlanarYUVPlanes>
+SplitPlanes(WMTOrigin Src, WMTOrigin Dst, WMTSize Size) {
+  std::array<PlaneRegion, kPlanarYUVPlanes> planes;
+  for (UINT plane = 0; plane < kPlanarYUVPlanes; plane++)
+    planes[plane] = {
+        {Src.x >> plane, Src.y >> plane, 0}, {Dst.x >> plane, Dst.y >> plane, 0},
+        {Size.width >> plane, Size.height >> plane, 1}
+    };
+  return planes;
+}
+
+inline uint64_t
+PlanarStagingOffset(const StagingResource &Staging, UINT Height, UINT Plane, WMTOrigin Origin) {
+  return ((uint64_t)Height * Plane + Origin.y) * Staging.bytesPerRow + ((uint64_t)Origin.x << Plane);
+}
+
 class TextureCopyCommand {
 public:
   ID3D11Resource *pSrc;
@@ -1179,6 +1211,11 @@ public:
     case D3D11_RESOURCE_DIMENSION_TEXTURE2D: {
       D3D11_TEXTURE2D_DESC1 desc;
       ((ID3D11Texture2D1 *)pSrcResource)->GetDesc1(&desc);
+      if (IsPlanarYUV(desc.Format) || IsPlanarYUV(Dst.Texture2DDesc.Format)) {
+        for (UINT slice = 0; slice < desc.ArraySize; slice++)
+          CopyPlanes(Dst, slice, 0, 0, 0, Src, slice, nullptr);
+        break;
+      }
       for (auto sub : EnumerateSubresources(desc)) {
         CopyTexture(TextureCopyCommand(Dst, sub.SubresourceId, 0, 0, 0, Src, sub.SubresourceId, nullptr));
       }
@@ -1235,6 +1272,9 @@ public:
     default:
       if (Src.Dimension == D3D11_RESOURCE_DIMENSION_BUFFER)
         return;
+      if ((Dst.Dimension == D3D11_RESOURCE_DIMENSION_TEXTURE2D && IsPlanarYUV(Dst.Texture2DDesc.Format)) ||
+          (Src.Dimension == D3D11_RESOURCE_DIMENSION_TEXTURE2D && IsPlanarYUV(Src.Texture2DDesc.Format)))
+        return CopyPlanes(Dst, DstSubresource, DstX, DstY, DstZ, Src, SrcSubresource, pSrcBox);
       CopyTexture(TextureCopyCommand(Dst, DstSubresource, DstX, DstY, DstZ, Src, SrcSubresource, pSrcBox));
       break;
     }
@@ -1383,6 +1423,8 @@ public:
       return;
     }
 
+    if (Dst.Dimension == D3D11_RESOURCE_DIMENSION_TEXTURE2D && IsPlanarYUV(Dst.Texture2DDesc.Format))
+      return UpdatePlanes(Dst, DstSubresource, pDstBox, pSrcData, SrcRowPitch);
     UpdateTexture(TextureUpdateCommand(Dst, DstSubresource, pDstBox), pSrcData, SrcRowPitch, SrcDepthPitch, CopyFlags);
   }
 
@@ -4618,6 +4660,182 @@ public:
     } else {
       UNREACHABLE
     }
+  }
+
+  void
+  CopyPlanes(
+      BlitObject &Dst, UINT DstSubresource, UINT DstX, UINT DstY, UINT DstZ, BlitObject &Src, UINT SrcSubresource,
+      const D3D11_BOX *pSrcBox
+  ) {
+    if (Dst.Dimension != D3D11_RESOURCE_DIMENSION_TEXTURE2D || Src.Dimension != D3D11_RESOURCE_DIMENSION_TEXTURE2D)
+      return;
+    auto &dst_desc = Dst.Texture2DDesc;
+    auto &src_desc = Src.Texture2DDesc;
+    if (dst_desc.Format != src_desc.Format || DstSubresource >= dst_desc.ArraySize ||
+        SrcSubresource >= src_desc.ArraySize || DstZ || ((DstX | DstY) & 1))
+      return;
+    D3D11_BOX box = pSrcBox ? *pSrcBox : D3D11_BOX{0, 0, 0, src_desc.Width, src_desc.Height, 1};
+    if (!ClipPlanarBox(box, src_desc))
+      return;
+    const WMTSize size = {box.right - box.left, box.bottom - box.top, 1};
+    if (DstX >= dst_desc.Width || DstY >= dst_desc.Height || size.width > dst_desc.Width - DstX ||
+        size.height > dst_desc.Height - DstY)
+      return;
+    const auto planes = SplitPlanes({box.left, box.top, 0}, {DstX, DstY, 0}, size);
+    const UINT dst_height = dst_desc.Height, src_height = src_desc.Height;
+    auto staging_dst = GetStagingResource(Dst.pResource, DstSubresource);
+    auto staging_src = GetStagingResource(Src.pResource, SrcSubresource);
+    if (staging_dst && staging_src) {
+      SwitchToBlitEncoder(CommandBufferState::BlitEncoderActive);
+      UseCopyDestination(staging_dst);
+      UseCopySource(staging_src);
+      EmitOP([=, dst_ = std::move(staging_dst), src_ = std::move(staging_src)](ArgumentEncodingContext &enc) {
+        auto [src, src_offset] = enc.access(src_->buffer(), 0, src_->length, ResourceAccess::Read);
+        auto [dst, dst_offset] = enc.access(dst_->buffer(), 0, dst_->length, ResourceAccess::Write);
+        for (UINT plane = 0; plane < kPlanarYUVPlanes; plane++) {
+          auto &region = planes[plane];
+          for (UINT row = 0; row < region.size.height; row++) {
+            auto &cmd = enc.encodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_buffer>();
+            cmd.type = WMTBlitCommandCopyFromBufferToBuffer;
+            cmd.copy_length = size.width;
+            cmd.src = src->buffer();
+            cmd.src_offset =
+                src_offset + PlanarStagingOffset(*src_, src_height, plane, {region.src.x, region.src.y + row, 0});
+            cmd.dst = dst->buffer();
+            cmd.dst_offset =
+                dst_offset + PlanarStagingOffset(*dst_, dst_height, plane, {region.dst.x, region.dst.y + row, 0});
+          }
+        }
+      });
+      promote_flush = true;
+    } else if (staging_dst) {
+      SwitchToBlitEncoder(CommandBufferState::ReadbackBlitEncoderActive);
+      UseCopyDestination(staging_dst);
+      EmitOP([=, dst_ = std::move(staging_dst), luma = GetPlaneTexture(Src.pResource, 0),
+              chroma = GetPlaneTexture(Src.pResource, 1)](ArgumentEncodingContext &enc) {
+        auto [dst, dst_offset] = enc.access(dst_->buffer(), 0, dst_->length, ResourceAccess::Write);
+        for (UINT plane = 0; plane < kPlanarYUVPlanes; plane++) {
+          auto &region = planes[plane];
+          auto &cmd = enc.encodeBlitCommand<wmtcmd_blit_copy_from_texture_to_buffer>();
+          cmd.type = WMTBlitCommandCopyFromTextureToBuffer;
+          cmd.src = enc.access(plane ? chroma : luma, 0, SrcSubresource, ResourceAccess::Read);
+          cmd.slice = SrcSubresource;
+          cmd.level = 0;
+          cmd.origin = region.src;
+          cmd.size = region.size;
+          cmd.dst = dst->buffer();
+          cmd.offset = dst_offset + PlanarStagingOffset(*dst_, dst_height, plane, region.dst);
+          cmd.bytes_per_row = dst_->bytesPerRow;
+          cmd.bytes_per_image = dst_->bytesPerRow * region.size.height;
+        }
+      });
+      promote_flush = true;
+    } else if (staging_src) {
+      SwitchToBlitEncoder(CommandBufferState::UpdateBlitEncoderActive);
+      UseCopySource(staging_src);
+      EmitOP([=, src_ = std::move(staging_src), luma = GetPlaneTexture(Dst.pResource, 0),
+              chroma = GetPlaneTexture(Dst.pResource, 1)](ArgumentEncodingContext &enc) {
+        auto [src, src_offset] = enc.access(src_->buffer(), 0, src_->length, ResourceAccess::Read);
+        for (UINT plane = 0; plane < kPlanarYUVPlanes; plane++) {
+          auto &region = planes[plane];
+          auto &cmd = enc.encodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_texture>();
+          cmd.type = WMTBlitCommandCopyFromBufferToTexture;
+          cmd.src = src->buffer();
+          cmd.src_offset = src_offset + PlanarStagingOffset(*src_, src_height, plane, region.src);
+          cmd.bytes_per_row = src_->bytesPerRow;
+          cmd.bytes_per_image = src_->bytesPerRow * region.size.height;
+          cmd.size = region.size;
+          cmd.dst = enc.access(plane ? chroma : luma, 0, DstSubresource, ResourceAccess::Write);
+          cmd.slice = DstSubresource;
+          cmd.level = 0;
+          cmd.origin = region.dst;
+        }
+      });
+    } else {
+      SwitchToBlitEncoder(CommandBufferState::BlitEncoderActive);
+      EmitOP([=, src_luma = GetPlaneTexture(Src.pResource, 0), src_chroma = GetPlaneTexture(Src.pResource, 1),
+              dst_luma = GetPlaneTexture(Dst.pResource, 0),
+              dst_chroma = GetPlaneTexture(Dst.pResource, 1)](ArgumentEncodingContext &enc) {
+        for (UINT plane = 0; plane < kPlanarYUVPlanes; plane++) {
+          auto &region = planes[plane];
+          auto src = enc.access(plane ? src_chroma : src_luma, 0, SrcSubresource, ResourceAccess::Read);
+          auto dst = enc.access(plane ? dst_chroma : dst_luma, 0, DstSubresource, ResourceAccess::Write);
+          auto &cmd = enc.encodeBlitCommand<wmtcmd_blit_copy_from_texture_to_texture>();
+          cmd.type = WMTBlitCommandCopyFromTextureToTexture;
+          cmd.src = src;
+          cmd.src_slice = SrcSubresource;
+          cmd.src_level = 0;
+          cmd.src_origin = region.src;
+          cmd.src_size = region.size;
+          cmd.dst = dst;
+          cmd.dst_slice = DstSubresource;
+          cmd.dst_level = 0;
+          cmd.dst_origin = region.dst;
+        }
+      });
+    }
+  }
+
+  // The source holds the chroma rows of the box after its luma rows, at the same pitch.
+  void
+  UpdatePlanes(
+      BlitObject &Dst, UINT DstSubresource, const D3D11_BOX *pDstBox, const void *pSrcData, UINT SrcRowPitch
+  ) {
+    auto &desc = Dst.Texture2DDesc;
+    if (DstSubresource >= desc.ArraySize || !pSrcData)
+      return;
+    D3D11_BOX box = pDstBox ? *pDstBox : D3D11_BOX{0, 0, 0, desc.Width, desc.Height, 1};
+    if (!ClipPlanarBox(box, desc))
+      return;
+    const WMTSize size = {box.right - box.left, box.bottom - box.top, 1};
+    const auto planes = SplitPlanes({0, 0, 0}, {box.left, box.top, 0}, size);
+    const size_t rows = size.height + size.height / 2;
+    auto [upload, upload_offset] = AllocateStagingBuffer(size.width * rows, 16);
+    if (!upload)
+      return;
+    for (size_t row = 0; row < rows; row++)
+      upload.updateContents(upload_offset + row * size.width, (const char *)pSrcData + row * SrcRowPitch, size.width);
+    const UINT height = desc.Height;
+    if (auto staging = GetStagingResource(Dst.pResource, DstSubresource)) {
+      SwitchToBlitEncoder(CommandBufferState::UpdateBlitEncoderActive);
+      UseCopyDestination(staging);
+      EmitOP([=, dst_ = std::move(staging)](ArgumentEncodingContext &enc) {
+        auto [dst, dst_offset] = enc.access(dst_->buffer(), 0, dst_->length, ResourceAccess::Write);
+        for (UINT plane = 0; plane < kPlanarYUVPlanes; plane++) {
+          auto &region = planes[plane];
+          for (UINT row = 0; row < region.size.height; row++) {
+            auto &cmd = enc.encodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_buffer>();
+            cmd.type = WMTBlitCommandCopyFromBufferToBuffer;
+            cmd.copy_length = size.width;
+            cmd.src = upload;
+            cmd.src_offset = upload_offset + ((uint64_t)size.height * plane + row) * size.width;
+            cmd.dst = dst->buffer();
+            cmd.dst_offset =
+                dst_offset + PlanarStagingOffset(*dst_, height, plane, {region.dst.x, region.dst.y + row, 0});
+          }
+        }
+      });
+      promote_flush = true;
+      return;
+    }
+    SwitchToBlitEncoder(CommandBufferState::UpdateBlitEncoderActive);
+    EmitOP([=, luma = GetPlaneTexture(Dst.pResource, 0),
+            chroma = GetPlaneTexture(Dst.pResource, 1)](ArgumentEncodingContext &enc) {
+      for (UINT plane = 0; plane < kPlanarYUVPlanes; plane++) {
+        auto &region = planes[plane];
+        auto &cmd = enc.encodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_texture>();
+        cmd.type = WMTBlitCommandCopyFromBufferToTexture;
+        cmd.src = upload;
+        cmd.src_offset = upload_offset + (uint64_t)size.height * plane * size.width;
+        cmd.bytes_per_row = size.width;
+        cmd.bytes_per_image = size.width * region.size.height;
+        cmd.size = region.size;
+        cmd.dst = enc.access(plane ? chroma : luma, 0, DstSubresource, ResourceAccess::Write);
+        cmd.slice = DstSubresource;
+        cmd.level = 0;
+        cmd.origin = region.dst;
+      }
+    });
   }
 
   void

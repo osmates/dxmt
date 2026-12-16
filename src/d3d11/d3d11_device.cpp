@@ -493,6 +493,15 @@ public:
       return S_OK;
     }
 
+    // Through views of its planes.
+    if (IsPlanarYUV(Format)) {
+      *pFormatSupport = D3D11_FORMAT_SUPPORT_TEXTURE2D | D3D11_FORMAT_SUPPORT_SHADER_LOAD |
+                        D3D11_FORMAT_SUPPORT_SHADER_SAMPLE | D3D11_FORMAT_SUPPORT_SHADER_GATHER |
+                        D3D11_FORMAT_SUPPORT_RENDER_TARGET | D3D11_FORMAT_SUPPORT_BLENDABLE |
+                        D3D11_FORMAT_SUPPORT_TYPED_UNORDERED_ACCESS_VIEW | D3D11_FORMAT_SUPPORT_CPU_LOCKABLE;
+      return S_OK;
+    }
+
     MTL_DXGI_FORMAT_DESC metal_format;
     if (FAILED(MTLQueryDXGIFormat(GetMTLDevice(), Format, metal_format))) {
       return E_INVALIDARG;
@@ -655,6 +664,9 @@ public:
             D3D11_FORMAT_SUPPORT2_SHAREABLE;
         return S_OK;
       }
+
+      if (IsPlanarYUV(info->InFormat))
+        return S_OK;
 
       MTL_DXGI_FORMAT_DESC metal_format;
       if (FAILED(MTLQueryDXGIFormat(GetMTLDevice(), info->InFormat,
@@ -901,6 +913,8 @@ public:
       case D3D11_USAGE_IMMUTABLE:
         return CreateDeviceTexture2D(this, pDesc, pInitialData, ppTexture2D);
       case D3D11_USAGE_DYNAMIC: {
+        if (IsPlanarYUV(pDesc->Format))
+          return E_INVALIDARG;
         HRESULT hr = CreateDynamicLinearTexture2D(this, pDesc, pInitialData, ppTexture2D);
         if (SUCCEEDED(hr))
           return hr;

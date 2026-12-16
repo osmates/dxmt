@@ -3925,6 +3925,321 @@ test_volume_planes() {
   }
 }
 
+/* NV12 as Media Foundation's decoder output takes it: a plane of luma bytes and one of chroma pairs at half its
+ * width and height, made with initial data, written through a mapped STAGING texture, copied whole and in parts
+ * between DEFAULT and STAGING ones, updated, and read, drawn to and written through views of one plane. */
+static void
+test_nv12_textures() {
+  const char *T = "nv12_textures";
+  Ctx c;
+  if (!create_device(c))
+    return;
+  Com<ID3D11Device3> device3;
+  CHECK_HR(T, c.device->QueryInterface(__uuidof(ID3D11Device3), (void **)&device3));
+  if (!device3)
+    return;
+  const UINT W = 16, H = 8, rows = H + H / 2, word = 0x00004001;
+
+  UINT support = 0;
+  CHECK_HR(T, c.device->CheckFormatSupport(DXGI_FORMAT_NV12, &support));
+  const UINT wanted = D3D11_FORMAT_SUPPORT_TEXTURE2D | D3D11_FORMAT_SUPPORT_SHADER_LOAD |
+                      D3D11_FORMAT_SUPPORT_SHADER_SAMPLE | D3D11_FORMAT_SUPPORT_RENDER_TARGET |
+                      D3D11_FORMAT_SUPPORT_CPU_LOCKABLE;
+  const UINT unwanted = D3D11_FORMAT_SUPPORT_BUFFER | D3D11_FORMAT_SUPPORT_TEXTURE1D | D3D11_FORMAT_SUPPORT_TEXTURE3D |
+                        D3D11_FORMAT_SUPPORT_TEXTURECUBE | D3D11_FORMAT_SUPPORT_MIP |
+                        D3D11_FORMAT_SUPPORT_DEPTH_STENCIL | D3D11_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET |
+                        D3D11_FORMAT_SUPPORT_DISPLAY;
+  emit("[INFO] %s: format support 0x%08x", T, support);
+  CHECK(T, (support & wanted) == wanted && !(support & unwanted));
+
+  /* An image is W bytes a row: H rows of luma, then H / 2 rows of chroma pairs. */
+  using Image = std::vector<uint8_t>;
+  auto pattern = [&](UINT seed) {
+    Image image(W * rows);
+    for (UINT i = 0; i < image.size(); i++)
+      image[i] = (uint8_t)(seed * 61 + i * 7 + 1);
+    return image;
+  };
+  auto describe = [&](UINT slices, D3D11_USAGE usage, UINT bind) {
+    D3D11_TEXTURE2D_DESC desc = {W, H, 1, slices, DXGI_FORMAT_NV12, {1, 0}, usage, bind, 0, 0};
+    if (usage == D3D11_USAGE_STAGING)
+      desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ | D3D11_CPU_ACCESS_WRITE;
+    return desc;
+  };
+  const UINT bind = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET | D3D11_BIND_UNORDERED_ACCESS;
+
+  Com<ID3D11Texture2D> reader;
+  auto staging_desc = describe(1, D3D11_USAGE_STAGING, 0);
+  CHECK_HR(T, c.device->CreateTexture2D(&staging_desc, nullptr, &reader));
+  auto read_map = [&](ID3D11Texture2D *staging) {
+    D3D11_MAPPED_SUBRESOURCE map = {};
+    Image image;
+    if (FAILED(c.ctx->Map(staging, 0, D3D11_MAP_READ, 0, &map)) || map.RowPitch < W)
+      return image;
+    image.resize(W * rows);
+    for (UINT row = 0; row < rows; row++)
+      memcpy(&image[row * W], (uint8_t *)map.pData + row * map.RowPitch, W);
+    c.ctx->Unmap(staging, 0);
+    return image;
+  };
+  auto read = [&](ID3D11Texture2D *texture, UINT slice) {
+    c.ctx->CopySubresourceRegion(reader, 0, 0, 0, 0, texture, slice, nullptr);
+    return read_map(reader);
+  };
+  auto same = [&](const char *what, const Image &seen, const Image &expected) {
+    const bool sized = seen.size() == expected.size();
+    UINT wrong = !sized;
+    for (UINT i = 0; sized && i < seen.size(); i++)
+      wrong += seen[i] != expected[i];
+    emit("[INFO] %s: %s, %u bytes wrong", T, what, wrong);
+    CHECK(T, wrong == 0);
+  };
+  /* Bytes of a region given in luma texels, in both planes. */
+  auto region = [&](Image &to, UINT to_x, UINT to_y, const Image &from, UINT from_x, UINT from_y, UINT w, UINT h,
+                    UINT from_pitch, UINT from_rows) {
+    for (UINT plane = 0; plane < 2; plane++)
+      for (UINT y = 0; y < h >> plane; y++)
+        memcpy(&to[(H * plane + (to_y >> plane) + y) * W + to_x],
+               &from[(from_rows * plane + (from_y >> plane) + y) * from_pitch + from_x], w);
+  };
+
+  Image model[2] = {pattern(1), pattern(2)};
+  D3D11_SUBRESOURCE_DATA init[2];
+  std::vector<uint8_t> padded[2];
+  for (UINT slice = 0; slice < 2; slice++) {
+    padded[slice].assign(32 * rows, 0xee);
+    for (UINT row = 0; row < rows; row++)
+      memcpy(&padded[slice][row * 32], &model[slice][row * W], W);
+    init[slice] = {padded[slice].data(), 32, 0};
+  }
+  Com<ID3D11Texture2D> video;
+  auto video_desc = describe(2, D3D11_USAGE_DEFAULT, bind);
+  CHECK_HR(T, c.device->CreateTexture2D(&video_desc, init, &video));
+  if (!video || !reader)
+    return;
+  D3D11_TEXTURE2D_DESC got;
+  video->GetDesc(&got);
+  CHECK(T, got.Format == DXGI_FORMAT_NV12 && got.Width == W && got.Height == H && got.ArraySize == 2);
+  same("initial data, slice 0", read(video, 0), model[0]);
+  same("initial data, slice 1", read(video, 1), model[1]);
+
+  /* Written through a mapped STAGING texture, as Media Foundation does, then copied into slice 1. */
+  Com<ID3D11Texture2D> upload, upload_copy;
+  CHECK_HR(T, c.device->CreateTexture2D(&staging_desc, nullptr, &upload));
+  CHECK_HR(T, c.device->CreateTexture2D(&staging_desc, nullptr, &upload_copy));
+  D3D11_MAPPED_SUBRESOURCE map = {};
+  CHECK_HR(T, c.ctx->Map(upload, 0, D3D11_MAP_READ_WRITE, 0, &map));
+  model[1] = pattern(3);
+  if (map.pData) {
+    emit("[INFO] %s: mapped %u bytes a row, %u in all", T, map.RowPitch, map.DepthPitch);
+    CHECK(T, map.RowPitch >= W && map.DepthPitch >= map.RowPitch * rows);
+    for (UINT row = 0; row < rows; row++)
+      memcpy((uint8_t *)map.pData + row * map.RowPitch, &model[1][row * W], W);
+    c.ctx->Unmap(upload, 0);
+  }
+  c.ctx->CopySubresourceRegion(video, 1, 0, 0, 0, upload, 0, nullptr);
+  same("written through a map", read(video, 1), model[1]);
+  c.ctx->CopyResource(upload_copy, upload);
+  same("staging copied to staging", read_map(upload_copy), model[1]);
+  same("slice 0 kept", read(video, 0), model[0]);
+
+  /* Copies between DEFAULT textures: whole, and a part of chroma pairs. An odd box or origin copies nothing. */
+  Com<ID3D11Texture2D> whole, part;
+  CHECK_HR(T, c.device->CreateTexture2D(&video_desc, nullptr, &whole));
+  auto part_desc = describe(1, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE);
+  CHECK_HR(T, c.device->CreateTexture2D(&part_desc, nullptr, &part));
+  if (!whole || !part)
+    return;
+  c.ctx->CopyResource(whole, video);
+  same("copied whole, slice 0", read(whole, 0), model[0]);
+  same("copied whole, slice 1", read(whole, 1), model[1]);
+  Image part_model(W * rows, 0);
+  same("zeroed", read(part, 0), part_model);
+  const D3D11_BOX box = {2, 2, 0, 10, 6, 1}, odd_box = {1, 2, 0, 9, 6, 1};
+  c.ctx->CopySubresourceRegion(part, 0, 6, 2, 0, video, 1, &box);
+  region(part_model, 6, 2, model[1], 2, 2, 8, 4, W, H);
+  same("a part copied", read(part, 0), part_model);
+  c.ctx->CopySubresourceRegion(part, 0, 0, 0, 0, video, 0, &odd_box);
+  c.ctx->CopySubresourceRegion(part, 0, 1, 0, 0, video, 0, &box);
+  same("odd boxes copy nothing", read(part, 0), part_model);
+
+  /* Updates: the source holds the box's chroma rows after its luma rows, at its pitch. */
+  Image source(20 * 6);
+  for (UINT i = 0; i < source.size(); i++)
+    source[i] = (uint8_t)(200 - i);
+  const D3D11_BOX update_box = {4, 2, 0, 12, 6, 1};
+  c.ctx->UpdateSubresource(video, 0, &update_box, source.data(), 20, 0);
+  region(model[0], 4, 2, source, 0, 0, 8, 4, 20, 4);
+  same("a part updated", read(video, 0), model[0]);
+  c.ctx->UpdateSubresource(video, 0, &odd_box, source.data(), 20, 0);
+  same("an odd box updates nothing", read(video, 0), model[0]);
+  Image full = pattern(4);
+  c.ctx->UpdateSubresource(upload_copy, 0, nullptr, full.data(), W, 0);
+  same("a STAGING texture updated", read_map(upload_copy), full);
+
+  /* Views of one plane: R8 for luma, R8G8 for chroma, chosen by format or by PlaneSlice. */
+  D3D11_SHADER_RESOURCE_VIEW_DESC1 srv = {};
+  srv.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+  srv.Texture2D = {0, 1, 0};
+  struct {
+    DXGI_FORMAT format;
+    UINT plane;
+    bool made;
+  } srvs[] = {
+      {DXGI_FORMAT_R8_UNORM, 0, true},     {DXGI_FORMAT_R8_UINT, 0, true},      {DXGI_FORMAT_R8G8_UNORM, 1, true},
+      {DXGI_FORMAT_R8G8_UINT, 0, true},    {DXGI_FORMAT_R8_UNORM, 1, false},    {DXGI_FORMAT_R8G8_UNORM, 2, false},
+      {DXGI_FORMAT_NV12, 0, false},        {DXGI_FORMAT_R16_UNORM, 0, false},   {DXGI_FORMAT_R8G8B8A8_UNORM, 0, false},
+  };
+  for (auto &v : srvs) {
+    srv.Format = v.format;
+    srv.Texture2D.PlaneSlice = v.plane;
+    Com<ID3D11ShaderResourceView1> view;
+    const HRESULT hr = device3->CreateShaderResourceView1(video, &srv, &view);
+    emit("[INFO] %s: view of format %u, plane %u: 0x%08x", T, v.format, v.plane, (unsigned)hr);
+    CHECK(T, SUCCEEDED(hr) == v.made && !!view == v.made);
+  }
+  Com<ID3D11ShaderResourceView> no_desc;
+  CHECK(T, FAILED(c.device->CreateShaderResourceView(video, nullptr, &no_desc)) && !no_desc);
+  {
+    D3D11_TEXTURE2D_DESC plain = {W, H, 1, 1, DXGI_FORMAT_R8_UNORM, {1, 0}, D3D11_USAGE_DEFAULT,
+                                  D3D11_BIND_SHADER_RESOURCE, 0, 0};
+    Com<ID3D11Texture2D> r8;
+    CHECK_HR(T, c.device->CreateTexture2D(&plain, nullptr, &r8));
+    srv.Format = DXGI_FORMAT_R8_UNORM;
+    srv.Texture2D.PlaneSlice = 1;
+    Com<ID3D11ShaderResourceView1> view;
+    CHECK(T, r8 && FAILED(device3->CreateShaderResourceView1(r8, &srv, &view)) && !view);
+  }
+
+  /* A compute shader reads luma at (x, y) and chroma at (x / 2, y / 2) through R8_UINT and R8G8_UINT views. */
+  EditedShader cs(dxbc_cs_main, sizeof(dxbc_cs_main));
+  cs.program(tokens({
+      {0x04001858, 0x00107000, 0, 0x00004444}, /* dcl_resource_texture2d (uint,uint,uint,uint) t0 */
+      {0x04001858, 0x00107000, 1, 0x00004444}, /* dcl_resource_texture2d (uint,uint,uint,uint) t1 */
+      {0x0300009d, 0x0011e000, 0},             /* dcl_uav_raw u0 */
+      {0x0200005f, 0x00020032},                /* dcl_input vThreadID.xy */
+      {0x02000068, 4},
+      {0x0400009b, W, H, 1},
+      {0x04000036, 0x00100032, 0, 0x00020046},                      /* mov r0.xy, vThreadID.xyxx */
+      {0x08000036, 0x001000c2, 0, 0x00004002, 0, 0, 0, 0},          /* mov r0.zw, l(0) */
+      {0x0700002d, 0x001000f2, 1, 0x00100e46, 0, 0x00107e46, 0},    /* ld r1, r0, t0 */
+      {0x09000055, 0x00100032, 3, 0x00020046, 0x00004002, 1, 1, 0, 0}, /* ushr r3.xy, vThreadID.xyxx, l(1) */
+      {0x08000036, 0x001000c2, 3, 0x00004002, 0, 0, 0, 0},          /* mov r3.zw, l(0) */
+      {0x0700002d, 0x001000f2, 2, 0x00100e46, 3, 0x00107e46, 1},    /* ld r2, r3, t1 */
+      {0x07000023, 0x00100012, 0, 0x0002001a, word, W, 0x0002000a}, /* imad r0.x, vThreadID.y, l(W), vThreadID.x */
+      {0x07000029, 0x00100012, 0, 0x0010000a, 0, word, 4},          /* ishl r0.x, r0.x, l(4) */
+      {0x05000036, 0x00100022, 1, 0x0010000a, 2},                   /* mov r1.y, r2.x */
+      {0x05000036, 0x00100042, 1, 0x0010001a, 2},                   /* mov r1.z, r2.y */
+      {0x05000036, 0x00100082, 1, word, 0x1234},                    /* mov r1.w, l(0x1234) */
+      {0x070000a6, 0x0011e0f2, 0, 0x0010000a, 0, 0x00100e46, 1},    /* store_raw u0.xyzw, r0.x, r1 */
+      kReturn,
+  }));
+  Com<ID3D11ComputeShader> planes_cs;
+  CHECK_HR(T, c.device->CreateComputeShader(cs.bytes.data(), cs.bytes.size(), nullptr, &planes_cs));
+  D3D11_BUFFER_DESC bd = {W * H * 16, D3D11_USAGE_DEFAULT, D3D11_BIND_UNORDERED_ACCESS, 0,
+                          D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS, 0};
+  Com<ID3D11Buffer> texels;
+  CHECK_HR(T, c.device->CreateBuffer(&bd, nullptr, &texels));
+  D3D11_SHADER_RESOURCE_VIEW_DESC luma_desc = {};
+  luma_desc.Format = DXGI_FORMAT_R8_UINT;
+  luma_desc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+  luma_desc.Texture2D = {0, 1};
+  srv.Format = DXGI_FORMAT_R8G8_UINT;
+  srv.Texture2D.PlaneSlice = 1;
+  Com<ID3D11ShaderResourceView> luma_view;
+  Com<ID3D11ShaderResourceView1> chroma_view;
+  CHECK_HR(T, c.device->CreateShaderResourceView(video, &luma_desc, &luma_view));
+  CHECK_HR(T, device3->CreateShaderResourceView1(video, &srv, &chroma_view));
+  D3D11_UNORDERED_ACCESS_VIEW_DESC ud = {};
+  ud.Format = DXGI_FORMAT_R32_TYPELESS;
+  ud.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
+  ud.Buffer = {0, W * H * 4, D3D11_BUFFER_UAV_FLAG_RAW};
+  Com<ID3D11UnorderedAccessView> texels_uav;
+  CHECK_HR(T, c.device->CreateUnorderedAccessView(texels, &ud, &texels_uav));
+  if (planes_cs && texels_uav && luma_view && chroma_view) {
+    ID3D11ShaderResourceView *views[] = {luma_view, chroma_view};
+    c.ctx->CSSetShader(planes_cs, nullptr, 0);
+    c.ctx->CSSetShaderResources(0, 2, views);
+    c.ctx->CSSetUnorderedAccessViews(0, 1, &texels_uav, nullptr);
+    c.ctx->Dispatch(1, 1, 1);
+    ID3D11ShaderResourceView *no_views[2] = {};
+    c.ctx->CSSetShaderResources(0, 2, no_views);
+    auto bytes = readback_buffer(c, texels);
+    UINT wrong = bytes.size() == W * H * 16 ? 0 : 1;
+    for (UINT y = 0; !wrong && y < H; y++)
+      for (UINT x = 0; x < W; x++) {
+        const uint32_t *seen = (const uint32_t *)&bytes[(y * W + x) * 16];
+        const uint8_t *pair = &model[0][(H + y / 2) * W + x / 2 * 2];
+        wrong += seen[0] != model[0][y * W + x] || seen[1] != pair[0] || seen[2] != pair[1] || seen[3] != 0x1234;
+      }
+    emit("[INFO] %s: planes read in a shader, %u texels wrong", T, wrong);
+    CHECK(T, wrong == 0);
+  }
+
+  /* Drawn to and written through views of one plane of slice 1. */
+  D3D11_RENDER_TARGET_VIEW_DESC1 rtv = {};
+  rtv.Format = DXGI_FORMAT_R8_UNORM;
+  rtv.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2DARRAY;
+  rtv.Texture2DArray = {0, 1, 1, 0};
+  Com<ID3D11RenderTargetView1> luma_target;
+  CHECK_HR(T, device3->CreateRenderTargetView1(video, &rtv, &luma_target));
+  D3D11_UNORDERED_ACCESS_VIEW_DESC1 uav = {};
+  uav.Format = DXGI_FORMAT_R8G8_UINT;
+  uav.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2DARRAY;
+  uav.Texture2DArray = {0, 1, 1, 1};
+  Com<ID3D11UnorderedAccessView1> chroma_uav;
+  CHECK_HR(T, device3->CreateUnorderedAccessView1(video, &uav, &chroma_uav));
+  rtv.Format = DXGI_FORMAT_R8G8_UNORM;
+  rtv.Texture2DArray.PlaneSlice = 0;
+  Com<ID3D11RenderTargetView1> chroma_target;
+  CHECK_HR(T, device3->CreateRenderTargetView1(video, &rtv, &chroma_target));
+  if (luma_target && chroma_uav) {
+    const float luma[4] = {51 / 255.0f, 0, 0, 0};
+    const UINT pair[4] = {7, 9, 0, 0};
+    c.ctx->ClearRenderTargetView(luma_target, luma);
+    c.ctx->ClearUnorderedAccessViewUint(chroma_uav, pair);
+    for (UINT i = 0; i < W * rows; i++)
+      model[1][i] = i < W * H ? 51 : i % 2 ? 9 : 7;
+    same("a plane drawn to and one written", read(video, 1), model[1]);
+    same("slice 0 kept", read(video, 0), model[0]);
+  }
+  Com<ID3D11DepthStencilView> dsv;
+  CHECK(T, FAILED(c.device->CreateDepthStencilView(video, nullptr, &dsv)) && !dsv);
+
+  /* What D3D11 refuses: odd sizes, levels, samples, bindings and uses NV12 has no meaning for. */
+  struct {
+    const char *what;
+    D3D11_TEXTURE2D_DESC desc;
+  } refused[] = {
+      {"odd width", {W - 1, H, 1, 1, DXGI_FORMAT_NV12, {1, 0}, D3D11_USAGE_DEFAULT, bind, 0, 0}},
+      {"odd height", {W, H - 1, 1, 1, DXGI_FORMAT_NV12, {1, 0}, D3D11_USAGE_DEFAULT, bind, 0, 0}},
+      {"two levels", {W, H, 2, 1, DXGI_FORMAT_NV12, {1, 0}, D3D11_USAGE_DEFAULT, bind, 0, 0}},
+      {"every level", {W, H, 0, 1, DXGI_FORMAT_NV12, {1, 0}, D3D11_USAGE_DEFAULT, bind, 0, 0}},
+      {"4 samples", {W, H, 1, 1, DXGI_FORMAT_NV12, {4, 0}, D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET, 0, 0}},
+      {"depth", {W, H, 1, 1, DXGI_FORMAT_NV12, {1, 0}, D3D11_USAGE_DEFAULT, D3D11_BIND_DEPTH_STENCIL, 0, 0}},
+      {"vertices", {W, H, 1, 1, DXGI_FORMAT_NV12, {1, 0}, D3D11_USAGE_DEFAULT, D3D11_BIND_VERTEX_BUFFER, 0, 0}},
+      {"dynamic",
+       {W, H, 1, 1, DXGI_FORMAT_NV12, {1, 0}, D3D11_USAGE_DYNAMIC, D3D11_BIND_SHADER_RESOURCE,
+        D3D11_CPU_ACCESS_WRITE, 0}},
+      {"cube", {W, W, 1, 6, DXGI_FORMAT_NV12, {1, 0}, D3D11_USAGE_DEFAULT, bind, 0, D3D11_RESOURCE_MISC_TEXTURECUBE}},
+      {"mipmaps made",
+       {W, H, 1, 1, DXGI_FORMAT_NV12, {1, 0}, D3D11_USAGE_DEFAULT, bind, 0, D3D11_RESOURCE_MISC_GENERATE_MIPS}},
+      {"bound STAGING",
+       {W, H, 1, 1, DXGI_FORMAT_NV12, {1, 0}, D3D11_USAGE_STAGING, D3D11_BIND_SHADER_RESOURCE,
+        D3D11_CPU_ACCESS_READ, 0}},
+      {"odd STAGING", {W, H - 1, 1, 1, DXGI_FORMAT_NV12, {1, 0}, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ, 0}},
+  };
+  for (auto &r : refused) {
+    Com<ID3D11Texture2D> texture;
+    const HRESULT hr = c.device->CreateTexture2D(&r.desc, nullptr, &texture);
+    emit("[INFO] %s: %s: 0x%08x", T, r.what, (unsigned)hr);
+    CHECK(T, FAILED(hr) && !texture);
+  }
+  D3D11_TEXTURE3D_DESC volume = {W, H, 2, 1, DXGI_FORMAT_NV12, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0, 0};
+  Com<ID3D11Texture3D> volume_texture;
+  CHECK(T, FAILED(c.device->CreateTexture3D(&volume, nullptr, &volume_texture)) && !volume_texture);
+}
+
 /* Textures past D3D11's limits, or whose linear size doesn't fit 32 bits. */
 static void
 test_texture_limits() {
@@ -5263,6 +5578,7 @@ static const IsolatedTest kIsolatedTests[] = {
     {"program_operands", test_program_operands},
     {"atomic_bounds", test_atomic_bounds},
     {"volume_planes", test_volume_planes},
+    {"nv12_textures", test_nv12_textures},
     {"texture_limits", test_texture_limits},
     {"initial_row_pitch", test_initial_row_pitch},
     {"new_textures_zeroed", test_new_textures_zeroed},

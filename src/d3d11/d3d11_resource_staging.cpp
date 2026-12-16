@@ -177,11 +177,49 @@ CreateStagingTexture1D(MTLD3D11Device *pDevice,
                                                       pInitialData, ppTexture);
 }
 
+static HRESULT
+CreatePlanarStagingTexture2D(
+    MTLD3D11Device *pDevice, const D3D11_TEXTURE2D_DESC1 *pDesc, const D3D11_SUBRESOURCE_DATA *pInitialData,
+    ID3D11Texture2D1 **ppTexture
+) {
+  if (FAILED(CheckPlanarYUVDescription(pDesc)))
+    return E_INVALIDARG;
+  D3D11_TEXTURE2D_DESC1 luma = *pDesc;
+  luma.Format = DXGI_FORMAT_R8_UNORM;
+  uint32_t bpr, _, __;
+  if (HRESULT hr = GetLinearTextureLayout(pDevice, luma, 0, bpr, _, __); FAILED(hr))
+    return hr;
+  // A chroma row has as many bytes as a luma row, and there are half as many.
+  const uint32_t rows = pDesc->Height + pDesc->Height / 2;
+  if ((uint64_t)bpr * rows * pDesc->ArraySize > UINT32_MAX)
+    return E_OUTOFMEMORY;
+  std::vector<Rc<StagingResource>> subresources;
+  for (UINT slice = 0; slice < pDesc->ArraySize; slice++) {
+    Rc<StagingResource> buffer = new StagingResource(pDevice->GetMTLDevice(), bpr * rows, bpr, bpr * rows);
+    auto mapped = buffer->mappedImmediateMemory();
+    if (!mapped)
+      return E_OUTOFMEMORY;
+    if (pInitialData) {
+      auto &data = pInitialData[slice];
+      for (uint32_t row = 0; row < rows; row++)
+        memcpy(ptr_add(mapped, row * bpr), ptr_add(data.pSysMem, (size_t)row * data.SysMemPitch),
+               std::min(pDesc->Width, data.SysMemPitch));
+    }
+    subresources.push_back(std::move(buffer));
+  }
+  *ppTexture = reinterpret_cast<ID3D11Texture2D1 *>(
+      ref(new StagingTexture<tag_texture_2d>(pDesc, pDevice, std::move(subresources)))
+  );
+  return S_OK;
+}
+
 HRESULT
 CreateStagingTexture2D(MTLD3D11Device *pDevice,
                        const D3D11_TEXTURE2D_DESC1 *pDesc,
                        const D3D11_SUBRESOURCE_DATA *pInitialData,
                        ID3D11Texture2D1 **ppTexture) {
+  if (IsPlanarYUV(pDesc->Format))
+    return CreatePlanarStagingTexture2D(pDevice, pDesc, pInitialData, ppTexture);
   return CreateStagingTextureInternal<tag_texture_2d>(pDevice, pDesc,
                                                       pInitialData, ppTexture);
 }

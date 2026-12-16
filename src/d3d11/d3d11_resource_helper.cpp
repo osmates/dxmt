@@ -598,6 +598,19 @@ SetLinearLayout(
   return S_OK;
 }
 
+HRESULT
+CheckPlanarYUVDescription(const D3D11_TEXTURE2D_DESC1 *pDesc) {
+  constexpr UINT bind_flags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET | D3D11_BIND_UNORDERED_ACCESS |
+                              D3D11_BIND_DECODER | D3D11_BIND_VIDEO_ENCODER;
+  if (!pDesc->Width || !pDesc->Height || ((pDesc->Width | pDesc->Height) & 1) || pDesc->MipLevels != 1 ||
+      !pDesc->ArraySize || pDesc->SampleDesc.Count != 1 || pDesc->SampleDesc.Quality || pDesc->MiscFlags ||
+      pDesc->TextureLayout != D3D11_TEXTURE_LAYOUT_UNDEFINED || (pDesc->BindFlags & ~bind_flags))
+    return E_INVALIDARG;
+  if (pDesc->Usage == D3D11_USAGE_STAGING)
+    return pDesc->BindFlags ? E_INVALIDARG : S_OK;
+  return pDesc->CPUAccessFlags ? E_INVALIDARG : S_OK;
+}
+
 template <>
 HRESULT
 GetLinearTextureLayout(

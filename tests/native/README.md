@@ -96,6 +96,12 @@ listed in `kIsolatedTests`; `./d3d11_test --only <name>` runs one.  They cover:
   stores, atomics and the size a shader sees cover planes 0 to WSize - 1 from
   FirstWSlice and none past them, and clears and layered draws reach those
   planes only; ranges past the level are refused
+- NV12 textures as Media Foundation's decoder output takes them: made with
+  initial data, written through a mapped STAGING texture, copied whole and by
+  even boxes between DEFAULT and STAGING ones, updated by a box whose chroma
+  rows follow its luma rows, read in a shader through R8 and R8G8 views of one
+  plane, cleared as a render target and a UAV of one plane; odd boxes change
+  nothing, and odd sizes, levels, samples, depth, cubes and DYNAMIC are refused
 - children that outlive every other reference to their device, and a device
   freed with its own objects bound
 - a device released while the GPU and the pipeline threads still use it
