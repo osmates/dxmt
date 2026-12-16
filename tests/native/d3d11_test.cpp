@@ -761,6 +761,70 @@ test_draw_cbuffer(Ctx &c) {
   g_cbuf.p = nullptr;
 }
 
+/* A DEFAULT constant buffer updated before every draw, for more draws than a page holds updates. Every 50th cell has its
+ * green copied in by the GPU, which must land in the update that cell draws with. */
+constexpr UINT kUpdateCells = 40, kUpdateCell = 2;
+static Com<ID3D11Buffer> g_green;
+
+static void
+update_cell_color(UINT i, uint8_t out[4]) {
+  out[0] = (uint8_t)(i & 0xff);
+  out[1] = i % 50 == 49 ? 200 : 17;
+  out[2] = (uint8_t)(i >> 8);
+  out[3] = 255;
+}
+
+static void
+extra_update_per_draw(Ctx &, ID3D11DeviceContext *ctx) {
+  ctx->PSSetConstantBuffers(0, 1, &g_cbuf);
+  for (UINT i = 0; i < kUpdateCells * kUpdateCells; i++) {
+    const float color[4] = {(i & 0xff) / 255.0f, 17 / 255.0f, (i >> 8) / 255.0f, 1};
+    ctx->UpdateSubresource(g_cbuf, 0, nullptr, color, 0, 0);
+    if (i % 50 == 49)
+      ctx->CopySubresourceRegion(g_cbuf, 0, sizeof(float), 0, 0, g_green, 0, nullptr);
+    const D3D11_VIEWPORT vp = {
+        (float)(i % kUpdateCells * kUpdateCell), (float)(i / kUpdateCells * kUpdateCell), kUpdateCell, kUpdateCell, 0, 1
+    };
+    ctx->RSSetViewports(1, &vp);
+    ctx->Draw(6, 0);
+  }
+}
+
+static void
+test_update_per_draw(Ctx &c) {
+  const UINT W = kUpdateCells * kUpdateCell;
+  Com<ID3D11DeviceContext> recorder;
+  CHECK_HR("update_per_draw", c.device->CreateDeferredContext(0, &recorder));
+  const float green = 200 / 255.0f;
+  D3D11_BUFFER_DESC gd = {sizeof(green), D3D11_USAGE_IMMUTABLE, D3D11_BIND_VERTEX_BUFFER};
+  D3D11_SUBRESOURCE_DATA init = {&green, 0, 0};
+  CHECK_HR("update_per_draw", c.device->CreateBuffer(&gd, &init, &g_green));
+  for (ID3D11DeviceContext *record : {(ID3D11DeviceContext *)nullptr, recorder.p}) {
+    const char *T = record ? "update_per_draw.deferred" : "update_per_draw.immediate";
+    D3D11_BUFFER_DESC bd = {16, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER};
+    CHECK_HR(T, c.device->CreateBuffer(&bd, nullptr, &g_cbuf));
+    auto img = draw_and_read(
+        c, W, W, kQuadFull, 6, dxbc_vs_pass, sizeof(dxbc_vs_pass), dxbc_ps_cbuf, sizeof(dxbc_ps_cbuf),
+        DXGI_FORMAT_R8G8B8A8_UNORM, extra_update_per_draw, record, 0, 0, 0
+    );
+    CHECK(T, img.size() == W * W * 4, return);
+    UINT wrong = 0;
+    for (UINT i = 0; i < kUpdateCells * kUpdateCells; i++) {
+      uint8_t want[4];
+      update_cell_color(i, want);
+      wrong += !px_eq(img, W, i % kUpdateCells * kUpdateCell, i / kUpdateCells * kUpdateCell, want[0], want[1], want[2], want[3], 0);
+    }
+    CHECK(T, wrong == 0, emit("[INFO] %s: %u cells with another update's colour", T, wrong));
+    auto last = readback_buffer(c, g_cbuf);
+    const float want[4] = {(1599 & 0xff) / 255.0f, green, (1599 >> 8) / 255.0f, 1};
+    CHECK(T, last.size() == 16 && !memcmp(last.data(), want, 16));
+    g_cbuf.p->Release();
+    g_cbuf.p = nullptr;
+  }
+  g_green.p->Release();
+  g_green.p = nullptr;
+}
+
 static Com<ID3D11ShaderResourceView> g_srv;
 static Com<ID3D11SamplerState> g_sampler;
 
@@ -4910,6 +4974,7 @@ main(int argc, char **argv) {
   test_draw_deferred(c);
   test_draw_last_vertex_slot(c);
   test_draw_cbuffer(c);
+  test_update_per_draw(c);
   test_draw_textured(c);
   test_draw_instanced(c);
   test_depth(c);
