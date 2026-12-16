@@ -208,9 +208,8 @@ public:
     if (desc_.BufferUsage & DXGI_USAGE_UNORDERED_ACCESS)
       backbuffer_desc_.BindFlags |= D3D11_BIND_UNORDERED_ACCESS;
 
-    // FIXME: check HRESULT!
-    ResizeBuffersBase(0, desc_.Width, desc_.Height, DXGI_FORMAT_UNKNOWN, desc_.Flags);
-    if (!fullscreen_desc_.Windowed)
+    created_ = ResizeBuffersBase(0, desc_.Width, desc_.Height, DXGI_FORMAT_UNKNOWN, desc_.Flags);
+    if (SUCCEEDED(created_) && !fullscreen_desc_.Windowed)
       EnterFullscreenMode(nullptr);
   };
 
@@ -220,6 +219,12 @@ public:
     native_view_ = {};
     CloseHandle(present_semaphore_);
   };
+
+  // A swap chain that failed here has no back buffer, and none is left without one later.
+  HRESULT
+  created() const {
+    return created_;
+  }
 
   HRESULT
   STDMETHODCALLTYPE
@@ -263,6 +268,7 @@ public:
   STDMETHODCALLTYPE
   GetBuffer(UINT buffer_idx, REFIID riid, void **surface) final {
     if (buffer_idx == 0) {
+      std::lock_guard<d3d11_device_mutex> lock(device_->mutex);
       return backbuffer_->QueryInterface(riid, surface);
     } else {
       ERR("Non zero-index buffer is not supported");
@@ -487,62 +493,66 @@ public:
   HRESULT
   ResizeBuffersBase(UINT BufferCount, UINT Width, UINT Height, DXGI_FORMAT Format, UINT Flags) {
     /* BufferCount ignored */
+    if (Width == 0 || Height == 0)
+      wsi::getWindowSize(hWnd, &Width, &Height);
+
+    std::lock_guard<d3d11_device_mutex> lock(device_->mutex);
+
+    auto backbuffer_desc = backbuffer_desc_;
     if (Width == 0 || Height == 0) {
-      wsi::getWindowSize(hWnd, &desc_.Width, &desc_.Height);
+      backbuffer_desc.Width = 1;
+      backbuffer_desc.Height = 1;
     } else {
-      desc_.Width = Width;
-      desc_.Height = Height;
+      backbuffer_desc.Width = Width;
+      backbuffer_desc.Height = Height;
     }
-    if (Format != DXGI_FORMAT_UNKNOWN) {
-      if (ConvertSwapChainFormat(Format) != WMTPixelFormatInvalid)
-        desc_.Format = Format;
-    }
+    if (ConvertSwapChainFormat(Format) != WMTPixelFormatInvalid)
+      backbuffer_desc.Format = Format;
 
-    backbuffer_ = nullptr;
-    if (desc_.Width == 0 || desc_.Height == 0) {
-      backbuffer_desc_.Width = 1;
-      backbuffer_desc_.Height = 1;
-    } else {
-      backbuffer_desc_.Width = desc_.Width;
-      backbuffer_desc_.Height = desc_.Height;
-    }
-
-    ApplyLayerProps();
-
-    backbuffer_desc_.Format = desc_.Format;
-
-    backbuffer_ = nullptr;
-    if (FAILED(dxmt::CreateDeviceTexture2D(
-            device_, &backbuffer_desc_, nullptr, reinterpret_cast<ID3D11Texture2D1 **>(&backbuffer_)
-        )))
-      return E_FAIL;
-    // CreateDeviceTexture2D returns public reference, change to private one here
-    backbuffer_->AddRefPrivate();
-    backbuffer_->Release();
-
+    // The swap chain stays as it was until it has all of the new one.
+    Com<D3D11ResourceCommon, false> backbuffer;
+    if (HRESULT hr = CreateBackBuffer(backbuffer_desc, &backbuffer); FAILED(hr))
+      return hr;
     if constexpr (EnableMetalFX) {
-      D3D11_TEXTURE2D_DESC1 upscaled_desc_ = backbuffer_desc_;
-      upscaled_desc_.Height *= scale_factor;
-      upscaled_desc_.Width *= scale_factor;
-      upscaled_backbuffer_ = nullptr;
-      if (FAILED(dxmt::CreateDeviceTexture2D(
-              device_, &upscaled_desc_, nullptr, reinterpret_cast<ID3D11Texture2D1 **>(&upscaled_backbuffer_)
-          )))
-        return E_FAIL;
+      D3D11_TEXTURE2D_DESC1 upscaled_desc = backbuffer_desc;
+      upscaled_desc.Height *= scale_factor;
+      upscaled_desc.Width *= scale_factor;
+      Com<D3D11ResourceCommon, false> upscaled_backbuffer;
+      if (HRESULT hr = CreateBackBuffer(upscaled_desc, &upscaled_backbuffer); FAILED(hr))
+        return hr;
 
       WMTFXSpatialScalerInfo info;
-      info.input_height = desc_.Height;
-      info.input_width = desc_.Width;
-      info.output_height = desc_.Height * scale_factor;
-      info.output_width = desc_.Width * scale_factor;
-      info.color_format = backbuffer_->texture()->pixelFormat();
-      info.output_format =upscaled_backbuffer_->texture()->pixelFormat();
+      info.input_height = Height;
+      info.input_width = Width;
+      info.output_height = Height * scale_factor;
+      info.output_width = Width * scale_factor;
+      info.color_format = backbuffer->texture()->pixelFormat();
+      info.output_format = upscaled_backbuffer->texture()->pixelFormat();
       metalfx_scaler = new SpatialScaler(device_->GetMTLDevice(), info);
       D3D11_ASSERT(metalfx_scaler && "otherwise metalfx failed to initialize");
+      upscaled_backbuffer_ = std::move(upscaled_backbuffer);
     }
+    backbuffer_ = std::move(backbuffer);
+    backbuffer_desc_ = backbuffer_desc;
+    desc_.Width = Width;
+    desc_.Height = Height;
+    desc_.Format = backbuffer_desc.Format;
+    ApplyLayerProps();
 
     return S_OK;
   };
+
+  HRESULT
+  CreateBackBuffer(const D3D11_TEXTURE2D_DESC1 &desc, D3D11ResourceCommon **ppBackBuffer) {
+    HRESULT hr =
+        dxmt::CreateDeviceTexture2D(device_, &desc, nullptr, reinterpret_cast<ID3D11Texture2D1 **>(ppBackBuffer));
+    if (FAILED(hr))
+      return hr == E_OUTOFMEMORY ? hr : DXGI_ERROR_INVALID_CALL;
+    // CreateDeviceTexture2D returns public reference, change to private one here
+    (*ppBackBuffer)->AddRefPrivate();
+    (*ppBackBuffer)->Release();
+    return S_OK;
+  }
 
   DXMT_HOTPATCHABLE
   HRESULT
@@ -1087,6 +1097,7 @@ private:
   D3D11_TEXTURE2D_DESC1 backbuffer_desc_;
   IMTLD3D11DeviceContext* device_context_;
   Com<D3D11ResourceCommon, false> backbuffer_;
+  HRESULT created_;
   HANDLE present_semaphore_;
   std::unique_ptr<CpuFence> frame_latency_fence_;
   HWND hWnd;
@@ -1105,7 +1116,7 @@ private:
   bool handle_alt_tab_;
 
   std::conditional<EnableMetalFX, Rc<SpatialScaler>, std::monostate>::type metalfx_scaler;
-  std::conditional<EnableMetalFX, Com<D3D11ResourceCommon>, std::monostate>::type upscaled_backbuffer_;
+  std::conditional<EnableMetalFX, Com<D3D11ResourceCommon, false>, std::monostate>::type upscaled_backbuffer_;
   float scale_factor = 1.0;
 };
 
@@ -1146,20 +1157,26 @@ CreateSwapChain(
     RefuseUnsupported(UnsupportedCall::SwapChain, "CreateSwapChain for a window without a Metal view");
     return E_NOTIMPL;
   }
+  auto finish = [&](auto *chain) {
+    const HRESULT hr = chain->created();
+    if (FAILED(hr))
+      chain->Release();
+    else
+      *ppSwapChain = chain;
+    return hr;
+  };
   if (env::getEnvVar("DXMT_METALFX_SPATIAL_SWAPCHAIN") == "1") {
     if (pDevice->GetMTLDevice().supportsFXSpatialScaler()) {
-      *ppSwapChain = new MTLD3D11SwapChain<true>(
+      return finish(new MTLD3D11SwapChain<true>(
           pFactory, pDevice, layer_factory.ptr(), hWnd, view, layer, pDesc, pFullscreenDesc
-      );
-      return S_OK;
+      ));
     } else {
       WARN("MetalFX spatial scaler is not supported on this device");
     }
   }
-  *ppSwapChain = new MTLD3D11SwapChain<false>(
+  return finish(new MTLD3D11SwapChain<false>(
       pFactory, pDevice, layer_factory.ptr(), hWnd, view, layer, pDesc, pFullscreenDesc
-  );
-  return S_OK;
+  ));
 };
 
 } // namespace dxmt

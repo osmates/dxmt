@@ -2,7 +2,7 @@
  * Offscreen D3D11 smoke suite for libdxmt-native.
  *
  * Runs the same binary on macOS and on the headless Apple platforms (iOS,
- * tvOS, ...): no swapchain, no window -- every test renders or computes into
+ * tvOS, ...): no window -- every test but the swap chain's renders or computes into
  * ordinary resources and reads the result back through a STAGING copy.
  *
  * Output is line-oriented so runs are diffable across platforms:
@@ -38,6 +38,12 @@
 #include <time.h>
 #include <unistd.h>
 #include <vector>
+
+/* windows.h and the Objective-C runtime each have a BOOL. */
+#define BOOL OBJC_BOOL
+#include <objc/message.h>
+#include <objc/runtime.h>
+#undef BOOL
 
 #include "shaders_dxbc.h"
 #include "shaders_dxil.h"
@@ -4894,6 +4900,117 @@ test_structured_strides() {
   }
 }
 
+/* What DXMT asks Wine's Mac driver for, which a process without Wine can have
+ * too: a layer for this one window, which nothing shows. */
+static const HWND kWindow = (HWND)0x1000;
+
+extern "C" {
+int32_t CFRunLoopRunInMode(const void *mode, double seconds, unsigned char after_one);
+extern const void *const kCFRunLoopDefaultMode;
+
+__attribute__((used, visibility("default"))) void *
+get_win_data(void *hwnd) {
+  static thread_local void *data[4];
+  data[0] = data[3] = hwnd;
+  return data;
+}
+
+__attribute__((used, visibility("default"))) void
+release_win_data(void *) {}
+
+__attribute__((used, visibility("default"))) void *
+macdrv_view_create_metal_view(void *view, void *device) {
+  if (view != kWindow)
+    return nullptr;
+  id layer = ((id(*)(Class, SEL))objc_msgSend)(objc_getClass("CAMetalLayer"), sel_registerName("new"));
+  ((void (*)(id, SEL, void *))objc_msgSend)(layer, sel_registerName("setDevice:"), device);
+  return layer;
+}
+
+__attribute__((used, visibility("default"))) void *
+macdrv_view_get_metal_layer(void *view) {
+  return view;
+}
+
+__attribute__((used, visibility("default"))) void
+macdrv_view_release_metal_view(void *view) {
+  ((void (*)(void *, SEL))objc_msgSend)(view, sel_registerName("release"));
+}
+}
+
+/* A swap chain whose new size can't be made keeps the buffer it has, and one
+ * that never had a buffer isn't made. */
+static void
+test_swap_chain_resize() {
+  const char *T = "swap_chain_resize";
+  Ctx c;
+  CHECK(T, create_device(c), return);
+  Com<IDXGIFactory2> factory;
+  CHECK_HR(T, CreateDXGIFactory1(__uuidof(IDXGIFactory2), (void **)&factory));
+  DXGI_SWAP_CHAIN_DESC1 desc = {};
+  desc.Width = desc.Height = 64;
+  desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+  desc.SampleDesc.Count = 1;
+  desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+  desc.BufferCount = 2;
+  desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+  Com<IDXGISwapChain1> chain, refused;
+  desc.Width = 65536;
+  CHECK(T, factory->CreateSwapChainForHwnd(c.device, kWindow, &desc, nullptr, nullptr, &refused) ==
+                   DXGI_ERROR_INVALID_CALL && !refused);
+  desc.Width = 64;
+  CHECK_HR(T, factory->CreateSwapChainForHwnd(c.device, kWindow, &desc, nullptr, nullptr, &chain));
+
+  const float green[4] = {0, 1, 0, 1};
+  auto frame = [&](ID3D11DeviceContext *ctx, UINT &width, UINT &height) -> HRESULT {
+    Com<ID3D11Texture2D> buffer;
+    Com<ID3D11RenderTargetView> rtv;
+    if (HRESULT hr = chain->GetBuffer(0, __uuidof(ID3D11Texture2D), (void **)&buffer); FAILED(hr))
+      return hr;
+    D3D11_TEXTURE2D_DESC td = {};
+    buffer->GetDesc(&td);
+    width = td.Width;
+    height = td.Height;
+    if (HRESULT hr = c.device->CreateRenderTargetView(buffer, nullptr, &rtv); FAILED(hr))
+      return hr;
+    ctx->ClearRenderTargetView(rtv, green);
+    return chain->Present(0, 0);
+  };
+  UINT width = 0, height = 0;
+  CHECK(T, frame(c.ctx, width, height) == S_OK && width == 64 && height == 64);
+  CHECK(T, chain->ResizeBuffers(2, 65536, 32, DXGI_FORMAT_R10G10B10A2_UNORM, 0) == DXGI_ERROR_INVALID_CALL);
+  DXGI_SWAP_CHAIN_DESC1 kept = {};
+  CHECK_HR(T, chain->GetDesc1(&kept));
+  CHECK(T, kept.Width == 64 && kept.Height == 64 && kept.Format == DXGI_FORMAT_R8G8B8A8_UNORM);
+  CHECK(T, frame(c.ctx, width, height) == S_OK && width == 64 && height == 64);
+  CHECK_HR(T, chain->ResizeBuffers(2, 128, 32, DXGI_FORMAT_UNKNOWN, 0));
+  CHECK(T, frame(c.ctx, width, height) == S_OK && width == 128 && height == 32);
+
+  std::atomic_uint frames = 0;
+  std::atomic_bool done = false;
+  UINT resizes = 0, failed = 0;
+  std::thread presenting([&] {
+    for (; frames < 200; frames++)
+      failed += frame(c.ctx, width, height) != S_OK;
+  });
+  std::thread resizing([&] {
+    const UINT widths[] = {64, 65536, 96, 128};
+    for (; frames < 200 || resizes % 4; resizes++) {
+      chain->ResizeBuffers(2, widths[resizes % 4], 64, DXGI_FORMAT_UNKNOWN, 0);
+      std::this_thread::sleep_for(std::chrono::microseconds(100));
+    }
+    done = true;
+  });
+  /* The layer's size is set on the main thread. */
+  while (!done)
+    CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.01, false);
+  presenting.join();
+  resizing.join();
+  emit("[INFO] %s: 200 frames beside %u resizes, %u failed", T, resizes, failed);
+  CHECK(T, failed == 0);
+  CHECK(T, frame(c.ctx, width, height) == S_OK && width == 128 && height == 64);
+}
+
 /* Each of these makes its own device and runs in a process of its own: a crash
  * is one failure and the suite goes on. */
 struct IsolatedTest {
@@ -4934,6 +5051,7 @@ static const IsolatedTest kIsolatedTests[] = {
     {"shared_memory", test_shared_memory},
     {"staging_subresources", test_staging_subresources},
     {"structured_strides", test_structured_strides},
+    {"swap_chain_resize", test_swap_chain_resize},
 };
 
 static int

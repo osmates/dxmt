@@ -1,7 +1,7 @@
 # Native offscreen smoke suites
 
-Headless tests for `libdxmt-native.dylib`: no swapchain, no window, every test
-renders/computes into ordinary resources and reads back through a STAGING
+Headless tests for `libdxmt-native.dylib`: no window, every test but the swap
+chain's renders/computes into ordinary resources and reads back through a STAGING
 copy, so the same binary runs on macOS and on the headless Apple platforms
 (iOS, tvOS, ...).  Output is line-oriented (`[PASS]/[FAIL]/[CRC]/[INFO]`) so
 runs are diffable across platforms; the `[CRC]` lines are the rendered-image
@@ -125,6 +125,9 @@ listed in `kIsolatedTests`; `./d3d11_test --only <name>` runs one.  They cover:
 - `Map` of a staging texture's subresources and of ones it doesn't have
 - structured buffers of every usage, with strides that are and aren't allowed,
   and their views without a description
+- a swap chain on a layer that no window shows, which the test gives DXMT as
+  Wine's Mac driver would: one too large isn't made, a resize to one leaves the
+  buffer as it was, and it presents on one thread while another resizes it
 
 Shaders are compiled offline with fxc (SM 5.0), or with `D3DCompile` of
 Windows' `d3dcompiler_47.dll`, which fxc uses, and embedded as DXBC
@@ -140,6 +143,7 @@ clang++ -std=c++20 -O1 \
   -I../../subprojects/directx-native/include \
   d3d11_test.cpp -o d3d11_test \
   -L../../build-native/src/dxmt-native -ldxmt-native \
+  -lobjc -framework Foundation \
   -Wl,-rpath,$PWD/../../build-native/src/dxmt-native
 ./d3d11_test results.txt
 ```
