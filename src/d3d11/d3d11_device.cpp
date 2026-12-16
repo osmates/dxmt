@@ -87,6 +87,11 @@ public:
     if (pDesc->ByteWidth == 0 && !(pDesc->MiscFlags & D3D11_RESOURCE_MISC_TILE_POOL))
       return E_INVALIDARG; 
 
+    if ((pDesc->MiscFlags & D3D11_RESOURCE_MISC_BUFFER_STRUCTURED) &&
+        (pDesc->StructureByteStride == 0 || pDesc->StructureByteStride % 4 ||
+         pDesc->StructureByteStride > D3D11_REQ_MULTI_ELEMENT_STRUCTURE_SIZE_IN_BYTES))
+      return E_INVALIDARG;
+
     try {
       switch (pDesc->Usage) {
       case D3D11_USAGE_DEFAULT:

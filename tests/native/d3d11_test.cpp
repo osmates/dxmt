@@ -4850,6 +4850,50 @@ test_staging_subresources() {
   }
 }
 
+/* A structured buffer has a stride of 4 to 2048 bytes in steps of 4, and a view
+ * without a description has as many elements as fit. */
+static void
+test_structured_strides() {
+  const char *T = "structured_strides";
+  Ctx c;
+  CHECK(T, create_device(c), return);
+  const struct {
+    D3D11_USAGE usage;
+    UINT bind, access;
+  } kinds[] = {
+      {D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS, 0},
+      {D3D11_USAGE_DYNAMIC, D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_WRITE},
+      {D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ},
+  };
+  for (auto &kind : kinds) {
+    for (UINT stride : {0u, 2u, 6u, 2052u, 0x80000000u}) {
+      D3D11_BUFFER_DESC bd = {4096, kind.usage, kind.bind, kind.access, D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, stride};
+      Com<ID3D11Buffer> buffer;
+      CHECK(T, c.device->CreateBuffer(&bd, nullptr, &buffer) == E_INVALIDARG && !buffer);
+    }
+    for (UINT stride : {4u, 12u, 2048u}) {
+      D3D11_BUFFER_DESC bd = {stride * 2, kind.usage, kind.bind, kind.access, D3D11_RESOURCE_MISC_BUFFER_STRUCTURED,
+                              stride};
+      Com<ID3D11Buffer> buffer;
+      CHECK_HR(T, c.device->CreateBuffer(&bd, nullptr, &buffer));
+      if (kind.bind & D3D11_BIND_SHADER_RESOURCE) {
+        Com<ID3D11ShaderResourceView> srv;
+        CHECK_HR(T, c.device->CreateShaderResourceView(buffer, nullptr, &srv));
+        D3D11_SHADER_RESOURCE_VIEW_DESC sd = {};
+        srv->GetDesc(&sd);
+        CHECK(T, sd.Buffer.NumElements == 2);
+      }
+      if (kind.bind & D3D11_BIND_UNORDERED_ACCESS) {
+        Com<ID3D11UnorderedAccessView> uav;
+        CHECK_HR(T, c.device->CreateUnorderedAccessView(buffer, nullptr, &uav));
+        D3D11_UNORDERED_ACCESS_VIEW_DESC ud = {};
+        uav->GetDesc(&ud);
+        CHECK(T, ud.Buffer.NumElements == 2);
+      }
+    }
+  }
+}
+
 /* Each of these makes its own device and runs in a process of its own: a crash
  * is one failure and the suite goes on. */
 struct IsolatedTest {
@@ -4889,6 +4933,7 @@ static const IsolatedTest kIsolatedTests[] = {
     {"release_with_pending_work", test_release_with_pending_work},
     {"shared_memory", test_shared_memory},
     {"staging_subresources", test_staging_subresources},
+    {"structured_strides", test_structured_strides},
 };
 
 static int

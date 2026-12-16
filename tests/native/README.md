@@ -123,6 +123,8 @@ listed in `kIsolatedTests`; `./d3d11_test --only <name>` runs one.  They cover:
 - shared textures on memory from `dxmt_set_shared_memory`, which gets back each
   size it gave once, after a texture that failed too, and none for an opened one
 - `Map` of a staging texture's subresources and of ones it doesn't have
+- structured buffers of every usage, with strides that are and aren't allowed,
+  and their views without a description
 
 Shaders are compiled offline with fxc (SM 5.0), or with `D3DCompile` of
 Windows' `d3dcompiler_47.dll`, which fxc uses, and embedded as DXBC
