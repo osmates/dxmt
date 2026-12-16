@@ -467,7 +467,9 @@ public:
                       D3D12_FORMAT_SUPPORT2_MULTIPLANE_OVERLAY | D3D12_FORMAT_SUPPORT2_SAMPLER_FEEDBACK;
       auto capability = GetMTLPixelFormatCapability(ORIGINAL_FORMAT(format_desc.PixelFormat));
       if (!any_bit_set(capability & FormatCapability::Color))
-        without1 |= D3D12_FORMAT_SUPPORT1_RENDER_TARGET | D3D12_FORMAT_SUPPORT1_BLENDABLE;
+        without1 |= D3D12_FORMAT_SUPPORT1_RENDER_TARGET;
+      if (!any_bit_set(capability & FormatCapability::Blend))
+        without1 |= D3D12_FORMAT_SUPPORT1_BLENDABLE;
       if (!any_bit_set(capability & FormatCapability::Color) || !any_bit_set(capability & FormatCapability::Resolve))
         without1 |= D3D12_FORMAT_SUPPORT1_MULTISAMPLE_RESOLVE;
       if (!MTLCanViewAsTexelBuffer(format_desc.PixelFormat))
