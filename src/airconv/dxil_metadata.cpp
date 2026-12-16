@@ -1,5 +1,6 @@
 #include "dxil_metadata.hpp"
 
+#include "dxil_bitcode_check.hpp"
 #include "dxil_metadata_reader.hpp"
 
 #include "llvm/Bitcode/BitcodeReader.h"
@@ -558,6 +559,8 @@ public:
 
 static Expected<ParsedModule>
 parse_bitcode(MemoryBufferRef bitcode) {
+  if (auto error = check_bitcode(bitcode.getBuffer()))
+    return error;
   auto context = std::make_unique<LLVMContext>();
   // LLVM's own handler ends the process at an error.
   context->setDiagnosticHandlerCallBack([](const DiagnosticInfo &, void *) {});

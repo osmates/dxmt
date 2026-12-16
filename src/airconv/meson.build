@@ -11,6 +11,7 @@ airconv_src = files([
  'dxbc_converter_cfg.cpp',
  'dxbc_instructions.cpp',
  'dxbc_signature.cpp',
+ 'dxil_bitcode_check.cpp',
  'dxil_converter.cpp',
  'dxil_metadata.cpp',
  'dxil_metadata_reader.cpp',
