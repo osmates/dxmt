@@ -88,8 +88,13 @@ public:
       coherent_event_ = true;
       break;
     case Tristate::Auto:
+#ifdef DXMT_NATIVE
+      // The process is the embedder's, not the game's, so do what Windows does for every program.
+      coherent_event_ = true;
+#else
       // enable it for Unreal Engine games
       coherent_event_ = env::getExeBaseName().ends_with("Win64-Shipping");
+#endif
       break;
     }
   }

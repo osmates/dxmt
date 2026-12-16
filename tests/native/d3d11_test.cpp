@@ -1302,6 +1302,45 @@ check_compute(Ctx &c, const char *T, const void *bytecode, size_t length, UINT s
   CHECK(T, sum == N * (N - 1) / 2, emit("[INFO]   counter = %u expected %u", sum, N * (N - 1) / 2));
 }
 
+// Unreal Engine 5's GPU clock calibration (3Shain/dxmt#230): once the later event query reads done, the timestamp and
+// disjoint queries ended before it must read done too, as they do on Windows.
+static void
+test_query_timestamp_before_event(Ctx &c) {
+  const char *T = "query_timestamp_before_event";
+  D3D11_QUERY_DESC ed = {D3D11_QUERY_EVENT, 0}, dd = {D3D11_QUERY_TIMESTAMP_DISJOINT, 0}, td = {D3D11_QUERY_TIMESTAMP, 0};
+  for (int attempt = 0; attempt < 3; attempt++) {
+    Com<ID3D11Query> idle, disjoint, stamp, done;
+    CHECK_HR(T, c.device->CreateQuery(&ed, &idle));
+    CHECK_HR(T, c.device->CreateQuery(&dd, &disjoint));
+    CHECK_HR(T, c.device->CreateQuery(&td, &stamp));
+    CHECK_HR(T, c.device->CreateQuery(&ed, &done));
+    c.ctx->End(idle);
+    c.ctx->Flush();
+    BOOL signalled = FALSE;
+    HRESULT hr = S_FALSE;
+    for (int i = 0; i < 1000000 && hr == S_FALSE; i++)
+      hr = c.ctx->GetData(idle, &signalled, sizeof(signalled), 0);
+    CHECK(T, hr == S_OK, return);
+
+    c.ctx->Begin(disjoint);
+    c.ctx->End(stamp);
+    c.ctx->End(disjoint);
+    c.ctx->End(done);
+    c.ctx->Flush();
+    hr = S_FALSE;
+    for (int i = 0; i < 1000000 && hr == S_FALSE; i++)
+      hr = c.ctx->GetData(done, &signalled, sizeof(signalled), 0);
+    CHECK(T, hr == S_OK, return);
+
+    D3D11_QUERY_DATA_TIMESTAMP_DISJOINT dj = {};
+    hr = c.ctx->GetData(disjoint, &dj, sizeof(dj), 0);
+    CHECK(T, hr == S_OK && !dj.Disjoint && dj.Frequency, emit("[INFO]   attempt %d disjoint 0x%08x", attempt, (unsigned)hr));
+    UINT64 ticks = 0;
+    hr = c.ctx->GetData(stamp, &ticks, sizeof(ticks), 0);
+    CHECK(T, hr == S_OK && ticks, emit("[INFO]   attempt %d timestamp 0x%08x", attempt, (unsigned)hr));
+  }
+}
+
 static void
 test_compute(Ctx &c) {
   check_compute(c, "compute", dxbc_cs_main, sizeof(dxbc_cs_main), 0, 0);
@@ -4882,6 +4921,7 @@ main(int argc, char **argv) {
   test_msad(c);
   test_sample_position(c);
   test_query_event(c);
+  test_query_timestamp_before_event(c);
   test_fence_event(c);
   test_srgb(c);
   test_bc1_texture(c);
