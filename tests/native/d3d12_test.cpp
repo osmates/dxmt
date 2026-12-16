@@ -5731,6 +5731,158 @@ static void test_large_buffer_views(ID3D12Device *device) {
       object->Release();
 }
 
+// Each logic op between ps_logic_uint.hlsl's a, drawn first, and b, in an integer target.
+static void test_logic_op(ID3D12Device *device) {
+  const char *T = "logic_op";
+  D3D12_FEATURE_DATA_D3D12_OPTIONS options = {};
+  CHECK(T, SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &options, sizeof options)));
+  auto logic_op_format = [&](DXGI_FORMAT format) {
+    D3D12_FEATURE_DATA_FORMAT_SUPPORT data = {format};
+    device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &data, sizeof data);
+    return !!(data.Support2 & D3D12_FORMAT_SUPPORT2_OUTPUT_MERGER_LOGIC_OP);
+  };
+  CHECK(T, logic_op_format(DXGI_FORMAT_R8G8B8A8_UINT) == !!options.OutputMergerLogicOp);
+  CHECK(T, !logic_op_format(DXGI_FORMAT_R8G8B8A8_UNORM));
+
+  D3D12_ROOT_SIGNATURE_DESC rsd = {};
+  ID3DBlob *blob = nullptr;
+  ID3D12RootSignature *rs = nullptr;
+  if (SUCCEEDED(D3D12SerializeRootSignature(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &blob, nullptr))) {
+    device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), __uuidof(ID3D12RootSignature),
+                                (void **)&rs);
+    blob->Release();
+  }
+  auto pipeline = [&](const unsigned char *ps, unsigned length, int op, bool blend = false) {
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC desc = {};
+    desc.pRootSignature = rs;
+    desc.VS = {dxil_vs_vertex_id, dxil_vs_vertex_id_len};
+    desc.PS = {ps, length};
+    auto &target = desc.BlendState.RenderTarget[0];
+    target.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+    target.SrcBlend = target.SrcBlendAlpha = D3D12_BLEND_ONE;
+    target.BlendOp = target.BlendOpAlpha = D3D12_BLEND_OP_ADD;
+    target.BlendEnable = blend;
+    target.LogicOpEnable = op >= 0;
+    target.LogicOp = op >= 0 ? (D3D12_LOGIC_OP)op : D3D12_LOGIC_OP_NOOP;
+    desc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+    desc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+    desc.SampleMask = UINT_MAX;
+    desc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    desc.NumRenderTargets = 1;
+    desc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UINT;
+    desc.SampleDesc.Count = 1;
+    ID3D12PipelineState *pso = nullptr;
+    device->CreateGraphicsPipelineState(&desc, __uuidof(ID3D12PipelineState), (void **)&pso);
+    return pso;
+  };
+  ID3D12PipelineState *both = pipeline(dxbc_ps_logic_uint_b, dxbc_ps_logic_uint_b_len, D3D12_LOGIC_OP_XOR, true);
+  CHECK(T, !both);
+  if (both)
+    both->Release();
+  if (!rs || !options.OutputMergerLogicOp) {
+    if (rs)
+      rs->Release();
+    return;
+  }
+
+  D3D12_RESOURCE_DESC td = {};
+  td.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+  td.Width = td.Height = 4;
+  td.DepthOrArraySize = td.MipLevels = 1;
+  td.Format = DXGI_FORMAT_R8G8B8A8_UINT;
+  td.SampleDesc.Count = 1;
+  td.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+  D3D12_RESOURCE_DESC bd = {};
+  bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+  bd.Width = 256 * 4;
+  bd.Height = bd.DepthOrArraySize = bd.MipLevels = 1;
+  bd.SampleDesc.Count = 1;
+  bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+  D3D12_HEAP_PROPERTIES defaults = {D3D12_HEAP_TYPE_DEFAULT}, readback = {D3D12_HEAP_TYPE_READBACK};
+  ID3D12Resource *target = nullptr, *dst = nullptr;
+  device->CreateCommittedResource(&defaults, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr,
+                                  __uuidof(ID3D12Resource), (void **)&target);
+  device->CreateCommittedResource(&readback, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                  __uuidof(ID3D12Resource), (void **)&dst);
+  ID3D12DescriptorHeap *heap = nullptr;
+  D3D12_DESCRIPTOR_HEAP_DESC hd = {D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1};
+  device->CreateDescriptorHeap(&hd, __uuidof(ID3D12DescriptorHeap), (void **)&heap);
+  ID3D12CommandQueue *queue = nullptr;
+  ID3D12CommandAllocator *allocator = nullptr;
+  ID3D12GraphicsCommandList *list = nullptr;
+  ID3D12Fence *fence = nullptr;
+  D3D12_COMMAND_QUEUE_DESC qd = {D3D12_COMMAND_LIST_TYPE_DIRECT};
+  device->CreateCommandQueue(&qd, __uuidof(ID3D12CommandQueue), (void **)&queue);
+  device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, __uuidof(ID3D12CommandAllocator), (void **)&allocator);
+  device->CreateFence(0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence), (void **)&fence);
+  ID3D12PipelineState *plain = pipeline(dxbc_ps_logic_uint_a, dxbc_ps_logic_uint_a_len, -1);
+  CHECK(T, target && dst && heap && queue && allocator && fence && plain);
+  if (target && dst && heap && queue && allocator && fence && plain) {
+    D3D12_CPU_DESCRIPTOR_HANDLE rtv = heap->GetCPUDescriptorHandleForHeapStart();
+    device->CreateRenderTargetView(target, nullptr, rtv);
+    const UINT s = 0x550F3C3Cu, d = 0xFFAA0FF0u;
+    const UINT expected[] = {0,      ~0u,      s,       ~s,      d,       ~d,      s & d,  ~(s & d),
+                             s | d,  ~(s | d), s ^ d,   ~(s ^ d), s & ~d, ~s & d, s | ~d, ~s | d};
+    UINT wrong = 0;
+    for (int op = D3D12_LOGIC_OP_CLEAR; op <= D3D12_LOGIC_OP_OR_INVERTED; op++) {
+      ID3D12PipelineState *pso = pipeline(dxbc_ps_logic_uint_b, dxbc_ps_logic_uint_b_len, op);
+      CHECK(T, pso != nullptr);
+      if (!pso)
+        continue;
+      if (list)
+        list->Reset(allocator, nullptr);
+      else
+        device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator, nullptr,
+                                  __uuidof(ID3D12GraphicsCommandList), (void **)&list);
+      D3D12_VIEWPORT viewport = {0, 0, 4, 4, 0, 1};
+      D3D12_RECT scissor = {0, 0, 4, 4};
+      list->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+      list->RSSetViewports(1, &viewport);
+      list->RSSetScissorRects(1, &scissor);
+      list->SetGraphicsRootSignature(rs);
+      list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+      for (auto *each : {plain, pso}) {
+        list->SetPipelineState(each);
+        list->DrawInstanced(4, 1, 0, 0);
+      }
+      D3D12_RESOURCE_BARRIER barrier = {};
+      barrier.Transition = {target, 0, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE};
+      list->ResourceBarrier(1, &barrier);
+      D3D12_TEXTURE_COPY_LOCATION from = {target}, to = {dst};
+      from.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+      to.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+      to.PlacedFootprint.Footprint = {DXGI_FORMAT_R8G8B8A8_UINT, 4, 4, 1, 256};
+      list->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+      barrier.Transition = {target, 0, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET};
+      list->ResourceBarrier(1, &barrier);
+      CHECK(T, SUCCEEDED(list->Close()));
+      ID3D12CommandList *lists[] = {list};
+      queue->ExecuteCommandLists(1, lists);
+      const UINT64 value = op + 1;
+      queue->Signal(fence, value);
+      for (int i = 0; i < 500 && fence->GetCompletedValue() < value; i++)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      CHECK(T, fence->GetCompletedValue() >= value);
+      allocator->Reset();
+      UINT *mapped = nullptr;
+      D3D12_RANGE all = {0, 256 * 4};
+      dst->Map(0, &all, (void **)&mapped);
+      const UINT got = mapped ? mapped[256 / 4 + 1] : 0;
+      dst->Unmap(0, nullptr);
+      if (got != expected[op])
+        printf("[INFO] %s: op %d gave %08x, not %08x\n", T, op, got, expected[op]);
+      wrong += got != expected[op];
+      pso->Release();
+    }
+    printf("[INFO] %s: %u of 16 ops wrong\n", T, wrong);
+    CHECK(T, wrong == 0);
+  }
+  for (IUnknown *object : {(IUnknown *)plain, (IUnknown *)fence, (IUnknown *)list, (IUnknown *)allocator,
+                           (IUnknown *)queue, (IUnknown *)heap, (IUnknown *)dst, (IUnknown *)target, (IUnknown *)rs})
+    if (object)
+      object->Release();
+}
+
 // What CheckFeatureSupport claims, a call then does.
 static void test_format_support(ID3D12Device *device) {
   const char *T = "format_support";
@@ -5744,8 +5896,10 @@ static void test_format_support(ID3D12Device *device) {
   UINT targets = 0, refused_targets = 0, claims = 0;
   for (UINT f = 1; f <= 191; f++) {
     const auto data = support((DXGI_FORMAT)f);
-    claims += !!(data.Support2 & (D3D12_FORMAT_SUPPORT2_TILED | D3D12_FORMAT_SUPPORT2_OUTPUT_MERGER_LOGIC_OP |
-                                  D3D12_FORMAT_SUPPORT2_MULTIPLANE_OVERLAY));
+    claims += !!(data.Support2 & (D3D12_FORMAT_SUPPORT2_TILED | D3D12_FORMAT_SUPPORT2_MULTIPLANE_OVERLAY));
+    // Logic ops take integer targets, which Metal doesn't blend.
+    claims += (data.Support2 & D3D12_FORMAT_SUPPORT2_OUTPUT_MERGER_LOGIC_OP) &&
+              (data.Support1 & D3D12_FORMAT_SUPPORT1_BLENDABLE);
     claims += !!(data.Support1 & (D3D12_FORMAT_SUPPORT1_DECODER_OUTPUT | D3D12_FORMAT_SUPPORT1_VIDEO_PROCESSOR_OUTPUT |
                                   D3D12_FORMAT_SUPPORT1_VIDEO_PROCESSOR_INPUT | D3D12_FORMAT_SUPPORT1_VIDEO_ENCODER));
     if (!(data.Support1 & D3D12_FORMAT_SUPPORT1_RENDER_TARGET) || !(data.Support1 & D3D12_FORMAT_SUPPORT1_TEXTURE2D))
@@ -8176,6 +8330,7 @@ static const IsolatedTest kIsolatedTests[] = {
     {"every_view_format", test_every_view_format},
     {"large_buffer_views", test_large_buffer_views},
     {"format_support", test_format_support},
+    {"logic_op", test_logic_op},
     {"feature_support", test_feature_support},
     {"pipeline_fields", test_pipeline_fields},
     {"copy_bounds", test_copy_bounds},

@@ -181,6 +181,8 @@ PipelineStateInRange(const D3D12_GRAPHICS_PIPELINE_STATE_DESC &Desc) {
     const auto &Blend = Desc.BlendState.RenderTarget[Desc.BlendState.IndependentBlendEnable ? i : 0];
     if (Blend.BlendEnable && !BlendInTables(Blend))
       return false;
+    if (Blend.LogicOpEnable && !InTable(kLogicOpMap, Blend.LogicOp))
+      return false;
   }
   const auto &DepthStencil = Desc.DepthStencilState;
   if (DepthStencil.DepthEnable && !InTable(kCompareFunctionMap, DepthStencil.DepthFunc))
@@ -414,6 +416,17 @@ public:
 
     if (dual_source_blending && effective_dual_source_rtvs > 1)
       return E_INVALIDARG;
+
+    // One logic op, the first target's, applies to every target.
+    const auto &first = pDesc->BlendState.RenderTarget[0];
+    if (first.LogicOpEnable && !pDesc->BlendState.IndependentBlendEnable) {
+#ifdef DXMT_NO_LOGIC_OP
+      return E_INVALIDARG;
+#else
+      info.logic_operation_enabled = true;
+      info.logic_operation = kLogicOpMap[first.LogicOp];
+#endif
+    }
 
     if (pDesc->DSVFormat != DXGI_FORMAT_UNKNOWN) {
       if (FAILED(hr = MTLQueryDXGIFormat(device_->GetMTLDevice(), pDesc->DSVFormat, format_desc))) {

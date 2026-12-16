@@ -348,7 +348,11 @@ public:
         return E_INVALIDARG;
       auto *out = reinterpret_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS *>(pFeatureData);
       out->DoublePrecisionFloatShaderOps = FALSE;
+#ifdef DXMT_NO_LOGIC_OP
       out->OutputMergerLogicOp = FALSE;
+#else
+      out->OutputMergerLogicOp = TRUE;
+#endif
       out->MinPrecisionSupport = D3D12_SHADER_MIN_PRECISION_SUPPORT_16_BIT;
       out->TiledResourcesTier = D3D12_TILED_RESOURCES_TIER_NOT_SUPPORTED;
       out->ResourceBindingTier = D3D12_RESOURCE_BINDING_TIER_2;
@@ -463,8 +467,14 @@ public:
       // TODO(d3d12): report correct support; only what is refused or left out is taken away
       UINT without1 = D3D12_FORMAT_SUPPORT1_DECODER_OUTPUT | D3D12_FORMAT_SUPPORT1_VIDEO_PROCESSOR_OUTPUT |
                       D3D12_FORMAT_SUPPORT1_VIDEO_PROCESSOR_INPUT | D3D12_FORMAT_SUPPORT1_VIDEO_ENCODER;
-      UINT without2 = D3D12_FORMAT_SUPPORT2_TILED | D3D12_FORMAT_SUPPORT2_OUTPUT_MERGER_LOGIC_OP |
-                      D3D12_FORMAT_SUPPORT2_MULTIPLANE_OVERLAY | D3D12_FORMAT_SUPPORT2_SAMPLER_FEEDBACK;
+      UINT without2 = D3D12_FORMAT_SUPPORT2_TILED | D3D12_FORMAT_SUPPORT2_MULTIPLANE_OVERLAY |
+                      D3D12_FORMAT_SUPPORT2_SAMPLER_FEEDBACK;
+#ifdef DXMT_NO_LOGIC_OP
+      without2 |= D3D12_FORMAT_SUPPORT2_OUTPUT_MERGER_LOGIC_OP;
+#else
+      if (!IsUintColorFormat(format_desc.PixelFormat))
+        without2 |= D3D12_FORMAT_SUPPORT2_OUTPUT_MERGER_LOGIC_OP;
+#endif
       auto capability = GetMTLPixelFormatCapability(ORIGINAL_FORMAT(format_desc.PixelFormat));
       if (!any_bit_set(capability & FormatCapability::Color))
         without1 |= D3D12_FORMAT_SUPPORT1_RENDER_TARGET;

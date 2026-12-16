@@ -237,6 +237,8 @@ hands it to one:
   too: a division by 0, bits of 0, fields past bit 31, NaN and infinity;
 - a structured buffer of minimum precision values, stored by shader model 6.0
   (`cs_min_precision_sm60.hlsl`);
+- the 16 logic ops between the two colors of `ps_logic_uint.hlsl` (compiled with
+  fxc), in an integer target, which D3D11On12 needs for feature level 11_1;
 - `clip` followed by the rest of its block, derivatives and 16-bit integer
   inputs (`ps_clip_sm60.hlsl`): the pixel it keeps and the one it drops;
 - the programs of `views.hlsl`, from DXC's DXIL and fxc's DXBC, over views of
