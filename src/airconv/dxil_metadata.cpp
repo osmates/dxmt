@@ -6,6 +6,7 @@
 #include "llvm/Bitcode/BitcodeReader.h"
 #include "llvm/IR/DebugInfo.h"
 #include "llvm/IR/DerivedTypes.h"
+#include "llvm/IR/InstIterator.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/Metadata.h"
@@ -557,6 +558,26 @@ public:
   }
 };
 
+// LLVM gives a pointer parameter's attribute its type, and prints any other as if it had one.
+static bool
+has_attribute_without_type(const Module &mod) {
+  auto lacks_type = [](AttributeList attributes) {
+    for (auto set : attributes)
+      for (auto attribute : set)
+        if (attribute.isTypeAttribute() && !attribute.getValueAsType())
+          return true;
+    return false;
+  };
+  for (auto &function : mod) {
+    if (lacks_type(function.getAttributes()))
+      return true;
+    for (auto &instruction : instructions(function))
+      if (auto call = dyn_cast<CallBase>(&instruction); call && lacks_type(call->getAttributes()))
+        return true;
+  }
+  return false;
+}
+
 static Expected<ParsedModule>
 parse_bitcode(MemoryBufferRef bitcode) {
   if (auto error = check_bitcode(bitcode.getBuffer()))
@@ -568,6 +589,8 @@ parse_bitcode(MemoryBufferRef bitcode) {
   if (!read)
     return read.takeError();
   std::unique_ptr<Module> mod = std::move(*read);
+  if (has_attribute_without_type(*mod))
+    return metadata_error("DXIL module has an attribute without its type");
 
   std::string msg;
   raw_string_ostream os(msg);

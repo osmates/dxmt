@@ -21,6 +21,8 @@ namespace {
 // No DXIL operation takes more than 18, and the converter calls no other function with any.
 constexpr uint32_t kMaxAttributeParameter = 32;
 constexpr uint32_t kMaxBlockDepth = 8;
+// What LLVM 3 wrote above the type of a switch on ranges.
+constexpr uint64_t kSwitchOnRanges = 0x4B5;
 
 struct Type {
   uint32_t code;
@@ -59,6 +61,7 @@ class BitcodeCheck {
   uint32_t version = 0;
   std::vector<Type> types;
   Constants module{};
+  uint64_t module_metadata = 0;
 
   std::vector<Function> functions;
   size_t bodies = 0;
@@ -205,6 +208,8 @@ class BitcodeCheck {
 
   Error
   read_constants(Constants &constants) {
+    // LLVM takes a number without a type for an i32.
+    std::optional<Type> type;
     return read_block(bitc::CONSTANTS_BLOCK_ID, [&](uint32_t code) -> Error {
       const size_t size = record.size();
       auto add = [&](std::initializer_list<size_t> operands) -> Error {
@@ -218,7 +223,14 @@ class BitcodeCheck {
       };
       switch (code) {
       case bitc::CST_CODE_SETTYPE:
+        if (!size || record[0] >= types.size())
+          return metadata_error("DXIL bitcode has a constant without a type");
+        type = types[record[0]];
         return Error::success();
+      case bitc::CST_CODE_DATA:
+        if (!type || (type->code != bitc::TYPE_CODE_ARRAY && type->code != bitc::TYPE_CODE_VECTOR))
+          return metadata_error("DXIL bitcode has constant data that is neither an array nor a vector");
+        return add({});
       case bitc::CST_CODE_AGGREGATE:
         constants.operands.insert(constants.operands.end(), record.begin(), record.end());
         return add({});
@@ -300,6 +312,66 @@ class BitcodeCheck {
     return Error::success();
   }
 
+  // `count` goes up by the block's, and `values` is how many a value's number has to be below.
+  Error
+  read_metadata(uint64_t &count, uint64_t values) {
+    uint64_t referenced = 0;
+    auto error = read_block(bitc::METADATA_BLOCK_ID, [&](uint32_t code) -> Error {
+      switch (code) {
+      case bitc::METADATA_STRINGS:
+        if (record.empty())
+          return malformed();
+        count += uint32_t(record[0]);
+        return Error::success();
+      case bitc::METADATA_VALUE:
+        if (record.size() != 2 || uint32_t(record[0]) >= types.size())
+          return metadata_error("DXIL bitcode has metadata of a value without a type");
+        // LLVM would make room for it and number the values after it from there.
+        if (uint32_t(record[1]) >= values)
+          return metadata_error("DXIL bitcode has metadata of a value that isn't there");
+        count++;
+        return Error::success();
+      case bitc::METADATA_OLD_NODE:
+      case bitc::METADATA_OLD_FN_NODE:
+        return metadata_error("DXIL bitcode has metadata as it was before LLVM 3.6");
+      case bitc::METADATA_NODE:
+      case bitc::METADATA_DISTINCT_NODE:
+        // One more than the number, and 0 for none.
+        for (uint64_t node : record)
+          referenced = std::max<uint64_t>(referenced, uint32_t(node));
+        count++;
+        return Error::success();
+      case bitc::METADATA_NAMED_NODE:
+        for (uint64_t node : record)
+          referenced = std::max<uint64_t>(referenced, uint32_t(node) + 1ull);
+        return Error::success();
+      case bitc::METADATA_GLOBAL_DECL_ATTACHMENT:
+        for (size_t i = 2; i < record.size(); i += 2)
+          referenced = std::max<uint64_t>(referenced, uint32_t(record[i]) + 1ull);
+        return Error::success();
+      case bitc::METADATA_STRING_OLD:
+      case bitc::METADATA_LOCATION:
+      case bitc::METADATA_GLOBAL_VAR_EXPR:
+      case bitc::METADATA_LABEL:
+      case bitc::METADATA_STRING_TYPE:
+      case bitc::METADATA_COMMON_BLOCK:
+      case bitc::METADATA_GENERIC_SUBRANGE:
+      case bitc::METADATA_ARG_LIST:
+        count++;
+        return Error::success();
+      default:
+        if (code >= bitc::METADATA_GENERIC_DEBUG && code <= bitc::METADATA_MACRO_FILE)
+          count++;
+        return Error::success();
+      }
+    });
+    if (error)
+      return error;
+    if (referenced > count)
+      return metadata_error("DXIL bitcode has a node of metadata that isn't there");
+    return Error::success();
+  }
+
   Error
   read_symbol_table(bool of_module) {
     // LLVM takes a body to start behind the number of its block.
@@ -340,16 +412,33 @@ class BitcodeCheck {
     const uint32_t module_values = module.end_value();
     Constants constants{};
     constants.first_value = module_values + function.parameters;
+    uint64_t metadata = module_metadata;
     std::optional<uint64_t> blocks;
     uint64_t instructions = 0;
     bool has_metadata = false;
 
     auto on_record = [&](uint32_t code) -> Error {
-      if (code == bitc::FUNC_CODE_DECLAREBLOCKS) {
+      switch (code) {
+      case bitc::FUNC_CODE_DECLAREBLOCKS:
         if (blocks || record.empty())
           return malformed();
         blocks = record[0];
         return Error::success();
+      case bitc::FUNC_CODE_INST_SWITCH:
+        if (record.empty() || record[0] >> 16 == kSwitchOnRanges)
+          return metadata_error("DXIL bitcode has an instruction that DXIL doesn't");
+        break;
+      case bitc::FUNC_CODE_INST_INVOKE:
+      case bitc::FUNC_CODE_INST_RESUME:
+      case bitc::FUNC_CODE_INST_LANDINGPAD:
+      case bitc::FUNC_CODE_INST_LANDINGPAD_OLD:
+      case bitc::FUNC_CODE_INST_CLEANUPRET:
+      case bitc::FUNC_CODE_INST_CATCHRET:
+      case bitc::FUNC_CODE_INST_CATCHPAD:
+      case bitc::FUNC_CODE_INST_CLEANUPPAD:
+      case bitc::FUNC_CODE_INST_CATCHSWITCH:
+      case bitc::FUNC_CODE_BLOCKADDR_USERS:
+        return metadata_error("DXIL bitcode has an instruction that DXIL doesn't");
       }
       instructions++;
       return Error::success();
@@ -363,7 +452,7 @@ class BitcodeCheck {
         return read_constants(constants);
       case bitc::METADATA_BLOCK_ID:
         has_metadata = true;
-        return read_block(id, no_records);
+        return read_metadata(metadata, UINT64_MAX);
       case bitc::VALUE_SYMTAB_BLOCK_ID:
         return read_symbol_table(false);
       default:
@@ -383,6 +472,8 @@ class BitcodeCheck {
   read_function(ArrayRef<uint64_t> fields) {
     if (fields.size() < 3 || uint32_t(fields[0]) >= types.size())
       return malformed();
+    if (fields.size() > 18 && fields[18])
+      return metadata_error("DXIL bitcode has a partition for a function");
     const uint32_t value = module.end_value();
     module.ends.push_back(module.operands.size());
     const bool is_declaration = fields[2];
@@ -425,6 +516,8 @@ class BitcodeCheck {
       version = fields[0];
       return Error::success();
     case bitc::MODULE_CODE_GLOBALVAR:
+      if (fields.size() > 15 && fields[15])
+        return metadata_error("DXIL bitcode has a partition for a variable");
       module.ends.push_back(module.operands.size());
       return Error::success();
     case bitc::MODULE_CODE_FUNCTION:
@@ -474,6 +567,8 @@ class BitcodeCheck {
       return read_types();
     case bitc::CONSTANTS_BLOCK_ID:
       return read_constants(module);
+    case bitc::METADATA_BLOCK_ID:
+      return read_metadata(module_metadata, module.end_value());
     default:
       return read_block(id, no_records);
     }
