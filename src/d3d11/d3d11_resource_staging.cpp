@@ -87,7 +87,9 @@ public:
 
   Rc<StagingResource>
   staging(UINT Subresource) final {
-    return subresources.at(Subresource);
+    if (Subresource >= subresources.size())
+      return {};
+    return subresources[Subresource];
   }
   Rc<DynamicBuffer>
   dynamicBuffer(UINT *, UINT *) final {

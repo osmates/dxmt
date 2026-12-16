@@ -4823,6 +4823,33 @@ test_shared_memory() {
   CHECK(T, g_shared_created.size() == 3 && g_shared_released.size() == 3);
 }
 
+/* Map takes a staging texture's own subresources and refuses any other. */
+static void
+test_staging_subresources() {
+  const char *T = "staging_subresources";
+  Ctx c;
+  CHECK(T, create_device(c), return);
+  const UINT access = D3D11_CPU_ACCESS_READ | D3D11_CPU_ACCESS_WRITE;
+  D3D11_TEXTURE1D_DESC line_desc = {8, 2, 2, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_USAGE_STAGING, 0, access, 0};
+  D3D11_TEXTURE2D_DESC plane_desc = {8, 8, 2, 2, DXGI_FORMAT_R8G8B8A8_UNORM, {1, 0}, D3D11_USAGE_STAGING, 0, access, 0};
+  D3D11_TEXTURE3D_DESC volume_desc = {8, 8, 8, 4, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_USAGE_STAGING, 0, access, 0};
+  Com<ID3D11Texture1D> line;
+  Com<ID3D11Texture2D> plane;
+  Com<ID3D11Texture3D> volume;
+  CHECK_HR(T, c.device->CreateTexture1D(&line_desc, nullptr, &line));
+  CHECK_HR(T, c.device->CreateTexture2D(&plane_desc, nullptr, &plane));
+  CHECK_HR(T, c.device->CreateTexture3D(&volume_desc, nullptr, &volume));
+  for (ID3D11Resource *texture : {(ID3D11Resource *)line, (ID3D11Resource *)plane, (ID3D11Resource *)volume}) {
+    D3D11_MAPPED_SUBRESOURCE map = {};
+    for (UINT subresource : {4u, 1000u, ~0u}) {
+      CHECK(T, c.ctx->Map(texture, subresource, D3D11_MAP_READ, 0, &map) == E_INVALIDARG && !map.pData);
+      c.ctx->Unmap(texture, subresource);
+    }
+    CHECK(T, c.ctx->Map(texture, 3, D3D11_MAP_READ, 0, &map) == S_OK && map.pData);
+    c.ctx->Unmap(texture, 3);
+  }
+}
+
 /* Each of these makes its own device and runs in a process of its own: a crash
  * is one failure and the suite goes on. */
 struct IsolatedTest {
@@ -4861,6 +4888,7 @@ static const IsolatedTest kIsolatedTests[] = {
     {"bound_frees_device", test_bound_frees_device},
     {"release_with_pending_work", test_release_with_pending_work},
     {"shared_memory", test_shared_memory},
+    {"staging_subresources", test_staging_subresources},
 };
 
 static int
