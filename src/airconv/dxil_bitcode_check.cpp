@@ -2,12 +2,14 @@
 
 #include "dxil_metadata_reader.hpp"
 
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/STLFunctionalExtras.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Bitcode/LLVMBitCodes.h"
 #include "llvm/Bitstream/BitstreamReader.h"
 
 #include <algorithm>
+#include <optional>
 #include <vector>
 
 using namespace llvm;
@@ -16,12 +18,20 @@ namespace dxmt::dxil {
 
 namespace {
 
+// No DXIL operation takes more than 18, and the converter calls no other function with any.
+constexpr uint32_t kMaxAttributeParameter = 32;
 constexpr uint32_t kMaxBlockDepth = 8;
 
 struct Type {
   uint32_t code;
   // A pointer's type, a function's number of parameters.
   uint32_t detail;
+};
+
+struct Function {
+  uint32_t value;
+  uint32_t parameters;
+  uint64_t body;
 };
 
 struct Constants {
@@ -50,9 +60,16 @@ class BitcodeCheck {
   std::vector<Type> types;
   Constants module{};
 
-  // The number of parameters of each that has a body.
-  std::vector<uint32_t> functions;
+  std::vector<Function> functions;
   size_t bodies = 0;
+
+  struct FunctionEntry {
+    uint32_t value;
+    uint64_t body;
+  };
+  std::vector<FunctionEntry> function_entries;
+  SmallVector<uint64_t, 1> symbol_tables;
+  std::optional<uint64_t> symbol_table_offset;
 
   static Error
   malformed() {
@@ -118,13 +135,44 @@ class BitcodeCheck {
     }
   }
 
+  static Error
+  check_attribute_parameter(uint64_t parameter) {
+    // The function's own attributes are at ~0, the return value's at 0.
+    if (uint32_t(parameter) + 1 > kMaxAttributeParameter + 1)
+      return metadata_error("DXIL bitcode has an attribute for parameter " + Twine(uint32_t(parameter)));
+    return Error::success();
+  }
+
+  Error
+  read_attributes() {
+    return read_block(bitc::PARAMATTR_BLOCK_ID, [&](uint32_t code) -> Error {
+      if (code != bitc::PARAMATTR_CODE_ENTRY_OLD)
+        return Error::success();
+      for (size_t i = 0; i < record.size(); i += 2)
+        if (auto error = check_attribute_parameter(record[i]))
+          return error;
+      return Error::success();
+    });
+  }
+
+  Error
+  read_attribute_groups() {
+    return read_block(bitc::PARAMATTR_GROUP_BLOCK_ID, [&](uint32_t code) -> Error {
+      if (code != bitc::PARAMATTR_GRP_CODE_ENTRY || record.size() < 2)
+        return Error::success();
+      return check_attribute_parameter(record[1]);
+    });
+  }
+
   Error
   read_types() {
-    return read_block(bitc::TYPE_BLOCK_ID_NEW, [&](uint32_t code) -> Error {
+    uint64_t declared = 0;
+    auto error = read_block(bitc::TYPE_BLOCK_ID_NEW, [&](uint32_t code) -> Error {
       switch (code) {
       case bitc::TYPE_CODE_NUMENTRY:
         if (record.empty())
           return malformed();
+        declared = std::max(declared, record[0]);
         return Error::success();
       case bitc::TYPE_CODE_STRUCT_NAME:
         return Error::success();
@@ -148,6 +196,11 @@ class BitcodeCheck {
         return Error::success();
       }
     });
+    if (error)
+      return error;
+    if (declared > types.size())
+      return metadata_error("DXIL bitcode declares " + Twine(declared) + " types and has " + Twine(types.size()));
+    return Error::success();
   }
 
   Error
@@ -248,20 +301,57 @@ class BitcodeCheck {
   }
 
   Error
+  read_symbol_table(bool of_module) {
+    // LLVM takes a body to start behind the number of its block.
+    const uint32_t block_header = stream.getAbbrevIDWidth() + bitc::BlockIDWidth;
+    return read_block(bitc::VALUE_SYMTAB_BLOCK_ID, [&](uint32_t code) -> Error {
+      if (code != bitc::VST_CODE_FNENTRY)
+        return Error::success();
+      if (!of_module || record.size() < 2 || !record[1] || record[1] > UINT32_MAX)
+        return malformed();
+      function_entries.push_back({uint32_t(record[0]), (record[1] - 1) * 32 + block_header});
+      return Error::success();
+    });
+  }
+
+  // Both are there to find a block with, so they have to be at one.
+  Error
+  check_symbol_table_offsets() const {
+    if (symbol_table_offset && !is_contained(symbol_tables, *symbol_table_offset))
+      return metadata_error("DXIL bitcode has an offset that isn't its symbol table's");
+    for (auto &entry : function_entries) {
+      auto function = partition_point(functions, [&](auto &function) { return function.value < entry.value; });
+      if (function == functions.end() || function->value != entry.value || function->body != entry.body)
+        return metadata_error("DXIL bitcode has an offset that isn't its function's");
+    }
+    return Error::success();
+  }
+
+  Error
   read_function_body() {
     if (bodies == functions.size())
       return metadata_error("DXIL bitcode has a function's body without the function");
     if (!bodies)
       if (auto error = check_constants(module, 0))
         return error;
+    auto &function = functions[bodies++];
+    function.body = stream.GetCurrentBitNo();
+
     const uint32_t module_values = module.end_value();
     Constants constants{};
-    constants.first_value = module_values + functions[bodies++];
+    constants.first_value = module_values + function.parameters;
+    std::optional<uint64_t> blocks;
     uint64_t instructions = 0;
     bool has_metadata = false;
 
     auto on_record = [&](uint32_t code) -> Error {
-      instructions += code != bitc::FUNC_CODE_DECLAREBLOCKS;
+      if (code == bitc::FUNC_CODE_DECLAREBLOCKS) {
+        if (blocks || record.empty())
+          return malformed();
+        blocks = record[0];
+        return Error::success();
+      }
+      instructions++;
       return Error::success();
     };
     auto on_block = [&](uint32_t id, uint64_t) -> Error {
@@ -274,12 +364,18 @@ class BitcodeCheck {
       case bitc::METADATA_BLOCK_ID:
         has_metadata = true;
         return read_block(id, no_records);
+      case bitc::VALUE_SYMTAB_BLOCK_ID:
+        return read_symbol_table(false);
       default:
         return read_block(id, no_records);
       }
     };
     if (auto error = read_block(bitc::FUNCTION_BLOCK_ID, on_record, on_block))
       return error;
+    if (blocks.value_or(0) > instructions)
+      return metadata_error(
+          "DXIL bitcode declares " + Twine(*blocks) + " blocks for " + Twine(instructions) + " instructions"
+      );
     return check_constants(constants, module_values);
   }
 
@@ -287,6 +383,7 @@ class BitcodeCheck {
   read_function(ArrayRef<uint64_t> fields) {
     if (fields.size() < 3 || uint32_t(fields[0]) >= types.size())
       return malformed();
+    const uint32_t value = module.end_value();
     module.ends.push_back(module.operands.size());
     const bool is_declaration = fields[2];
     if (is_declaration)
@@ -299,7 +396,7 @@ class BitcodeCheck {
     }
     if (type.code != bitc::TYPE_CODE_FUNCTION && type.code != bitc::TYPE_CODE_FUNCTION_OLD)
       return malformed();
-    functions.push_back(type.detail);
+    functions.push_back({value, type.detail, 0});
     return Error::success();
   }
 
@@ -336,18 +433,25 @@ class BitcodeCheck {
     case bitc::MODULE_CODE_ALIAS:
     case bitc::MODULE_CODE_IFUNC:
       return metadata_error("DXIL bitcode has an alias");
+    case bitc::MODULE_CODE_VSTOFFSET:
+      // From one word before the module on, as all of them are.
+      if (symbol_table_offset || fields.empty() || !fields[0] || fields[0] > UINT32_MAX)
+        return malformed();
+      symbol_table_offset = (fields[0] - 1) * 32;
+      return Error::success();
     default:
       return Error::success();
     }
   }
 
   Error
-  read_module_block(uint32_t id) {
+  read_module_block(uint32_t id, uint64_t start) {
     switch (id) {
     case bitc::FUNCTION_BLOCK_ID:
       return read_function_body();
     case bitc::VALUE_SYMTAB_BLOCK_ID:
-      return read_block(id, no_records);
+      symbol_tables.push_back(start);
+      return read_symbol_table(true);
     }
     // LLVM would read it before the bodies, and it could change how they are read.
     if (bodies)
@@ -362,6 +466,10 @@ class BitcodeCheck {
       block_info = std::move(**info);
       return Error::success();
     }
+    case bitc::PARAMATTR_BLOCK_ID:
+      return read_attributes();
+    case bitc::PARAMATTR_GROUP_BLOCK_ID:
+      return read_attribute_groups();
     case bitc::TYPE_BLOCK_ID_NEW:
       return read_types();
     case bitc::CONSTANTS_BLOCK_ID:
@@ -375,10 +483,13 @@ class BitcodeCheck {
   read_module() {
     if (auto error = read_block(
             bitc::MODULE_BLOCK_ID, [&](uint32_t code) { return read_module_record(code); },
-            [&](uint32_t id, uint64_t) { return read_module_block(id); }
+            [&](uint32_t id, uint64_t start) { return read_module_block(id, start); }
         ))
       return error;
-    return bodies ? Error::success() : check_constants(module, 0);
+    if (!bodies)
+      if (auto error = check_constants(module, 0))
+        return error;
+    return check_symbol_table_offsets();
   }
 
 public:
