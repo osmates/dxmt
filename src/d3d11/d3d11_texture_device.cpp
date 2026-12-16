@@ -97,6 +97,8 @@ private:
         : UAVBase(pDesc, pResource, pDevice) {
       this->texture_ = pResource->texture_.ptr();
       this->view_id_ = this->texture_->createView(descriptor);
+      if (pDesc->ViewDimension == D3D11_UAV_DIMENSION_TEXTURE3D)
+        this->planes_ = {pDesc->Texture3D.FirstWSlice, pDesc->Texture3D.WSize};
       this->subset_ = ResourceSubsetState(
         &descriptor,
         this->texture_->miplevelCount(),

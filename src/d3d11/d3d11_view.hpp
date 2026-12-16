@@ -80,6 +80,7 @@ struct D3D11UnorderedAccessView : ID3D11UnorderedAccessView1 {
   BufferSlice slice_{};
   Texture *texture_{};
   uint64_t view_id_{};
+  TexturePlanes planes_{};
   Rc<Counter> counter_;
   ResourceSubsetState subset_{};
   uint32_t bind_flags_{};
@@ -99,6 +100,10 @@ struct D3D11UnorderedAccessView : ID3D11UnorderedAccessView1 {
   uint64_t
   viewId() const {
     return view_id_;
+  };
+  TexturePlanes
+  planes() const {
+    return planes_;
   };
   Rc<Counter>
   counter() const {

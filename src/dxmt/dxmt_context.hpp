@@ -100,6 +100,7 @@ struct UnorderedAccessViewBinding {
   Rc<Texture> texture;
   Rc<Counter> counter;
   BufferSlice slice;
+  TexturePlanes planes;
 };
 
 struct StreamOutputBinding {
@@ -245,6 +246,7 @@ struct ClearEncoderData : EncoderData {
   TextureViewRef attachment;
   unsigned clear_dsv;
   unsigned array_length;
+  unsigned depth_plane;
   unsigned width;
   unsigned height;
 
@@ -484,7 +486,8 @@ public:
   template <PipelineStage stage>
   void bindOutputBuffer(unsigned slot, Rc<Buffer> &&buffer, uint64_t viewId, Rc<Counter> &&counter, BufferSlice slice);
 
-  template <PipelineStage stage> void bindOutputTexture(unsigned slot, Rc<Texture> &&texture, uint64_t viewId);
+  template <PipelineStage stage>
+  void bindOutputTexture(unsigned slot, Rc<Texture> &&texture, uint64_t viewId, TexturePlanes planes);
 
   void bindStreamOutputBuffer(unsigned slot, unsigned offset, Rc<Buffer> &&buffer, Rc<Buffer> &&counter) {
     auto &entry = so_[slot];
@@ -733,7 +736,9 @@ public:
     return encoder_id_++;
   };
 
-  void clearColor(Rc<Texture> &&texture, uint64_t viewId, unsigned arrayLength, WMTClearColor color);
+  void clearColor(
+      Rc<Texture> &&texture, uint64_t viewId, unsigned arrayLength, unsigned depthPlane, WMTClearColor color
+  );
   void clearDepthStencil(
       Rc<Texture> &&texture, uint64_t viewId, unsigned arrayLength, unsigned flag, float depth, uint8_t stencil
   );
@@ -1014,22 +1019,24 @@ ArgumentEncodingContext::bindOutputBuffer<PipelineStage::Pixel>(
 template <>
 inline void
 ArgumentEncodingContext::bindOutputTexture<PipelineStage::Compute>(
-    unsigned slot, Rc<Texture> &&texture, uint64_t viewId
+    unsigned slot, Rc<Texture> &&texture, uint64_t viewId, TexturePlanes planes
 ) {
   auto &entry = cs_uav_[slot];
   entry.buffer = {};
   entry.texture = std::move(texture);
   entry.viewId = viewId;
+  entry.planes = planes;
 }
 template <>
 inline void
 ArgumentEncodingContext::bindOutputTexture<PipelineStage::Pixel>(
-    unsigned slot, Rc<Texture> &&texture, uint64_t viewId
+    unsigned slot, Rc<Texture> &&texture, uint64_t viewId, TexturePlanes planes
 ) {
   auto &entry = om_uav_[slot];
   entry.buffer = {};
   entry.texture = std::move(texture);
   entry.viewId = viewId;
+  entry.planes = planes;
 }
 
 template <PipelineStage stage>

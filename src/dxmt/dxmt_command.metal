@@ -76,13 +76,13 @@ using namespace dxmt;
 [[kernel]] void clear_texture_3d_uint(
     texture3d<uint, access::read_write> tex [[texture(0)]],
     constant uint4& value [[buffer(1)]],
+    constant uint2& planes [[buffer(2)]],
     ushort3 pos [[thread_position_in_grid]]
 ) {
   uint width = tex.get_width();
   uint height = tex.get_height();
-  uint depth = tex.get_depth();
-  if(width > pos.x && height > pos.y && depth > pos.z) {
-    tex.write(value, pos);
+  if(width > pos.x && height > pos.y && planes.y > pos.z) {
+    tex.write(value, uint3(pos.x, pos.y, planes.x + pos.z));
   }
 }
 
@@ -166,13 +166,13 @@ struct DXMTClearTextureBufferUInt {
 [[kernel]] void clear_texture_3d_float(
     texture3d<float, access::read_write> tex [[texture(0)]],
     constant float4& value [[buffer(1)]],
+    constant uint2& planes [[buffer(2)]],
     ushort3 pos [[thread_position_in_grid]]
 ) {
   uint width = tex.get_width();
   uint height = tex.get_height();
-  uint depth = tex.get_depth();
-  if(width > pos.x && height > pos.y && depth > pos.z) {
-    tex.write(value, pos);
+  if(width > pos.x && height > pos.y && planes.y > pos.z) {
+    tex.write(value, uint3(pos.x, pos.y, planes.x + pos.z));
   }
 }
 
@@ -538,12 +538,14 @@ struct DXMTClearFloatMetadata {
   float4 value;
   uint2 offset;
   uint2 size;
+  uint first_plane;
 };
 
 struct DXMTClearUintMetadata {
   uint4 value;
   uint2 offset;
   uint2 size;
+  uint first_plane;
 };
 
 [[kernel]] void cs_clear_texture2d_float(
@@ -568,7 +570,7 @@ struct DXMTClearUintMetadata {
     uint3 pos [[thread_position_in_grid]]
 ) {
   uint2 final_pos = meta.offset + pos.xy;
-  tex.write(meta.value, uint3(final_pos.x, final_pos.y, pos.z));
+  tex.write(meta.value, uint3(final_pos.x, final_pos.y, meta.first_plane + pos.z));
 }
 
 [[kernel]] void cs_clear_texture2d_uint(
@@ -593,7 +595,7 @@ struct DXMTClearUintMetadata {
     uint3 pos [[thread_position_in_grid]]
 ) {
   uint2 final_pos = meta.offset + pos.xy;
-  tex.write(meta.value, uint3(final_pos.x, final_pos.y, pos.z));
+  tex.write(meta.value, uint3(final_pos.x, final_pos.y, meta.first_plane + pos.z));
 }
 
 [[kernel]] void cs_clear_tbuffer_float(

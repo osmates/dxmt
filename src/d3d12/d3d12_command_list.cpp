@@ -2030,7 +2030,7 @@ public:
       if (!Descriptor.texture)
         return;
       allocator_->Retain(Descriptor.texture);
-      clear_uav.begin(color, Descriptor.texture.ptr(), Descriptor.texture_view);
+      clear_uav.begin(color, Descriptor.texture.ptr(), Descriptor.texture_view, Descriptor.planes);
       break;
     case ShaderVisibleDescriptorType::UAVTexelBuffer:
       if (!Descriptor.buffer)

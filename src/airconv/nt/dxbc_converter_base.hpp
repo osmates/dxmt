@@ -483,6 +483,25 @@ public:
     return ir.CreateTrunc(ir.CreateLShr(Metadata, 32uLL), air.getIntTy());
   }
 
+  llvm::Value *
+  DecodeTextureFirstPlane(llvm::Value *Metadata) {
+    return ir.CreateTrunc(Metadata, air.getIntTy());
+  }
+
+  llvm::Value *
+  DecodeTexturePlaneCount(llvm::Value *Metadata) {
+    return ir.CreateTrunc(ir.CreateLShr(Metadata, 32uLL), air.getIntTy());
+  }
+
+  // Metal can't start a 3D view at a plane: the texel of a 3D UAV, and whether it is past the view's planes.
+  std::pair<llvm::Value *, llvm::Value *>
+  OffsetUAVPlane(llvm::Value *Address, llvm::Value *Metadata) {
+    auto Plane = ir.CreateExtractElement(Address, 2);
+    auto OOB = ir.CreateICmpUGE(Plane, DecodeTexturePlaneCount(Metadata));
+    Plane = ir.CreateAdd(Plane, DecodeTextureFirstPlane(Metadata));
+    return {ir.CreateInsertElement(Address, Plane, 2), OOB};
+  }
+
   llvm::Value *ClampArrayIndex(llvm::Value *ShaderValue, llvm::Value *Metadata);
 
   llvm::Value *GetSamplePos(llvm::Value *SampleCount, llvm::Value *Index);

@@ -3690,6 +3690,241 @@ test_atomic_bounds() {
   }
 }
 
+/* Level 0 of a 3D texture of 4-byte texels, through a STAGING twin, with rows and planes packed. */
+static std::vector<uint32_t>
+readback_tex3d(Ctx &c, ID3D11Texture3D *tex) {
+  D3D11_TEXTURE3D_DESC desc;
+  tex->GetDesc(&desc);
+  desc.Usage = D3D11_USAGE_STAGING;
+  desc.BindFlags = 0;
+  desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+  desc.MiscFlags = 0;
+  Com<ID3D11Texture3D> staging;
+  if (FAILED(c.device->CreateTexture3D(&desc, nullptr, &staging)))
+    return {};
+  c.ctx->CopyResource(staging, tex);
+  D3D11_MAPPED_SUBRESOURCE map = {};
+  if (FAILED(c.ctx->Map(staging, 0, D3D11_MAP_READ, 0, &map)))
+    return {};
+  std::vector<uint32_t> out(desc.Width * desc.Height * desc.Depth);
+  for (UINT z = 0; z < desc.Depth; z++)
+    for (UINT y = 0; y < desc.Height; y++)
+      memcpy(&out[(z * desc.Height + y) * desc.Width], (uint8_t *)map.pData + z * map.DepthPitch + y * map.RowPitch,
+             desc.Width * 4);
+  c.ctx->Unmap(staging, 0);
+  return out;
+}
+
+/* A UAV and a render target of a 3D texture's planes from any first one: the shader sees planes 0 to WSize - 1 from
+ * FirstWSlice and none past them, and clears and draws reach those planes only. */
+static void
+test_volume_planes() {
+  const char *T = "volume_planes";
+  Ctx c;
+  if (!create_device(c))
+    return;
+  const UINT W = 8, H = 4, D = 16, word = 0x00004001;
+  struct Range {
+    UINT first, size, count;
+  } ranges[] = {{1, ~0u, 15}, {0, ~0u, 16}, {5, 3, 3}, {15, 1, 1}, {4, 12, 12}, {3, 1, 1}};
+
+  auto compute = [&](std::vector<uint32_t> body, ID3D11ComputeShader **shader) {
+    EditedShader cs(dxbc_cs_main, sizeof(dxbc_cs_main));
+    cs.program(tokens({
+        {0x0400289c, 0x0011e000, 0, 0x00004444}, /* dcl_uav_typed_texture3d (uint,uint,uint,uint) u0 */
+        {0x0300009d, 0x0011e000, 1},             /* dcl_uav_raw u1 */
+        {0x0200005f, 0x00020072},                /* dcl_input vThreadID.xyz */
+        {0x02000068, 3},
+        {0x0400009b, W, H, D},
+        /* r1.x = 4 * (32 * z + 8 * y + x) */
+        {0x06000029, 0x00100012, 1, 0x0002002a, word, 5},
+        {0x08000023, 0x00100012, 1, 0x0002001a, word, 8, 0x0010000a, 1},
+        {0x0600001e, 0x00100012, 1, 0x0010000a, 1, 0x0002000a},
+        {0x07000029, 0x00100012, 1, 0x0010000a, 1, word, 2},
+        body,
+        /* resinfo_uint r2.xyzw, l(0), u0.xyzw; store_raw u1.xyzw, l(2048), r2.xyzw */
+        {0x0700103d, 0x001000f2, 2, word, 0, 0x0011ee46, 0},
+        {0x070000a6, 0x0011e0f2, 1, word, 2048, 0x00100e46, 2},
+        kReturn,
+    }));
+    return c.device->CreateComputeShader(cs.bytes.data(), cs.bytes.size(), nullptr, shader);
+  };
+  /* ld_uav_typed r0.xyzw, vThreadID.xyzx, u0.xyzw; store_raw u1.x, r1.x, r0.x;
+   * iadd r0.x, r0.x, l(0x10000); store_uav_typed u0.xyzw, vThreadID.xyzx, r0.xxxx */
+  Com<ID3D11ComputeShader> load_store, atomic;
+  CHECK_HR(T, compute({0x060000a3, 0x001000f2, 0, 0x00020246, 0x0011ee46, 0,
+                       0x070000a6, 0x0011e012, 1, 0x0010000a, 1, 0x0010000a, 0,
+                       0x0700001e, 0x00100012, 0, 0x0010000a, 0, word, 0x10000,
+                       0x060000a4, 0x0011e0f2, 0, 0x00020246, 0x00100006, 0},
+                      &load_store));
+  /* imm_atomic_iadd r0.x, u0, vThreadID.xyzx, l(0x100); store_raw u1.x, r1.x, r0.x */
+  CHECK_HR(T, compute({0x080000b4, 0x00100012, 0, 0x0011e000, 0, 0x00020246, word, 0x100,
+                       0x070000a6, 0x0011e012, 1, 0x0010000a, 1, 0x0010000a, 0},
+                      &atomic));
+
+  std::vector<uint32_t> initial(W * H * D);
+  for (UINT i = 0; i < initial.size(); i++)
+    initial[i] = i + 1;
+  for (auto &r : ranges) {
+    D3D11_TEXTURE3D_DESC td = {W, H, D, 1, DXGI_FORMAT_R32_UINT, D3D11_USAGE_DEFAULT, D3D11_BIND_UNORDERED_ACCESS, 0, 0};
+    D3D11_SUBRESOURCE_DATA init = {initial.data(), W * 4, W * H * 4};
+    Com<ID3D11Texture3D> volume;
+    CHECK_HR(T, c.device->CreateTexture3D(&td, &init, &volume));
+    D3D11_BUFFER_DESC bd = {4096, D3D11_USAGE_DEFAULT, D3D11_BIND_UNORDERED_ACCESS, 0,
+                            D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS, 0};
+    Com<ID3D11Buffer> out;
+    CHECK_HR(T, c.device->CreateBuffer(&bd, nullptr, &out));
+    D3D11_UNORDERED_ACCESS_VIEW_DESC ud = {};
+    ud.Format = DXGI_FORMAT_R32_UINT;
+    ud.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE3D;
+    ud.Texture3D = {0, r.first, r.size};
+    Com<ID3D11UnorderedAccessView> uav, raw;
+    CHECK_HR(T, c.device->CreateUnorderedAccessView(volume, &ud, &uav));
+    ud.Format = DXGI_FORMAT_R32_TYPELESS;
+    ud.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
+    ud.Buffer = {0, 1024, D3D11_BUFFER_UAV_FLAG_RAW};
+    CHECK_HR(T, c.device->CreateUnorderedAccessView(out, &ud, &raw));
+    ID3D11UnorderedAccessView *bound[] = {uav, raw};
+    c.ctx->CSSetUnorderedAccessViews(0, 2, bound, nullptr);
+
+    const auto at = [&](UINT plane, UINT y, UINT x) { return (plane * H + y) * W + x; };
+    const auto inside = [&](UINT plane) { return plane >= r.first && plane < r.first + r.count; };
+    for (bool atomics : {false, true}) {
+      c.ctx->CSSetShader(atomics ? atomic : load_store, nullptr, 0);
+      c.ctx->Dispatch(1, 1, 1);
+      auto texels = readback_tex3d(c, volume);
+      auto bytes = readback_buffer(c, out);
+      UINT wrong = texels.size() == initial.size() && bytes.size() == 4096 ? 0 : 1;
+      for (UINT i = 0; !wrong && i < texels.size(); i++) {
+        const uint32_t plane = i / (W * H), added = atomics ? 0x10100 : 0x10000;
+        wrong += texels[i] != initial[i] + (inside(plane) ? added : 0);
+      }
+      const uint32_t *seen = (const uint32_t *)bytes.data();
+      for (UINT z = 0; !wrong && z < D; z++)
+        for (UINT y = 0; y < H; y++)
+          for (UINT x = 0; x < W; x++) {
+            const uint32_t before = initial[at(r.first + z, y, x)] + (atomics ? 0x10000 : 0);
+            wrong += seen[at(z, y, x)] != (z < r.count ? before : 0);
+          }
+      const bool sized = !bytes.empty() && seen[512] == W && seen[513] == H && seen[514] == r.count;
+      emit("[INFO] %s: planes %u+%d, %s: %u texels wrong, %u planes seen", T, r.first, (int)r.size,
+           atomics ? "atomics" : "loads and stores", wrong, bytes.empty() ? 0 : seen[514]);
+      CHECK(T, wrong == 0 && sized);
+    }
+
+    const UINT seven[4] = {7, 7, 7, 7};
+    c.ctx->ClearUnorderedAccessViewUint(uav, seven);
+    auto texels = readback_tex3d(c, volume);
+    UINT wrong = texels.size() == initial.size() ? 0 : 1;
+    for (UINT i = 0; !wrong && i < texels.size(); i++)
+      wrong += texels[i] != (inside(i / (W * H)) ? 7 : initial[i]);
+    emit("[INFO] %s: planes %u+%d cleared, %u texels wrong", T, r.first, (int)r.size, wrong);
+    CHECK(T, wrong == 0);
+    ID3D11UnorderedAccessView *none[2] = {};
+    c.ctx->CSSetUnorderedAccessViews(0, 2, none, nullptr);
+  }
+
+  /* The vertex shader draws one triangle over the target into the layer of its instance, and the pixel shader
+   * writes 100 and the layer it sees. */
+  EditedShader vs(dxbc_vs_pass, sizeof(dxbc_vs_pass));
+  vs.program(tokens({
+      {0x04000060, 0x00101012, 0, 6},          /* dcl_input_sgv v0.x, vertex_id */
+      {0x04000060, 0x00101012, 1, 8},          /* dcl_input_sgv v1.x, instance_id */
+      {0x04000067, 0x001020f2, 0, 1},          /* dcl_output_siv o0.xyzw, position */
+      {0x04000067, 0x00102012, 1, 4},          /* dcl_output_siv o1.x, rendertarget_array_index */
+      {0x02000068, 1},
+      {0x0a000020, 0x00100032, 0, 0x00101006, 0, 0x00004002, 1, 2, 0, 0},
+      {0x0f000037, 0x00102032, 0, 0x00100046, 0, 0x00004002, 0x40400000, 0xc0400000, 0, 0, 0x00004002, 0xbf800000,
+       0x3f800000, 0, 0},
+      {0x08000036, 0x001020c2, 0, 0x00004002, 0, 0, 0, 0x3f800000},
+      {0x05000036, 0x00102012, 1, 0x0010100a, 1},
+      kReturn,
+  }));
+  EditedShader ps(dxbc_ps_color, sizeof(dxbc_ps_color));
+  ps.program(tokens({
+      {0x04000864, 0x00101012, 1, 4}, /* dcl_input_ps_siv constant v1.x, rendertarget_array_index */
+      kDeclareColor,
+      {0x02000068, 1},
+      {0x05000056, 0x00100012, 0, 0x0010100a, 1},
+      {0x0a000000, 0x001020f2, 0, 0x00100006, 0, 0x00004002, 0x42c80000, 0x42c80000, 0x42c80000, 0x42c80000},
+      kReturn,
+  }));
+  Com<ID3D11VertexShader> layered_vs;
+  Com<ID3D11PixelShader> layer_ps;
+  CHECK_HR(T, c.device->CreateVertexShader(vs.bytes.data(), vs.bytes.size(), nullptr, &layered_vs));
+  CHECK_HR(T, c.device->CreatePixelShader(ps.bytes.data(), ps.bytes.size(), nullptr, &layer_ps));
+
+  D3D11_TEXTURE3D_DESC td = {W, H, D, 1, DXGI_FORMAT_R32_FLOAT, D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET, 0, 0};
+  Com<ID3D11Texture3D> target;
+  CHECK_HR(T, c.device->CreateTexture3D(&td, nullptr, &target));
+  D3D11_RENDER_TARGET_VIEW_DESC rd = {};
+  rd.Format = DXGI_FORMAT_R32_FLOAT;
+  rd.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE3D;
+  rd.Texture3D = {0, 0, ~0u};
+  Com<ID3D11RenderTargetView> whole;
+  CHECK_HR(T, c.device->CreateRenderTargetView(target, &rd, &whole));
+  const D3D11_VIEWPORT viewport = {0, 0, (float)W, (float)H, 0, 1};
+  const float one[4] = {1, 1, 1, 1}, two[4] = {2, 2, 2, 2};
+  for (auto &r : ranges) {
+    rd.Texture3D = {0, r.first, r.size};
+    Com<ID3D11RenderTargetView> rtv;
+    CHECK_HR(T, c.device->CreateRenderTargetView(target, &rd, &rtv));
+    for (bool draw : {false, true}) {
+      c.ctx->ClearRenderTargetView(whole, one);
+      c.ctx->ClearRenderTargetView(rtv, two);
+      if (draw) {
+        c.ctx->IASetInputLayout(nullptr);
+        c.ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        c.ctx->VSSetShader(layered_vs, nullptr, 0);
+        c.ctx->PSSetShader(layer_ps, nullptr, 0);
+        c.ctx->RSSetViewports(1, &viewport);
+        c.ctx->OMSetRenderTargets(1, &rtv, nullptr);
+        c.ctx->DrawInstanced(3, r.count, 0, 0);
+        c.ctx->OMSetRenderTargets(0, nullptr, nullptr);
+      }
+      auto texels = readback_tex3d(c, target);
+      UINT wrong = texels.size() == W * H * D ? 0 : 1;
+      for (UINT i = 0; !wrong && i < texels.size(); i++) {
+        const UINT plane = i / (W * H);
+        const bool in = plane >= r.first && plane < r.first + r.count;
+        const float expected = !in ? 1.0f : draw ? 100.0f + (plane - r.first) : 2.0f;
+        float value;
+        memcpy(&value, &texels[i], 4);
+        wrong += value != expected;
+      }
+      emit("[INFO] %s: target planes %u+%d, %s: %u texels wrong", T, r.first, (int)r.size,
+           draw ? "drawn" : "cleared", wrong);
+      CHECK(T, wrong == 0);
+    }
+  }
+
+  /* Ranges that leave the level are refused. */
+  struct {
+    UINT mip, first, size;
+  } refused[] = {{0, 16, 1}, {0, 16, ~0u}, {0, 4, 13}, {0, 0, 0}, {1, 0, 1}, {32, 0, 1}};
+  for (auto &v : refused) {
+    D3D11_TEXTURE3D_DESC both = {W, H, D, 1, DXGI_FORMAT_R32_UINT, D3D11_USAGE_DEFAULT,
+                                 D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_RENDER_TARGET, 0, 0};
+    Com<ID3D11Texture3D> volume;
+    CHECK_HR(T, c.device->CreateTexture3D(&both, nullptr, &volume));
+    D3D11_UNORDERED_ACCESS_VIEW_DESC ud = {};
+    ud.Format = DXGI_FORMAT_R32_UINT;
+    ud.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE3D;
+    ud.Texture3D = {v.mip, v.first, v.size};
+    D3D11_RENDER_TARGET_VIEW_DESC td3 = {};
+    td3.Format = DXGI_FORMAT_R32_UINT;
+    td3.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE3D;
+    td3.Texture3D = {v.mip, v.first, v.size};
+    Com<ID3D11UnorderedAccessView> uav;
+    Com<ID3D11RenderTargetView> rtv;
+    const HRESULT uav_hr = c.device->CreateUnorderedAccessView(volume, &ud, &uav);
+    const HRESULT rtv_hr = c.device->CreateRenderTargetView(volume, &td3, &rtv);
+    emit("[INFO] %s: level %u, planes %u+%d: 0x%08x, 0x%08x", T, v.mip, v.first, (int)v.size, (unsigned)uav_hr,
+         (unsigned)rtv_hr);
+    CHECK(T, FAILED(uav_hr) && !uav && FAILED(rtv_hr) && !rtv);
+  }
+}
+
 /* Textures past D3D11's limits, or whose linear size doesn't fit 32 bits. */
 static void
 test_texture_limits() {
@@ -5027,6 +5262,7 @@ static const IsolatedTest kIsolatedTests[] = {
     {"program_blocks", test_program_blocks},
     {"program_operands", test_program_operands},
     {"atomic_bounds", test_atomic_bounds},
+    {"volume_planes", test_volume_planes},
     {"texture_limits", test_texture_limits},
     {"initial_row_pitch", test_initial_row_pitch},
     {"new_textures_zeroed", test_new_textures_zeroed},

@@ -139,19 +139,21 @@ public:
   }
 
   void
-  ClearTexture3DFloat(WMT::Texture texture, const std::array<float, 4> &value) {
+  ClearTexture3DFloat(WMT::Texture texture, TexturePlanes planes, const std::array<float, 4> &value) {
     setComputePipelineState(clear_texture_3d_float_pipeline, {8, 4, 1});
     setComputeTexture(texture, 0);
     setComputeBytes(value.data(), 16, 1);
-    dispatchThreads({texture.width(), texture.height(), texture.depth()});
+    setComputeBytes(&planes, sizeof(planes), 2);
+    dispatchThreads({texture.width(), texture.height(), planes.count});
   }
 
   void
-  ClearTexture3DUint(WMT::Texture texture, const std::array<uint32_t, 4> &value) {
+  ClearTexture3DUint(WMT::Texture texture, TexturePlanes planes, const std::array<uint32_t, 4> &value) {
     setComputePipelineState(clear_texture_3d_uint_pipeline, {8, 4, 1});
     setComputeTexture(texture, 0);
     setComputeBytes(value.data(), 16, 1);
-    dispatchThreads({texture.width(), texture.height(), texture.depth()});
+    setComputeBytes(&planes, sizeof(planes), 2);
+    dispatchThreads({texture.width(), texture.height(), planes.count});
   }
 
   void

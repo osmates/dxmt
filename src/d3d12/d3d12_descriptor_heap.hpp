@@ -121,6 +121,7 @@ struct ShaderVisibleDescriptorCPUStorage {
   TextureViewKey texture_view{};
   BufferViewKey buffer_view{};
   BufferSlice slice{};
+  TexturePlanes planes{};
 };
 
 class MTLD3D12DescriptorHeap : public ID3D12DescriptorHeap {
@@ -130,7 +131,7 @@ public:
 
   virtual HRESULT AddConstantBufferView(UINT Index, UINT64 VA, UINT32 SizeInBytes) = 0;
 
-  virtual HRESULT AddUnorderedAccessView(UINT Index, Texture *Texture, TextureViewKey View) = 0;
+  virtual HRESULT AddUnorderedAccessView(UINT Index, Texture *Texture, TextureViewKey View, TexturePlanes Planes) = 0;
 
   virtual HRESULT AddUnorderedAccessView(UINT Index, Buffer *Buffer, BufferViewKey View, BufferSlice Slice) = 0;
 

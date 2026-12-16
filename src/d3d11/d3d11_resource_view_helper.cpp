@@ -289,25 +289,23 @@ InitializeAndNormalizeViewDescriptor(
     break;
   }
   case D3D11_UAV_DIMENSION_TEXTURE3D: {
-    ArraySize = std::max(ArraySize >> ViewDesc.Texture3D.MipSlice, 1u); 
+    if (ViewDesc.Texture3D.MipSlice >= MiplevelCount)
+      return E_INVALIDARG;
+    ArraySize = std::max(ArraySize >> ViewDesc.Texture3D.MipSlice, 1u);
     if (~ViewDesc.Texture3D.WSize == 0)
       ViewDesc.Texture3D.WSize = ArraySize - ViewDesc.Texture3D.FirstWSlice;
+    if (ViewDesc.Texture3D.FirstWSlice >= ArraySize || !ViewDesc.Texture3D.WSize ||
+        ViewDesc.Texture3D.WSize > ArraySize - ViewDesc.Texture3D.FirstWSlice)
+      return E_INVALIDARG;
+    // Metal views a 3D texture whole, so shaders add FirstWSlice and stop at WSize.
     if (TextureType == WMTTextureType3D) {
-
-      if (ViewDesc.Texture3D.FirstWSlice == 0) {
-        if (ViewDesc.Texture3D.WSize != ArraySize) {
-          WARN("Created a subview of 3D texture.");
-        }
-        Descriptor.type = WMTTextureType3D;
-        Descriptor.format = metal_format.PixelFormat;
-        Descriptor.firstMiplevel = ViewDesc.Texture3D.MipSlice;
-        Descriptor.miplevelCount = 1;
-        Descriptor.firstArraySlice = 0;
-        Descriptor.arraySize = 1;
-        return S_OK;
-      }
-      ERR("tex3d uav creation not properly handled: ", ViewDesc.Texture3D.FirstWSlice, ":", ViewDesc.Texture3D.WSize,
-          ":", ArraySize);
+      Descriptor.type = WMTTextureType3D;
+      Descriptor.format = metal_format.PixelFormat;
+      Descriptor.firstMiplevel = ViewDesc.Texture3D.MipSlice;
+      Descriptor.miplevelCount = 1;
+      Descriptor.firstArraySlice = 0;
+      Descriptor.arraySize = 1;
+      return S_OK;
     }
     break;
   }
@@ -467,41 +465,27 @@ HRESULT InitializeAndNormalizeViewDescriptor(
     break;
   }
   case D3D11_RTV_DIMENSION_TEXTURE3D: {
-    ArraySize = std::max(ArraySize >> ViewDesc.Texture3D.MipSlice, 1u); 
+    if (ViewDesc.Texture3D.MipSlice >= MiplevelCount)
+      return E_INVALIDARG;
+    ArraySize = std::max(ArraySize >> ViewDesc.Texture3D.MipSlice, 1u);
     if (~ViewDesc.Texture3D.WSize == 0)
       ViewDesc.Texture3D.WSize = ArraySize - ViewDesc.Texture3D.FirstWSlice;
     // Metal does not check the planes of a pass against the attachment.
     if (ViewDesc.Texture3D.FirstWSlice >= ArraySize || !ViewDesc.Texture3D.WSize ||
         ViewDesc.Texture3D.WSize > ArraySize - ViewDesc.Texture3D.FirstWSlice)
       return E_INVALIDARG;
+    // Metal adds the depth plane to the layer a shader picks.
     if (texture_type == WMTTextureType3D) {
-      if (ViewDesc.Texture3D.WSize == 1) {
-        Descriptor.type = WMTTextureType3D;
-        Descriptor.format = metal_format.PixelFormat;
-        Descriptor.firstMiplevel = ViewDesc.Texture3D.MipSlice;
-        Descriptor.miplevelCount = 1;
-        Descriptor.firstArraySlice = 0;
-        Descriptor.arraySize = 1;
-        AttachmentDesc.DepthPlane = ViewDesc.Texture3D.FirstWSlice;
-        GetRenderTargetSize(pTexture, Descriptor.firstMiplevel, AttachmentDesc);
-        return S_OK;
-      }
-      if (ViewDesc.Texture3D.FirstWSlice == 0) {
-        if (ViewDesc.Texture3D.WSize != ArraySize) {
-          WARN("Created a subview of 3D texture.");
-        }
-        Descriptor.type = WMTTextureType3D;
-        Descriptor.format = metal_format.PixelFormat;
-        Descriptor.firstMiplevel = ViewDesc.Texture3D.MipSlice;
-        Descriptor.miplevelCount = 1;
-        Descriptor.firstArraySlice = 0;
-        Descriptor.arraySize = 1;
-        AttachmentDesc.RenderTargetArrayLength = ArraySize;
-        GetRenderTargetSize(pTexture, Descriptor.firstMiplevel, AttachmentDesc);
-        return S_OK;
-      }
-      ERR("tex3d rtv creation not properly handled: ", ViewDesc.Texture3D.FirstWSlice, ":", ViewDesc.Texture3D.WSize,
-          ":", ArraySize);
+      Descriptor.type = WMTTextureType3D;
+      Descriptor.format = metal_format.PixelFormat;
+      Descriptor.firstMiplevel = ViewDesc.Texture3D.MipSlice;
+      Descriptor.miplevelCount = 1;
+      Descriptor.firstArraySlice = 0;
+      Descriptor.arraySize = 1;
+      AttachmentDesc.DepthPlane = ViewDesc.Texture3D.FirstWSlice;
+      AttachmentDesc.RenderTargetArrayLength = ViewDesc.Texture3D.WSize == 1 ? 0 : ViewDesc.Texture3D.WSize;
+      GetRenderTargetSize(pTexture, Descriptor.firstMiplevel, AttachmentDesc);
+      return S_OK;
     }
     break;
   }

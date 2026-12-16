@@ -47,9 +47,9 @@ public:
 
   // Rects are relative to the view, so a buffer's begin() takes where the view starts and how far it goes.
   void
-  begin(const std::array<float, 4> &color, Texture *texture, TextureViewKey view) {
+  begin(const std::array<float, 4> &color, Texture *texture, TextureViewKey view, TexturePlanes planes) {
     auto pso = selectPSO(
-        texture, view, cs_clear_texture2d_float_, cs_clear_texture2d_array_float_, cs_clear_texture3d_float_
+        texture, view, planes, cs_clear_texture2d_float_, cs_clear_texture2d_array_float_, cs_clear_texture3d_float_
     );
     if (!pso)
       return;
@@ -58,9 +58,10 @@ public:
   }
 
   void
-  begin(const std::array<uint32_t, 4> &color, Texture *texture, TextureViewKey view) {
-    auto pso =
-        selectPSO(texture, view, cs_clear_texture2d_uint_, cs_clear_texture2d_array_uint_, cs_clear_texture3d_uint_);
+  begin(const std::array<uint32_t, 4> &color, Texture *texture, TextureViewKey view, TexturePlanes planes) {
+    auto pso = selectPSO(
+        texture, view, planes, cs_clear_texture2d_uint_, cs_clear_texture2d_array_uint_, cs_clear_texture3d_uint_
+    );
     auto view_format = texture->pixelFormat(view);
     auto uint_format = getClearFormat(view_format);
     if (!pso || uint_format == WMTPixelFormatInvalid)
@@ -142,16 +143,18 @@ private:
 
   WMT::ComputePipelineState
   selectPSO(
-      Texture *texture, TextureViewKey view, WMT::ComputePipelineState tex2d, WMT::ComputePipelineState tex2d_array,
-      WMT::ComputePipelineState tex3d
+      Texture *texture, TextureViewKey view, TexturePlanes planes, WMT::ComputePipelineState tex2d,
+      WMT::ComputePipelineState tex2d_array, WMT::ComputePipelineState tex3d
   ) {
+    meta_temp_.first_plane = 0;
     switch (texture->textureType(view)) {
     case WMTTextureType1DArray:
     case WMTTextureType2DArray:
       dispatch_depth_ = texture->arrayLength(view);
       return tex2d_array;
     case WMTTextureType3D:
-      dispatch_depth_ = texture->depth(view);
+      meta_temp_.first_plane = planes.first;
+      dispatch_depth_ = planes.count ? planes.count : texture->depth(view);
       return tex3d;
     case WMTTextureTypeCube:
     case WMTTextureTypeCubeArray:
@@ -345,6 +348,8 @@ private:
     };
     uint32_t offset[2];
     uint32_t size[2];
+    uint32_t first_plane;
+    uint32_t padding[3];
   };
   DXMTClearMetadata meta_temp_;
 };

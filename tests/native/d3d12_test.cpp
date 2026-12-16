@@ -5551,6 +5551,72 @@ static void test_volume_target_planes(ID3D12Device *device) {
       object->Release();
 }
 
+// An unordered access view of a 3D texture's planes from any first one: a clear
+// through it reaches its planes and no others, and one past the level clears none.
+static void test_volume_uav_planes(ID3D12Device *device) {
+  const char *T = "volume_uav_planes";
+  D3D12_RESOURCE_DESC td = {};
+  td.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+  td.Width = td.Height = 16;
+  td.DepthOrArraySize = 8;
+  td.MipLevels = 2;
+  td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+  td.SampleDesc.Count = 1;
+  td.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+  D3D12_HEAP_PROPERTIES defaults = {D3D12_HEAP_TYPE_DEFAULT};
+  ID3D12Resource *texture = nullptr;
+  device->CreateCommittedResource(&defaults, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                  __uuidof(ID3D12Resource), (void **)&texture);
+  auto *targets = make_heap(device, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, false);
+  auto *cpu = make_heap(device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1, false);
+  auto *visible = make_heap(device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1, true);
+  CHECK(T, texture && targets && cpu && visible);
+  if (texture && targets && cpu && visible) {
+    const auto whole = targets->GetCPUDescriptorHandleForHeapStart();
+    struct Case {
+      D3D12_TEX3D_UAV range;
+      UINT first, count;
+    } cases[] = {
+        {{0, 2, 3}, 2, 3}, {{0, 6, ~0u}, 6, 2}, {{1, 1, ~0u}, 1, 3}, {{0, 0, ~0u}, 0, 8},
+        {{0, 6, 4}, 0, 0}, {{0, 8, 1}, 0, 0},   {{1, 4, 1}, 0, 0},   {{0, 0, 0}, 0, 0},
+    };
+    for (auto &c : cases) {
+      const UINT level = c.range.MipSlice;
+      std::vector<UINT> texels;
+      bool ran = texels_after(device, texture, level, [&](ID3D12GraphicsCommandList *list) {
+        D3D12_RENDER_TARGET_VIEW_DESC rtv = {};
+        rtv.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        rtv.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE3D;
+        rtv.Texture3D = {level, 0, ~0u};
+        device->CreateRenderTargetView(texture, &rtv, whole);
+        D3D12_UNORDERED_ACCESS_VIEW_DESC uav = {};
+        uav.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE3D;
+        uav.Texture3D = c.range;
+        device->CreateUnorderedAccessView(texture, nullptr, &uav, cpu->GetCPUDescriptorHandleForHeapStart());
+        device->CopyDescriptorsSimple(1, visible->GetCPUDescriptorHandleForHeapStart(),
+                                      cpu->GetCPUDescriptorHandleForHeapStart(), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        list->ClearRenderTargetView(whole, kRed, 0, nullptr);
+        list->SetDescriptorHeaps(1, &visible);
+        list->ClearUnorderedAccessViewFloat(visible->GetGPUDescriptorHandleForHeapStart(),
+                                            cpu->GetCPUDescriptorHandleForHeapStart(), texture, kGreen, 0, nullptr);
+      }, texels);
+      const UINT side = 16 >> level, depth = 8 >> level;
+      UINT wrong = 0;
+      for (UINT i = 0; i < texels.size(); i++) {
+        const UINT plane = i / (side * side);
+        wrong += texels[i] != (plane >= c.first && plane < c.first + c.count ? kGreenTexel : kRedTexel);
+      }
+      printf("[INFO] %s: level %u, planes %u+%d, %u texels wrong\n", T, c.range.MipSlice, c.range.FirstWSlice,
+             (int)c.range.WSize, wrong);
+      CHECK(T, ran && texels.size() == side * side * depth && wrong == 0);
+    }
+  }
+  for (IUnknown *object : {(IUnknown *)visible, (IUnknown *)cpu, (IUnknown *)targets, (IUnknown *)texture})
+    if (object)
+      object->Release();
+}
+
 // Every DXGI format as a view of textures and a buffer of every kind Metal
 // distinguishes, made and cleared: Metal ends the process on a view it refuses,
 // so getting to the end is the test.
@@ -8327,6 +8393,7 @@ static const IsolatedTest kIsolatedTests[] = {
     {"resolve_region", test_resolve_region},
     {"texture_view_fields", test_texture_view_fields},
     {"volume_target_planes", test_volume_target_planes},
+    {"volume_uav_planes", test_volume_uav_planes},
     {"every_view_format", test_every_view_format},
     {"large_buffer_views", test_large_buffer_views},
     {"format_support", test_format_support},

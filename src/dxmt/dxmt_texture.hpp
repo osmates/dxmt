@@ -42,6 +42,12 @@ enum class TextureAllocationFlag : uint32_t {
   AllocatedOnHeap = 7,
 };
 
+// The depth planes a UAV of a 3D texture covers; count is 0 for any other view.
+struct TexturePlanes {
+  uint32_t first = 0;
+  uint32_t count = 0;
+};
+
 // Full width, so that canView() sees what the application asked for and not a value cut to a key's bits.
 struct TextureViewDescriptor {
   WMTPixelFormat format;

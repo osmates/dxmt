@@ -719,6 +719,7 @@ public:
     if (!Heap)
       return E_INVALIDARG;
     TextureViewKey View = texture->fullView;
+    TexturePlanes Planes;
 
     TextureViewDescriptor view_descriptor;
     MTL_DXGI_FORMAT_DESC metal_format;
@@ -787,17 +788,21 @@ public:
       view_descriptor.arraySize = 1;
       if (!texture->canView(view_descriptor))
         return RefuseView(view_descriptor, [&] { Heap->AddUnorderedAccessView(Index, &ViewDesc); });
-      View = texture->createView(view_descriptor);
-      if (ViewDesc.Texture3D.FirstWSlice > 0) {
-        ERR("3D UAV with WSlice unsupported");
+      const uint32_t Depth = std::max(desc_.DepthOrArraySize >> ViewDesc.Texture3D.MipSlice, 1);
+      Planes.first = ViewDesc.Texture3D.FirstWSlice;
+      Planes.count = ViewDesc.Texture3D.WSize == ~0u ? Depth - Planes.first : ViewDesc.Texture3D.WSize;
+      if (Planes.first >= Depth || !Planes.count || Planes.count > Depth - Planes.first) {
+        Heap->AddUnorderedAccessView(Index, &ViewDesc);
+        return E_INVALIDARG;
       }
+      View = texture->createView(view_descriptor);
       break;
     }
     default:
       return E_INVALIDARG;
     }
 
-    return Heap->AddUnorderedAccessView(Index, texture.ptr(), View);
+    return Heap->AddUnorderedAccessView(Index, texture.ptr(), View, Planes);
   };
 
   HRESULT

@@ -1509,7 +1509,7 @@ Converter::operator()(const InstLoadUAVTyped &load) {
     ArrayIndex = LoadOperand(load.src_address, kMaskComponentZ);
     break;
   case Texture::texture3d:
-    Address = LoadOperand(load.src_address, kMaskVecXYZ);
+    std::tie(Address, OOB) = OffsetUAVPlane(LoadOperand(load.src_address, kMaskVecXYZ), Tex->Metadata);
     break;
   default: // invalid type
     return;
@@ -1561,7 +1561,7 @@ Converter::operator()(const InstStoreUAVTyped &store) {
     ArrayIndex = LoadOperand(store.src_address, kMaskComponentZ);
     break;
   case Texture::texture3d:
-    Address = LoadOperand(store.src_address, kMaskVecXYZ);
+    std::tie(Address, OOB) = OffsetUAVPlane(LoadOperand(store.src_address, kMaskVecXYZ), Tex->Metadata);
     break;
   default: // invalid type
     return;
@@ -2163,7 +2163,9 @@ Converter::operator()(const InstResourceInfo &resinfo) {
   case Texture::texture3d:
     X = air.CreateTextureQuery(Tex->Texture, Tex->Handle, Texture::width, Level);
     Y = air.CreateTextureQuery(Tex->Texture, Tex->Handle, Texture::height, Level);
-    Z = air.CreateTextureQuery(Tex->Texture, Tex->Handle, Texture::depth, Level);
+    Z = std::holds_alternative<SrcOperandUAV>(resinfo.src_resource)
+            ? DecodeTexturePlaneCount(Tex->Metadata)
+            : air.CreateTextureQuery(Tex->Texture, Tex->Handle, Texture::depth, Level);
     break;
   default:
     return;
@@ -2514,7 +2516,7 @@ Converter::operator()(const InstAtomicBinOp &atomic) {
       ArrayIndex = LoadOperand(atomic.dst_address, kMaskComponentZ);
       break;
     case Texture::texture3d:
-      Address = LoadOperand(atomic.dst_address, kMaskVecXYZ);
+      std::tie(Address, OOB) = OffsetUAVPlane(LoadOperand(atomic.dst_address, kMaskVecXYZ), Tex->Metadata);
       break;
     default:
       return;
@@ -2577,7 +2579,7 @@ Converter::operator()(const InstAtomicImmCmpExchange &atomic) {
       ArrayIndex = LoadOperand(atomic.dst_address, kMaskComponentZ);
       break;
     case Texture::texture3d:
-      Address = LoadOperand(atomic.dst_address, kMaskVecXYZ);
+      std::tie(Address, OOB) = OffsetUAVPlane(LoadOperand(atomic.dst_address, kMaskVecXYZ), Tex->Metadata);
       break;
     default:
       return;

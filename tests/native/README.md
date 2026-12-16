@@ -92,6 +92,10 @@ listed in `kIsolatedTests`; `./d3d11_test --only <name>` runs one.  They cover:
   and the line in the log that says why a program is refused
 - atomics on raw and structured views of part of a buffer, inside the view and
   past its end
+- a UAV and a render target of a 3D texture's planes from any first one: loads,
+  stores, atomics and the size a shader sees cover planes 0 to WSize - 1 from
+  FirstWSlice and none past them, and clears and layered draws reach those
+  planes only; ranges past the level are refused
 - children that outlive every other reference to their device, and a device
   freed with its own objects bound
 - a device released while the GPU and the pipeline threads still use it
@@ -425,9 +429,10 @@ hands it to one:
   4097 slices), formats of another texel size and blocks: a clear through
   each changes nothing, while a slice count of -1 clears the slices from the
   first one on and no others;
-- a 3D target's planes, read back plane by plane: 2 to 4 of 8, the rest from
-  plane 6, and the rest from plane 1 of the second level clear those planes;
-  a range past the level's last plane, or of none, clears nothing;
+- a 3D texture's planes as a render target and as a UAV, read back plane by
+  plane: 2 to 4 of 8, the rest from plane 6, and the rest from plane 1 of the
+  second level clear those planes; a range past the level's last plane, or of
+  none, clears nothing;
 - every DXGI format as an SRV, UAV, RTV or DSV of 25 textures and a buffer,
   each cleared as integers and as floats where it can be, ends with every
   list run. Metal ends the process on a view it cannot make;
