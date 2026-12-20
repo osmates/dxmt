@@ -11,8 +11,9 @@ Covers:
 
 - device creation, feature levels and CheckFormatSupport;
 - buffer and texture round trips (DEFAULT, DYNAMIC, IMMUTABLE, STAGING, mips,
-  partial copies), and staging textures made and freed in turn on reused
-  Metal buffers;
+  partial copies), staging textures made and freed in turn on reused Metal
+  buffers, and IMMUTABLE textures filled by UpdateSubresource and copied from
+  right after;
 - a DEFAULT constant buffer updated before each of 1600 draws, immediate and
   deferred, with a GPU copy into some of the updates: each draw sees its own;
 - draws (basic, deferred context, cbuffer, textured, instanced), depth test,

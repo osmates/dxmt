@@ -655,6 +655,44 @@ test_staging_recycle(Ctx &c) {
   c.ctx->Unmap(st, 0);
 }
 
+/* IMMUTABLE textures made without initial data and filled by UpdateSubresource, as virglrenderer delivers a guest's
+ * initial data, each read by the copy right after its fill: the copy gets the fill, not the zeros of creation. */
+static void
+test_immutable_update(Ctx &c) {
+  const char *T = "immutable_update";
+  const UINT SIZE = 2048, PIECE = 64, ROUNDS = 8;
+  D3D11_TEXTURE2D_DESC td = {};
+  td.Width = td.Height = SIZE;
+  td.MipLevels = td.ArraySize = 1;
+  td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+  td.SampleDesc = {1, 0};
+  td.Usage = D3D11_USAGE_IMMUTABLE;
+  td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+  D3D11_TEXTURE2D_DESC dd = td;
+  dd.Width = PIECE * ROUNDS;
+  dd.Height = PIECE;
+  dd.Usage = D3D11_USAGE_DEFAULT;
+  Com<ID3D11Texture2D> atlas;
+  CHECK_HR(T, c.device->CreateTexture2D(&dd, nullptr, &atlas));
+
+  Com<ID3D11Texture2D> fills[ROUNDS];
+  std::vector<uint8_t> texels(SIZE * SIZE * 4);
+  for (UINT i = 0; i < ROUNDS; i++) {
+    memset(texels.data(), 0x80 + i, texels.size());
+    CHECK_HR(T, c.device->CreateTexture2D(&td, nullptr, &fills[i]));
+    c.ctx->UpdateSubresource(fills[i], 0, nullptr, texels.data(), SIZE * 4, 0);
+    D3D11_BOX last = {SIZE - PIECE, SIZE - PIECE, 0, SIZE, SIZE, 1};
+    c.ctx->CopySubresourceRegion(atlas, 0, i * PIECE, 0, 0, fills[i], 0, &last);
+  }
+  auto img = readback_tex2d(c, atlas, 0, 4);
+  CHECK(T, img.size() == dd.Width * PIECE * 4, return);
+  for (UINT i = 0; i < ROUNDS; i++) {
+    const uint8_t want = 0x80 + i;
+    CHECK(T, px_eq(img, dd.Width, i * PIECE + PIECE - 1, PIECE - 1, want, want, want, want, 0),
+          log_px(img, dd.Width, i * PIECE + PIECE - 1, PIECE - 1, "last texel"));
+  }
+}
+
 static void
 test_draw_basic(Ctx &c) {
   const char *T = "draw_basic";
@@ -5712,6 +5750,7 @@ main(int argc, char **argv) {
   test_texture_roundtrip(c);
   test_staging_update(c);
   test_staging_recycle(c);
+  test_immutable_update(c);
   test_draw_basic(c);
   test_compat_shapes(c);
   test_draw_deferred(c);

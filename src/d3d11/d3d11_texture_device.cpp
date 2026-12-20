@@ -523,8 +523,6 @@ HRESULT CreateDeviceTextureInternal(MTLD3D11Device *pDevice,
 
     Flags<TextureAllocationFlag> flags;
     flags.set(TextureAllocationFlag::GpuPrivate);
-    if (finalDesc.Usage == D3D11_USAGE_IMMUTABLE)
-      flags.set(TextureAllocationFlag::GpuReadonly);
     if (!(finalDesc.BindFlags & (D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_RENDER_TARGET | D3D11_BIND_DEPTH_STENCIL)))
       flags.set(TextureAllocationFlag::ShaderReadonly);
     flags.set(TextureAllocationFlag::Shared);
@@ -587,8 +585,6 @@ HRESULT CreateDeviceTextureInternal(MTLD3D11Device *pDevice,
   flags.set(finalDesc.CPUAccessFlags ? TextureAllocationFlag::GpuManaged : TextureAllocationFlag::GpuPrivate);
   if (!(finalDesc.BindFlags & (D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_RENDER_TARGET | D3D11_BIND_DEPTH_STENCIL)))
     flags.set(TextureAllocationFlag::ShaderReadonly);
-  if (finalDesc.Usage == D3D11_USAGE_IMMUTABLE)
-    flags.set(TextureAllocationFlag::GpuReadonly);
   if (single_subresource && (finalDesc.BindFlags & D3D11_BIND_DEPTH_STENCIL)) {
     Rc<RenamableTexturePool> renamable = new RenamableTexturePool(texture.ptr(), 32, flags);
     if (HRESULT hr = initialize(renamable->getNext(0)); FAILED(hr))
@@ -626,8 +622,6 @@ CreatePlanarTexture2D(
   flags.set(TextureAllocationFlag::GpuPrivate);
   if (!(pDesc->BindFlags & (D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_RENDER_TARGET)))
     flags.set(TextureAllocationFlag::ShaderReadonly);
-  if (pDesc->Usage == D3D11_USAGE_IMMUTABLE)
-    flags.set(TextureAllocationFlag::GpuReadonly);
   Rc<Texture> planes[kPlanarYUVPlanes];
   for (UINT plane = 0; plane < kPlanarYUVPlanes; plane++) {
     D3D11_TEXTURE2D_DESC1 plane_desc = *pDesc, unused;

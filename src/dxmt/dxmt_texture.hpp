@@ -30,7 +30,7 @@
 namespace dxmt {
 
 enum class TextureAllocationFlag : uint32_t {
-  GpuReadonly = 0,
+  // Not for IMMUTABLE textures: virglrenderer fills them with UpdateSubresource, a GPU write the next reader waits for.
   NoTracking = 0,
   GpuPrivate = 1,
   CpuInvisible = 1,

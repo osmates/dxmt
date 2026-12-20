@@ -384,7 +384,7 @@ public:
   access(Rc<Texture> const &texture, unsigned level, unsigned slice, int flags) {
     auto allocation = texture->current();
     retainAllocation(allocation);
-    if (!allocation->flags().test(TextureAllocationFlag::GpuReadonly)) {
+    if (!allocation->flags().test(TextureAllocationFlag::NoTracking)) {
       if (likely(allocation->flags().test(TextureAllocationFlag::ShaderReadonly))) {
         track<stage>(allocation->fenceTrackers[0], flags);
       } else {
@@ -402,7 +402,7 @@ public:
     auto allocation = texture->current();
     retainAllocation(allocation);
     auto &view = texture->view(viewId, allocation);
-    if (!allocation->flags().test(TextureAllocationFlag::GpuReadonly)) {
+    if (!allocation->flags().test(TextureAllocationFlag::NoTracking)) {
       if (likely(allocation->flags().test(TextureAllocationFlag::ShaderReadonly))) {
         track<stage>(allocation->fenceTrackers[0], flags);
       } else {
