@@ -35,6 +35,7 @@
 #include "rc/util_rc_ptr.hpp"
 #include "airconv_public.h"
 #include <cassert>
+#include <utility>
 
 #define DXMT_IMPLEMENT_ME __builtin_unreachable();
 #define DXMT_UNREACHABLE __builtin_unreachable();
@@ -384,6 +385,7 @@ public:
   access(Rc<Texture> const &texture, unsigned level, unsigned slice, int flags) {
     auto allocation = texture->current();
     retainAllocation(allocation);
+    uses_shared_texture_ |= allocation->flags().test(TextureAllocationFlag::Shared);
     if (!allocation->flags().test(TextureAllocationFlag::NoTracking)) {
       if (likely(allocation->flags().test(TextureAllocationFlag::ShaderReadonly))) {
         track<stage>(allocation->fenceTrackers[0], flags);
@@ -401,6 +403,7 @@ public:
     assert(viewId);
     auto allocation = texture->current();
     retainAllocation(allocation);
+    uses_shared_texture_ |= allocation->flags().test(TextureAllocationFlag::Shared);
     auto &view = texture->view(viewId, allocation);
     if (!allocation->flags().test(TextureAllocationFlag::NoTracking)) {
       if (likely(allocation->flags().test(TextureAllocationFlag::ShaderReadonly))) {
@@ -833,6 +836,12 @@ public:
 
   uint64_t currentSeqId() {return seq_id_;}
 
+  // Whether the commands recorded since the last call use a shared texture.
+  bool
+  takeSharedTextureUse() {
+    return std::exchange(uses_shared_texture_, false);
+  }
+
   uint64_t currentFrameId() {return frame_id_;}
 
   CommandQueue& queue() { return queue_;}
@@ -949,6 +958,7 @@ private:
   FenceLocalityCheck fence_locality_;
 
   uint64_t seq_id_;
+  bool uses_shared_texture_ = false;
   uint64_t frame_id_;
 
   struct chunk {

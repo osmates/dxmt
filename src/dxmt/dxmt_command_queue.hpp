@@ -38,6 +38,8 @@
 #include <cstdint>
 #include <cstdlib>
 #include <span>
+#include <utility>
+#include <vector>
 
 namespace dxmt {
 
@@ -115,6 +117,10 @@ public:
     auto t0 = clock::now();
     list_enc.execute(enc);
     attached_cmdbuf = cmdbuf;
+    if (enc.takeSharedTextureUse()) {
+      for (auto &[event, value] : peer_work)
+        cmdbuf.encodeWaitForEvent(event, value);
+    }
     auto t1 = clock::now();
     readback = enc.flushCommands(cmdbuf, chunk_id, chunk_event_id);
     auto t2 = clock::now();
@@ -128,11 +134,15 @@ public:
   uint64_t signal_frame_latency_fence_;
   QueryReadbacks readback;
   uint64_t resource_initializer_event_id;
+  // It waits for a fence that was not signaled when the wait was recorded.
+  bool waits_for_fence;
 
 private:
   CommandQueue *queue;
   WMT::Reference<WMT::CommandBuffer> attached_cmdbuf;
-  
+  // Where the queues it shares textures with stood when it was committed.
+  std::vector<std::pair<WMT::Reference<WMT::SharedEvent>, uint64_t>> peer_work;
+
   CommandList<ArgumentEncodingContext> list_enc;
   AllocationRefTracking ref_tracker;
 
@@ -144,7 +154,9 @@ public:
   void
   reset() noexcept {
     signal_frame_latency_fence_ = ~0ull;
+    waits_for_fence = false;
     readback = {};
+    peer_work.clear();
     list_enc.reset();
     ref_tracker.clear();
     attached_cmdbuf = nullptr;
@@ -155,6 +167,10 @@ class CommandQueue {
 
 private:
   void CommitChunkInternal(CommandChunk &chunk, uint64_t seq);
+
+  void OrderAfterPeers(CommandChunk &chunk);
+
+  uint64_t WorkToWaitFor();
 
   uint32_t EncodingThread();
 
@@ -192,6 +208,12 @@ private:
   RingBumpState<HostBufferBlockAllocator, kCommandChunkCPUHeapSize, dxmt::null_mutex> cpu_command_allocator;
   RingBumpState<HostBufferBlockAllocator, 0x1000 /* 4kB */> reftracker_storage_allocator;
   CaptureState capture_state;
+
+  // Guarded by the lock of the queues that share textures.
+  bool shares_textures_ = false;
+  uint64_t committed_event_id_ = 0;
+  uint64_t event_id_before_fence_wait_ = 0;
+  uint64_t fence_wait_event_id_ = 0;
 
 public:
   InternalCommandLibrary cmd_library;
@@ -248,6 +270,10 @@ public:
 
   */
   void CommitCurrentChunk();
+
+  // The queue made or opened a shared texture. From then on the GPU runs its use of shared textures and the other such
+  // queues' in the order the process committed them, as Windows does for textures without a keyed mutex.
+  void ShareTextures();
 
   uint64_t CurrentFrameSeq() {
     return frame_count + 1;

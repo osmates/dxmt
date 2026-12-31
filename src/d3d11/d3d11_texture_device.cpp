@@ -505,8 +505,18 @@ HRESULT CreateDeviceTextureInternal(MTLD3D11Device *pDevice,
       if (FAILED(hr))
         return hr;
       texture = std::move(shm_texture);
-      if (HRESULT hr = initialize(std::move(shm_allocation)); FAILED(hr))
-        return hr;
+      // Filled here, not by a command another device's writes could come before. The memory is new, so already zero.
+      if (pInitialData) {
+        const size_t row_bytes = (size_t)format_desc.BytesPerTexel * finalDesc.Width;
+        const size_t copied = std::min<size_t>(row_bytes, pInitialData->SysMemPitch);
+        for (UINT row = 0; row < finalDesc.Height; row++)
+          memcpy(
+              ptr_add(shm_allocation->mappedMemory, row * pod.planes[0].pitch),
+              ptr_add(pInitialData->pSysMem, row * (size_t)pInitialData->SysMemPitch), copied
+          );
+      }
+      texture->rename(std::move(shm_allocation));
+      pDevice->GetDXMTDevice().queue().ShareTextures();
       *ppTexture = reinterpret_cast<typename tag::COM_IMPL *>(
           ref(new DeviceTexture<tag>(&finalDesc, std::move(texture), pod, pDevice))
       );
@@ -755,6 +765,7 @@ ImportSharedTexture(MTLD3D11Device *pDevice, HANDLE hResource, REFIID riid, void
     return hr;
   /* Contents come from the producer; no initialization. */
   texture->rename(std::move(allocation));
+  pDevice->GetDXMTDevice().queue().ShareTextures();
 
   Com<DeviceTexture<tag_texture_2d>> device_texture =
       new DeviceTexture<tag_texture_2d>(&finalDesc, std::move(texture), own_pod, pDevice);

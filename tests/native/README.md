@@ -133,6 +133,9 @@ listed in `kIsolatedTests`; `./d3d11_test --only <name>` runs one.  They cover:
   between two that work
 - shared textures on memory from `dxmt_set_shared_memory`, which gets back each
   size it gave once, after a texture that failed too, and none for an opened one
+- two devices that share a texture: flushed work in the order it was flushed,
+  a write to a texture the other device just made, a fence waited for before it
+  is signaled, and a device released with work in flight
 - `Map` of a staging texture's subresources and of ones it doesn't have
 - structured buffers of every usage, with strides that are and aren't allowed,
   and their views without a description

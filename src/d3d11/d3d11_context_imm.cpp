@@ -697,6 +697,8 @@ public:
 
     InvalidateCurrentPass(true);
     Flush();
+    if (fence->event.signaledValue() < Value)
+      cmd_queue.CurrentChunk()->waits_for_fence = true;
     EmitOP([event = fence->event, Value](ArgumentEncodingContext &enc) mutable {
       enc.waitEvent(std::move(event), Value);
     });

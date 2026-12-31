@@ -28,6 +28,14 @@
 
 namespace dxmt {
 
+namespace {
+
+// Never destroyed: a device may go while the process exits.
+dxmt::mutex &sharing_queues_mutex = *new dxmt::mutex;
+std::vector<CommandQueue *> &sharing_queues = *new std::vector<CommandQueue *>;
+
+} // namespace
+
 void *
 CommandChunk::allocate_cpu_heap(size_t size, size_t alignment) {
   return queue->AllocateCommandData(size, alignment);
@@ -74,6 +82,10 @@ CommandQueue::CommandQueue(WMT::Device device) :
 
 CommandQueue::~CommandQueue() {
   TRACE("Destructing command queue");
+  {
+    std::lock_guard<dxmt::mutex> lock(sharing_queues_mutex);
+    std::erase(sharing_queues, this);
+  }
   stopped.store(true);
   ready_for_encode++;
   ready_for_encode.notify_one();
@@ -82,6 +94,13 @@ CommandQueue::~CommandQueue() {
   SharedEventListener_destroy(shared_event_listener);
   encodeThread.join();
   finishThread.join();
+  // Another queue may wait for a chunk the stopped thread never encoded.
+  if (shares_textures_) {
+    auto pool = WMT::MakeAutoreleasePool();
+    auto cmdbuf = commandQueue.commandBuffer();
+    cmdbuf.encodeSignalEvent(event, current_event_seq_id);
+    cmdbuf.commit();
+  }
   for (unsigned i = 0; i < kCommandChunkCount; i++) {
     auto &chunk = chunks[i];
     chunk.reset();
@@ -98,6 +117,7 @@ CommandQueue::CommitCurrentChunk() {
   chunk.chunk_event_id = GetNextEventSeqId();
   chunk.frame_ = frame_count;
   chunk.resource_initializer_event_id = initializer.flushToWait();
+  OrderAfterPeers(chunk);
   auto& statistics = CurrentFrameStatistics();
   statistics.command_buffer_count++;
 #if ASYNC_ENCODING
@@ -115,6 +135,40 @@ CommandQueue::CommitCurrentChunk() {
 #endif
 
   cpu_command_allocator.free_blocks(cpu_coherent.signaledValue());
+}
+
+void
+CommandQueue::ShareTextures() {
+  std::lock_guard<dxmt::mutex> lock(sharing_queues_mutex);
+  if (shares_textures_)
+    return;
+  shares_textures_ = true;
+  sharing_queues.push_back(this);
+}
+
+// A chunk waits only for chunks committed before it, so no two queues wait for each other. One that waits for a fence
+// may need work still to be committed, and what follows it runs after it, so neither is waited for until it is done.
+void
+CommandQueue::OrderAfterPeers(CommandChunk &chunk) {
+  std::lock_guard<dxmt::mutex> lock(sharing_queues_mutex);
+  if (shares_textures_) {
+    for (auto peer : sharing_queues) {
+      if (peer == this)
+        continue;
+      if (auto work = peer->WorkToWaitFor(); work > peer->event.signaledValue())
+        chunk.peer_work.emplace_back(peer->event, work);
+    }
+  }
+  if (chunk.waits_for_fence) {
+    event_id_before_fence_wait_ = WorkToWaitFor();
+    fence_wait_event_id_ = chunk.chunk_event_id;
+  }
+  committed_event_id_ = chunk.chunk_event_id;
+}
+
+uint64_t
+CommandQueue::WorkToWaitFor() {
+  return event.signaledValue() < fence_wait_event_id_ ? event_id_before_fence_wait_ : committed_event_id_;
 }
 
 void
@@ -199,6 +253,9 @@ CommandQueue::WaitForFinishThread() {
     }
     if (chunk.attached_cmdbuf.status() == WMTCommandBufferStatusError) {
       ERR("Device error at frame ", chunk.frame_, ": ", chunk.attached_cmdbuf.error().description().getUTF8String());
+      // A failed command buffer signals nothing, and other queues may wait for it.
+      if (event.signaledValue() < chunk.chunk_event_id)
+        event.signalValue(chunk.chunk_event_id);
     }
     if (auto logs = chunk.attached_cmdbuf.logs()) {
       for (auto &log : logs.elements()) {

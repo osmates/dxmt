@@ -5418,6 +5418,133 @@ test_shared_memory() {
   CHECK(T, g_shared_created.size() == 3 && g_shared_released.size() == 3);
 }
 
+/* Two devices that share textures, as an app's own device and its compositor's do: the GPU runs their flushed work in
+ * the order it was flushed. */
+static void
+test_shared_order() {
+  const char *T = "shared_order";
+  const UINT SIZE = 1024, CELL = 64, CELLS = (SIZE / CELL) * (SIZE / CELL);
+  Ctx a, b;
+  if (!create_device(a) || !create_device(b))
+    return;
+  D3D11_TEXTURE2D_DESC desc = {SIZE, SIZE, 1, 1, DXGI_FORMAT_B8G8R8A8_UNORM, {1, 0}, D3D11_USAGE_DEFAULT,
+                               D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, 0, D3D11_RESOURCE_MISC_SHARED};
+  auto open_on_b = [&](ID3D11Texture2D *texture, ID3D11Texture2D **opened) {
+    Com<IDXGIResource> resource;
+    HANDLE handle = nullptr;
+    HRESULT hr = texture->QueryInterface(__uuidof(IDXGIResource), (void **)&resource);
+    if (SUCCEEDED(hr))
+      hr = resource->GetSharedHandle(&handle);
+    return FAILED(hr) ? hr : b.device->OpenSharedResource(handle, __uuidof(ID3D11Texture2D), (void **)opened);
+  };
+
+  /* b copies cells out of the scratch a just cleared, while a clears it again: each copy has the clear before it. */
+  Com<ID3D11Texture2D> scratch, scratch_on_b, atlas;
+  Com<ID3D11RenderTargetView> scratch_rtv;
+  CHECK_HR(T, a.device->CreateTexture2D(&desc, nullptr, &scratch));
+  CHECK_HR(T, a.device->CreateRenderTargetView(scratch, nullptr, &scratch_rtv));
+  CHECK_HR(T, open_on_b(scratch, &scratch_on_b));
+  auto private_desc = desc;
+  private_desc.MiscFlags = 0;
+  CHECK_HR(T, b.device->CreateTexture2D(&private_desc, nullptr, &atlas));
+  auto cell_box = [&](UINT cell) {
+    const UINT x = cell % (SIZE / CELL) * CELL, y = cell / (SIZE / CELL) * CELL;
+    return D3D11_BOX{x, y, 0, x + CELL, y + CELL, 1};
+  };
+  for (UINT cell = 0; cell < CELLS; cell++) {
+    const float value = cell / 255.f, color[4] = {value, value, value, value};
+    a.ctx->ClearRenderTargetView(scratch_rtv, color);
+    a.ctx->Flush();
+    const auto box = cell_box(cell);
+    b.ctx->CopySubresourceRegion(atlas, 0, box.left, box.top, 0, scratch_on_b, 0, &box);
+    b.ctx->Flush();
+  }
+  auto image = readback_tex2d(b, atlas, 0, 4);
+  CHECK(T, image.size() == SIZE * SIZE * 4, return);
+  UINT wrong = 0;
+  for (UINT cell = 0; cell < CELLS; cell++) {
+    const auto box = cell_box(cell);
+    for (UINT corner : {(box.top * SIZE + box.left) * 4, ((box.bottom - 1) * SIZE + box.right - 1) * 4})
+      wrong += image[corner] != cell;
+  }
+  CHECK(T, wrong == 0, emit("[INFO] %s: %u of %u corners hold another clear", T, wrong, CELLS * 2));
+
+  /* What b writes to a texture a just made stays, with and without initial data. */
+  std::vector<uint8_t> initial(SIZE * SIZE * 4, 0x40);
+  const D3D11_SUBRESOURCE_DATA data = {initial.data(), SIZE * 4, 0};
+  for (const D3D11_SUBRESOURCE_DATA *first : {(const D3D11_SUBRESOURCE_DATA *)nullptr, &data}) {
+    Com<ID3D11Texture2D> made, made_on_b;
+    Com<ID3D11RenderTargetView> rtv;
+    CHECK_HR(T, a.device->CreateTexture2D(&desc, first, &made));
+    CHECK_HR(T, open_on_b(made, &made_on_b));
+    auto fresh = readback_tex2d(b, made_on_b, 0, 4);
+    CHECK(T, fresh.size() == initial.size() && fresh.front() == (first ? 0x40 : 0) && fresh.back() == fresh.front());
+    CHECK_HR(T, b.device->CreateRenderTargetView(made_on_b, nullptr, &rtv));
+    const float white[4] = {1, 1, 1, 1};
+    b.ctx->ClearRenderTargetView(rtv, white);
+    b.ctx->Flush();
+    auto kept = readback_tex2d(a, made, 0, 4);
+    CHECK(T, kept.size() == initial.size() && kept.front() == 0xff && kept.back() == 0xff);
+  }
+
+  /* b waits for a fence that a signals after more work on the shared texture. */
+  Com<ID3D11Device5> device5;
+  Com<ID3D11DeviceContext4> a4, b4;
+  Com<ID3D11Fence> fence;
+  CHECK_HR(T, a.device->QueryInterface(__uuidof(ID3D11Device5), (void **)&device5));
+  CHECK_HR(T, a.ctx->QueryInterface(__uuidof(ID3D11DeviceContext4), (void **)&a4));
+  CHECK_HR(T, b.ctx->QueryInterface(__uuidof(ID3D11DeviceContext4), (void **)&b4));
+  CHECK_HR(T, device5->CreateFence(0, D3D11_FENCE_FLAG_NONE, __uuidof(ID3D11Fence), (void **)&fence));
+  const float dark[4] = {0.2f, 0.2f, 0.2f, 0.2f}, light[4] = {0.8f, 0.8f, 0.8f, 0.8f};
+  a.ctx->ClearRenderTargetView(scratch_rtv, dark);
+  a.ctx->Flush();
+  const auto box = cell_box(0);
+  CHECK_HR(T, b4->Wait(fence, 1));
+  b.ctx->CopySubresourceRegion(atlas, 0, 0, 0, 0, scratch_on_b, 0, &box);
+  b.ctx->Flush();
+  a.ctx->ClearRenderTargetView(scratch_rtv, light);
+  CHECK_HR(T, a4->Signal(fence, 1));
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  while (fence->GetCompletedValue() < 1 && std::chrono::steady_clock::now() < deadline)
+    usleep(1000);
+  CHECK(T, fence->GetCompletedValue() == 1, fflush(nullptr); _exit(1));
+  image = readback_tex2d(b, atlas, 0, 4);
+  CHECK(T, image.size() == SIZE * SIZE * 4 && image[0] == 204, log_px(image, SIZE, 0, 0, "after the fence"));
+
+  /* A device that goes with work just flushed holds up no other. */
+  bool finished = true;
+  for (UINT i = 0; i < 20 && finished; i++) {
+    {
+      Ctx gone;
+      Com<ID3D11Texture2D> opened;
+      Com<ID3D11RenderTargetView> rtv;
+      Com<IDXGIResource> resource;
+      HANDLE handle = nullptr;
+      CHECK(T, create_device(gone), return);
+      CHECK_HR(T, scratch->QueryInterface(__uuidof(IDXGIResource), (void **)&resource));
+      CHECK_HR(T, resource->GetSharedHandle(&handle));
+      CHECK_HR(T, gone.device->OpenSharedResource(handle, __uuidof(ID3D11Texture2D), (void **)&opened));
+      CHECK_HR(T, gone.device->CreateRenderTargetView(opened, nullptr, &rtv));
+      gone.ctx->ClearRenderTargetView(rtv, dark);
+      gone.ctx->Flush();
+      a.ctx->ClearRenderTargetView(scratch_rtv, light);
+      a.ctx->Flush();
+    }
+    Com<ID3D11Query> done;
+    const D3D11_QUERY_DESC query = {D3D11_QUERY_EVENT, 0};
+    CHECK_HR(T, a.device->CreateQuery(&query, &done));
+    a.ctx->ClearRenderTargetView(scratch_rtv, light);
+    a.ctx->End(done);
+    a.ctx->Flush();
+    const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    BOOL value = FALSE;
+    while (a.ctx->GetData(done, &value, sizeof(value), 0) != S_OK && std::chrono::steady_clock::now() < limit)
+      usleep(1000);
+    finished = value;
+  }
+  CHECK(T, finished, fflush(nullptr); _exit(1));
+}
+
 /* Map takes a staging texture's own subresources and refuses any other. */
 static void
 test_staging_subresources() {
@@ -5640,6 +5767,7 @@ static const IsolatedTest kIsolatedTests[] = {
     {"bound_frees_device", test_bound_frees_device},
     {"release_with_pending_work", test_release_with_pending_work},
     {"shared_memory", test_shared_memory},
+    {"shared_order", test_shared_order},
     {"staging_subresources", test_staging_subresources},
     {"structured_strides", test_structured_strides},
     {"swap_chain_resize", test_swap_chain_resize},
