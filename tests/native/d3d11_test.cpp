@@ -5404,7 +5404,8 @@ test_shared_memory() {
   CHECK(T, g_shared_released == std::vector{first_size});
   auto image = readback_tex2d(c, opened, 0, 4);
   CHECK(T, image.size() == 64 * 32 * 4 && image[0] == 0 && image[1] == 0xff && image[3] == 0xff);
-  drop(opened);
+  CHECK(T, opened->Release() == 0);
+  opened.p = nullptr;
   drop(second);
   CHECK(T, (g_shared_released == std::vector{first_size, second_size}));
 
